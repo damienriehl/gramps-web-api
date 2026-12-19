@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: Gramps Web API\n"
 "Report-Msgid-Bugs-To: https://github.com/gramps-project/gramps-web-api/"
 "issues\n"
-"POT-Creation-Date: 2026-12-09 07:21+0000\n"
+"POT-Creation-Date: 2026-12-19 20:14+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -39,6 +39,10 @@ msgstr ""
 
 #: gramps_webapi/api/emails.py
 msgid "E-mail"
+msgstr ""
+
+#: gramps_webapi/api/emails.py
+msgid "If the button does not work, copy this link into your browser:"
 msgstr ""
 
 #: gramps_webapi/api/emails.py

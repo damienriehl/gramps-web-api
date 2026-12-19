@@ -3,7 +3,7 @@ msgstr ""
 "Project-Id-Version: Gramps Web API\n"
 "Report-Msgid-Bugs-To: https://github.com/gramps-project/gramps-web-api/"
 "issues\n"
-"POT-Creation-Date: 2026-12-09 07:21+0000\n"
+"POT-Creation-Date: 2026-12-19 20:14+0000\n"
 "PO-Revision-Date: 2026-12-09 00:00+0000\n"
 "Last-Translator: \n"
 "Language-Team: \n"
@@ -36,6 +36,10 @@ msgstr "Полное имя"
 #: gramps_webapi/api/emails.py
 msgid "E-mail"
 msgstr "Электронная почта"
+
+#: gramps_webapi/api/emails.py
+msgid "If the button does not work, copy this link into your browser:"
+msgstr ""
 
 #: gramps_webapi/api/emails.py
 msgid "Reset Your Password"

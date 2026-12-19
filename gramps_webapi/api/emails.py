@@ -50,12 +50,14 @@ body {
     font-size: 16px;
     color: #555;
 }
-.button {
+a.button, a.button:link, a.button:visited, a.button:hover, a.button:active {
     display: inline-block;
     background-color: #6D4C41;
-    color: #ffffff;
-    padding: 10px 20px;
+    color: #ffffff !important;
+    padding: 12px 24px;
     font-size: 16px;
+    font-weight: bold;
+    line-height: 20px;
     text-decoration: none;
     border-radius: 4px;
 }
@@ -162,6 +164,22 @@ def email_htmltemplate(header: str, containerContent: str) -> str:
     }
 
 
+def _email_action_button(url: str, label: str, locale: str | None) -> str:
+    """Render the action button and its copyable fallback URL."""
+    _ = get_translation(locale).gettext
+    fallback = _("If the button does not work, copy this link into your browser:")
+    button_style = (
+        "display:inline-block; background-color:#6D4C41; color:#ffffff !important; "
+        "padding:12px 24px; font-size:16px; font-weight:bold; line-height:20px; "
+        "text-decoration:none; border-radius:4px"
+    )
+    return (
+        f'<a href="{url}" class="button" style="{button_style}">'
+        f'<span style="color:#ffffff">{label}</span></a>\n'
+        f'<p>{fallback}<br><span style="word-break: break-all">{url}</span></p>'
+    )
+
+
 def email_body_reset_pw(user_name: str, url: str, locale: str | None = None) -> str:
     _ = get_translation(locale).gettext
     header = _("Reset Your Password")
@@ -206,16 +224,15 @@ def email_htmlbody_reset_pw(user_name: str, url: str, locale: str | None = None)
             <p class="greeting">%(greeting)s</p>
             <p>%(descMail)s</p>
             <p>%(descAction)s</p>
-            <a href="%(url)s" class="button">%(buttonLabel)s</a>
+            %(action_button)s
             <p>%(descIgnore)s</p>
         </div>
     """ % {
         "greeting": greeting,
-        "url": url,
         "header": header,
         "descMail": descMail,
         "descAction": descAction,
-        "buttonLabel": buttonLabel,
+        "action_button": _email_action_button(url, buttonLabel, locale),
         "descIgnore": descIgnore,
     }
 
@@ -269,15 +286,14 @@ def email_htmlbody_confirm_email(
         <div class="content">
             <p class="greeting">%(greeting)s</p>
             <p>%(descAction)s</p>
-            <a href="%(url)s" class="button">%(buttonLabel)s</a>
+            %(action_button)s
             <p>%(descFurtherAction)s</p>
         </div>
     """ % {
-        "url": url,
         "welcome": welcome,
         "greeting": greeting,
         "descAction": descAction,
-        "buttonLabel": buttonLabel,
+        "action_button": _email_action_button(url, buttonLabel, locale),
         "descFurtherAction": descFurtherAction,
     }
     return email_htmltemplate(header, containerContent)
@@ -345,13 +361,12 @@ def email_htmlbody_welcome(
             <p>%(intro)s</p>
             <p>%(username_line)s</p>
             <p>%(desc_action)s</p>
-            <a href="%(url)s" class="button">%(button_label)s</a>
+            %(action_button)s
             <p>%(desc_expiry)s</p>
         </div>
     """ % {
         **texts,
         "desc_action": _("Click the button below to choose your password:"),
-        "url": url,
-        "button_label": _("Choose password"),
+        "action_button": _email_action_button(url, _("Choose password"), locale),
     }
     return email_htmltemplate(texts["header"], container_content)

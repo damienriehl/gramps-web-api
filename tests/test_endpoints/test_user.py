@@ -300,7 +300,8 @@ class TestUser(unittest.TestCase):
             matches = re.findall(
                 r"jwt=3D([a-zA-Z0-9-_]+\.[a-zA-Z0-9-_]+\.[a-zA-Z0-9-_]+)", body
             )
-            self.assertEqual(len(matches), 1, msg=body)
+            self.assertEqual(len(matches), 2, msg=body)
+            self.assertEqual(len(set(matches)), 1, msg=body)
             token = matches[0]
             if token[:2] == "3D":
                 token = token[2:]
@@ -1324,7 +1325,8 @@ class TestUser(unittest.TestCase):
             matches = re.findall(
                 r"jwt=3D([a-zA-Z0-9-_]+\.[a-zA-Z0-9-_]+\.[a-zA-Z0-9-_]+)", body
             )
-            self.assertEqual(len(matches), 1, msg=body)
+            self.assertEqual(len(matches), 2, msg=body)
+            self.assertEqual(len(set(matches)), 1, msg=body)
             token = matches[0]
             if token[:2] == "3D":
                 token = token[2:]
