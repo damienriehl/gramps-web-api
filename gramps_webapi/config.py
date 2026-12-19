@@ -135,7 +135,7 @@ class DefaultConfig(object):
 
 
 class JWTConfig:
-    """JWT settings. Not user-configurable; the frontend relies on them."""
+    """JWT defaults. Only the access-token lifetime is operator-settable."""
 
     JWT_TOKEN_LOCATION = ["headers", "query_string"]
     JWT_ACCESS_TOKEN_EXPIRES = datetime.timedelta(minutes=15)

@@ -22,6 +22,7 @@
 import logging
 import os
 import warnings
+from datetime import timedelta
 from typing import Any, Dict, Optional
 
 import flask_smorest
@@ -120,6 +121,27 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
         if not app.config.get(option):
             raise ValueError(f"{option} must be specified")
 
+    # Preserve the one operator override when loading the JWT defaults.
+    access_token_expires = app.config.get(
+        "JWT_ACCESS_TOKEN_EXPIRES", JWTConfig.JWT_ACCESS_TOKEN_EXPIRES
+    )
+    app.config.from_object(JWTConfig)
+    lifetime_error = (
+        "JWT_ACCESS_TOKEN_EXPIRES must be an integer number of seconds, "
+        "a string containing an integer, or a timedelta, with a minimum of 120 seconds"
+    )
+    if isinstance(access_token_expires, (int, str)):
+        try:
+            access_token_expires = timedelta(seconds=int(access_token_expires))
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(lifetime_error) from exc
+    if (
+        not isinstance(access_token_expires, timedelta)
+        or access_token_expires < timedelta(seconds=120)
+    ):
+        raise ValueError(lifetime_error)
+    app.config["JWT_ACCESS_TOKEN_EXPIRES"] = access_token_expires
+
     # trust X-Forwarded-For from this many reverse proxies, so that
     # request.remote_addr (used e.g. as rate limiting key) is the client's IP;
     # x_proto defaults to 1 in ProxyFix, so disable it explicitly
@@ -176,9 +198,6 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
         # needed in case a new postgres tree is to be created
         gramps_config.set("database.host", app.config["POSTGRES_HOST"])
         gramps_config.set("database.port", str(app.config["POSTGRES_PORT"]))
-
-    # JWT settings
-    app.config.from_object(JWTConfig)
 
     # instantiate JWT manager
     JWTManager(app)
