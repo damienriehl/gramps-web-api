@@ -24,14 +24,20 @@ import json
 from typing import Dict
 
 from flask import Response
-from flask_jwt_extended import get_jwt_identity
+from flask_jwt_extended import get_jwt, get_jwt_identity
 from gramps.gen.db import REFERENCE_KEY
 from gramps.gen.db.dbconst import KEY_TO_CLASS_MAP, TXNADD, TXNDEL, TXNUPD
 from marshmallow import Schema
 from webargs import fields, validate
 
 from ...auth import get_all_user_details
-from ...auth.const import PERM_ADD_OBJ, PERM_DEL_OBJ, PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
+from ...auth.const import (
+    CLAIM_TOKEN_VERSION,
+    PERM_ADD_OBJ,
+    PERM_DEL_OBJ,
+    PERM_EDIT_OBJ,
+    PERM_VIEW_PRIVATE,
+)
 from ...types import ResponseReturnValue
 from ..auth import require_permissions
 from ..cache import get_user_dict
@@ -520,6 +526,7 @@ class TransactionUndoResource(ProtectedResource):
             payload=reversed_payload,
             force=args["force"],
             message=message,
+            token_version=get_jwt()[CLAIM_TOKEN_VERSION],
         )
         if isinstance(task, AsyncResult):
             return make_task_response(task)

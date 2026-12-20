@@ -25,16 +25,21 @@ from typing import Iterable
 from flask import abort, current_app, request
 from flask_jwt_extended import get_jwt, verify_jwt_in_request
 from flask_jwt_extended.exceptions import NoAuthorizationError, RevokedTokenError
+from sqlalchemy import select
+from sqlalchemy.exc import StatementError
 
-from ..auth import get_name_and_token_version
+from ..auth import User, get_name_and_token_version, user_db
 from ..auth.const import (
     CLAIM_LIMITED_SCOPE,
     CLAIM_TOKEN_VERSION,
+    PERMISSIONS,
+    ROLE_GUEST,
     SCOPE_CONF_EMAIL,
     SCOPE_CREATE_ADMIN,
     SCOPE_CREATE_OWNER,
     SCOPE_RESET_PW,
 )
+from ..single_tree import get_single_tree_id
 
 
 class EmailLinkVersionMismatch(RevokedTokenError):
@@ -155,3 +160,32 @@ def require_permissions(scope: Iterable[str]) -> None:
     """Require a set of permissions or fail with a 403."""
     if not has_permissions(scope):
         abort(403)
+
+
+def account_authorizes(
+    user_id: str,
+    tree: str,
+    token_version: int | None,
+    permissions: Iterable[str],
+) -> bool:
+    """Check current account state in a fresh read, independent of JWT claims."""
+    if token_version is None:
+        return False
+    try:
+        with user_db.engine.connect() as connection:
+            account = connection.execute(
+                select(User.role, User.tree, User.token_version).where(
+                    User.id == user_id, User.role >= ROLE_GUEST
+                )
+            ).one_or_none()
+    except StatementError as exc:
+        if isinstance(exc.orig, ValueError):
+            return False
+        raise
+    return (
+        account is not None
+        and account.role in PERMISSIONS
+        and (account.tree or get_single_tree_id()) == tree
+        and (account.token_version or 0) == token_version
+        and set(permissions).issubset(PERMISSIONS[account.role])
+    )

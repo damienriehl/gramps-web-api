@@ -162,7 +162,13 @@ def reap(tree: str | None) -> None:
 
 
 def acquire(
-    task_id: str, name: str, tree: str | None, user_id: str | None, lock_key: str | None
+    task_id: str,
+    name: str,
+    tree: str | None,
+    user_id: str | None,
+    lock_key: str | None,
+    *,
+    result_private: bool | None = None,
 ) -> str | None:
     """Record a task as queued, taking its lock if it has a key.
 
@@ -176,6 +182,7 @@ def acquire(
         task_id=task_id,
         tree=tree,
         user_id=user_id,
+        result_private=result_private,
         name=name,
         created_at=_now(),
         status=QUEUED,

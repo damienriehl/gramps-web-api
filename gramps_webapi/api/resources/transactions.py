@@ -22,12 +22,12 @@
 import json
 
 from flask import Response, request
-from flask_jwt_extended import get_jwt_identity
+from flask_jwt_extended import get_jwt, get_jwt_identity
 from gramps.gen.db.dbconst import TXNADD, TXNDEL, TXNUPD
 from marshmallow import Schema
 from webargs import fields
 
-from ...auth.const import PERM_ADD_OBJ, PERM_DEL_OBJ, PERM_EDIT_OBJ
+from ...auth.const import CLAIM_TOKEN_VERSION, PERM_ADD_OBJ, PERM_DEL_OBJ, PERM_EDIT_OBJ
 from ...types import ResponseReturnValue
 from ..auth import require_permissions
 from ..blueprint import api_blueprint
@@ -123,6 +123,7 @@ class TransactionsResource(ProtectedResource):
                 payload=payload,
                 force=args["force"],
                 message=args["message"],
+                token_version=get_jwt()[CLAIM_TOKEN_VERSION],
             )
             if isinstance(task, AsyncResult):
                 return make_task_response(task)

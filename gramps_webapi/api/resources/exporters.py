@@ -32,11 +32,12 @@ from typing import Dict
 
 import gramps.gen.mime  # noqa: F401  (registers .gramps/.gpkg/.ged in mimetypes)
 from flask import Response, abort, current_app, send_file
-from flask_jwt_extended import get_jwt_identity
+from flask_jwt_extended import get_jwt, get_jwt_identity
 from marshmallow import Schema
 from webargs import fields, validate
 
-from ...auth.const import PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
+from ...auth.const import CLAIM_TOKEN_VERSION, PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
+from ..artifacts import discard_artifact, require_artifact_access
 from ..auth import has_permissions
 from ..blueprint import api_blueprint
 from ..export import get_exporters, prepare_options, run_export
@@ -45,7 +46,7 @@ from ..util import (
     abort_with_message,
     get_buffer_for_file,
     get_db_handle,
-    get_tree_from_jwt,
+    get_tree_from_jwt_or_fail,
 )
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
@@ -217,7 +218,7 @@ class ExporterFileResource(ProtectedResource, GrampsJSONEncoder):
         exporters = get_exporters(extension)
         if not exporters:
             abort(404)
-        tree = get_tree_from_jwt()
+        tree = get_tree_from_jwt_or_fail()
         user_id = get_jwt_identity()
         # remove JWT from args
         options = {k: v for k, v in args.items() if k != "jwt"}
@@ -227,7 +228,8 @@ class ExporterFileResource(ProtectedResource, GrampsJSONEncoder):
             user_id=user_id,
             extension=extension.lower(),
             options=options,
-            view_private=has_permissions({PERM_VIEW_PRIVATE}),
+            view_private=not args["private"] and has_permissions({PERM_VIEW_PRIVATE}),
+            token_version=get_jwt()[CLAIM_TOKEN_VERSION],
         )
         if isinstance(task, AsyncResult):
             return make_task_response(task)
@@ -266,10 +268,11 @@ class ExporterFileResultResource(ProtectedResource, GrampsJSONEncoder):
         regex = re.compile(
             r"([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})(\.[\w\.]*)"
         )
-        match = regex.match(filename)
+        match = regex.fullmatch(filename)
         if not match:
             abort_with_message(422, "Invalid filename")
         assert match is not None  # mypy
+        require_artifact_access("export", filename)
 
         file_type = match.group(2)
         file_path = os.path.join(export_path, filename)
@@ -277,6 +280,7 @@ class ExporterFileResultResource(ProtectedResource, GrampsJSONEncoder):
             abort(404)
         date_lastmod = time.localtime(os.path.getmtime(file_path))
         buffer = get_buffer_for_file(file_path, delete=True)
+        discard_artifact("export", filename)
         mime_type = "application/octet-stream"
         if file_type != ".pl" and file_type in mimetypes.types_map:
             mime_type = mimetypes.types_map[file_type]

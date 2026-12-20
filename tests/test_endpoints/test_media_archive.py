@@ -186,21 +186,34 @@ class TestArchiveName(unittest.TestCase):
     def test_name(self):
         a = self._media("a", "1")
         b = self._media("b", "2")
-        name = get_archive_name(self._db(a, b), include_private=True)
+        options = {"include_private": True, "user_id": "alice"}
+        name = get_archive_name(self._db(a, b), **options)
         # independent of the order
-        assert get_archive_name(self._db(b, a), include_private=True) == name
+        assert get_archive_name(self._db(b, a), **options) == name
         changed = self._media("b", "3")
-        assert get_archive_name(self._db(a, changed), include_private=True) != name
-        assert get_archive_name(self._db(a), include_private=True) != name
+        assert get_archive_name(self._db(a, changed), **options) != name
+        assert get_archive_name(self._db(a), **options) != name
+        assert (
+            get_archive_name(self._db(a, b), include_private=True, user_id="bob")
+            != name
+        )
 
     def test_private(self):
         public = self._media("a", "1")
         private = self._media("b", "2", private=True)
-        name = get_archive_name(self._db(public, private), include_private=False)
+        name = get_archive_name(
+            self._db(public, private), include_private=False, user_id="alice"
+        )
         # private media don't matter for a public archive
-        assert get_archive_name(self._db(public), include_private=False) == name
+        assert (
+            get_archive_name(self._db(public), include_private=False, user_id="alice")
+            == name
+        )
         # private and public archives never share a name
-        assert get_archive_name(self._db(public), include_private=True) != name
+        assert (
+            get_archive_name(self._db(public), include_private=True, user_id="alice")
+            != name
+        )
 
 
 def _media_db(*paths):

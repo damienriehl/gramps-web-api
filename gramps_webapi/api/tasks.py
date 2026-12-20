@@ -31,7 +31,8 @@ from typing import Any, Callable, Dict, List, Optional, Union
 import sqlalchemy as sa
 from celery import Task, shared_task
 from celery.result import AsyncResult
-from flask import current_app, jsonify
+from flask import current_app, has_request_context, jsonify
+from flask_jwt_extended import get_jwt, get_jwt_identity
 from gramps.gen.db import DbTxn
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.errors import HandleError
@@ -42,6 +43,14 @@ from werkzeug.exceptions import HTTPException
 from gramps_webapi.api.search.indexer import SearchIndexer
 
 from ..auth import TaskTree, get_owner_emails, user_db
+from ..auth.const import (
+    CLAIM_LIMITED_SCOPE,
+    CLAIM_TOKEN_VERSION,
+    PERM_ADD_OBJ,
+    PERM_DEL_OBJ,
+    PERM_EDIT_OBJ,
+    PERM_VIEW_PRIVATE,
+)
 from ..const import GRAMPS_OBJECT_PLURAL
 from ..i18n import get_translation
 from ..undodb import migrate as migrate_undodb
@@ -58,6 +67,8 @@ from ..util.task_state import (
     run_tracked,
 )
 from ..verify_lib import run_verify
+from .artifacts import record_artifact
+from .auth import account_authorizes
 from .backup import (
     extract_data,
     find_missing_media,
@@ -154,9 +165,28 @@ def _acquire(
     Returns the ID of the active task a coalesced dispatch was folded into.
     """
     tree = kwargs.get("tree")
+    user_id = kwargs.get("user_id")
+    result_private = None
+    if tree and user_id and has_request_context():
+        try:
+            claims = get_jwt()
+        except RuntimeError:
+            claims = {}
+        if (
+            CLAIM_TOKEN_VERSION in claims
+            and not claims.get(CLAIM_LIMITED_SCOPE)
+            and claims.get("tree") == tree
+            and get_jwt_identity() == user_id
+        ):
+            # Tasks without an explicit visibility setting may return private data.
+            result_private = kwargs.get(
+                "view_private", kwargs.get("include_private", True)
+            )
     try:
         _purge_expired_task_rows()
-        return acquire(task_id, task.name, tree, kwargs.get("user_id"), lock_key)
+        return acquire(
+            task_id, task.name, tree, user_id, lock_key, result_private=result_private
+        )
     except TaskLocked as exc:
         abort_with_message(
             HTTPStatus.CONFLICT,
@@ -695,11 +725,52 @@ def restore_backup_archive(
     return result
 
 
+def _require_job_authorization(
+    tree: str,
+    user_id: str,
+    token_version: int | None,
+    permissions: set[str],
+) -> None:
+    if not account_authorizes(user_id, tree, token_version, permissions):
+        abort_with_message(403, "Task authorization has changed")
+
+
+def _publish_processed_file(
+    kind: str,
+    directory: str,
+    filename: str,
+    tree: str,
+    user_id: str,
+    view_private: bool,
+    token_version: int | None,
+) -> None:
+    try:
+        _require_job_authorization(
+            tree, user_id, token_version, {PERM_VIEW_PRIVATE} if view_private else set()
+        )
+        record_artifact(kind, tree, filename, user_id, view_private)
+    except Exception:
+        try:
+            os.remove(os.path.join(current_app.config[directory], filename))
+        except FileNotFoundError:
+            pass
+        raise
+
+
 @shared_task(bind=True)
 def export_db(
-    self, tree: str, user_id: str, extension: str, options: Dict, view_private: bool
+    self,
+    tree: str,
+    user_id: str,
+    extension: str,
+    options: Dict,
+    view_private: bool,
+    token_version: int | None = None,
 ) -> dict[str, str | list[str]]:
     """Export a database."""
+    _require_job_authorization(
+        tree, user_id, token_version, {PERM_VIEW_PRIVATE} if view_private else set()
+    )
     db_handle = get_db_outside_request(
         tree=tree, view_private=view_private, readonly=True, user_id=user_id
     )
@@ -715,6 +786,9 @@ def export_db(
     finally:
         close_db(db_handle)
 
+    _publish_processed_file(
+        "export", "EXPORT_DIR", file_name, tree, user_id, view_private, token_version
+    )
     extension = file_type.lstrip(".")
     return {
         "file_name": file_name,
@@ -732,8 +806,12 @@ def generate_report(
     options: Dict,
     view_private: bool,
     locale: Optional[str] = None,
+    token_version: int | None = None,
 ) -> Dict[str, str]:
     """Generate a Gramps report."""
+    _require_job_authorization(
+        tree, user_id, token_version, {PERM_VIEW_PRIVATE} if view_private else set()
+    )
     db_handle = get_db_outside_request(
         tree=tree, view_private=view_private, readonly=True, user_id=user_id
     )
@@ -747,6 +825,9 @@ def generate_report(
     finally:
         close_db(db_handle)
 
+    _publish_processed_file(
+        "report", "REPORT_DIR", file_name, tree, user_id, view_private, token_version
+    )
     return {
         "file_name": file_name,
         "file_type": file_type,
@@ -756,15 +837,21 @@ def generate_report(
 
 @shared_task(bind=True)
 def export_media(
-    self, tree: str, user_id: str, view_private: bool, file_name: str | None = None
+    self,
+    tree: str,
+    user_id: str,
+    view_private: bool,
+    file_name: str | None = None,
+    token_version: int | None = None,
 ) -> Dict[str, Union[str, int]]:
     """Export media files to an archive named `file_name`.
 
     The archive is built under a temporary name, so that concurrent exports of
     the same archive never expose a partial file.
     """
+    permissions = {PERM_VIEW_PRIVATE} if view_private else set()
+    _require_job_authorization(tree, user_id, token_version, permissions)
     if file_name is None:
-        # queued before archives were named after their contents
         file_name = f"{uuid.uuid4()}.zip"
     db_handle = get_db_outside_request(
         tree=tree, view_private=view_private, readonly=True, user_id=user_id
@@ -793,6 +880,7 @@ def export_media(
         close_db(db_handle)
 
     try:
+        _require_job_authorization(tree, user_id, token_version, permissions)
         file_size = os.path.getsize(partial_filename)
         if isinstance(media_handler, MediaHandlerS3):
             # serve the archive from object storage rather than through the API
@@ -804,6 +892,8 @@ def export_media(
     finally:
         if os.path.exists(partial_filename):
             os.remove(partial_filename)
+    _require_job_authorization(tree, user_id, token_version, permissions)
+    record_artifact("media_archive", tree, file_name, user_id, view_private, retention)
     return {
         "file_name": file_name,
         "url": f"/api/media/archive/{file_name}",
@@ -1001,8 +1091,12 @@ def process_transactions(
     payload: list[dict],
     force: bool,
     message: str = "Raw transaction",
+    token_version: int | None = None,
 ):
     """Process a set of database transactions, updating search indices as needed."""
+    _require_job_authorization(
+        tree, user_id, token_version, {PERM_ADD_OBJ, PERM_EDIT_OBJ, PERM_DEL_OBJ}
+    )
     try:
         trans_dict = apply_transactions(
             tree=tree, user_id=user_id, payload=payload, force=force, message=message
@@ -1042,16 +1136,17 @@ def apply_transactions(
     committed = False
     try:
         with DbTxn(message, db_handle) as trans:
-            deletions = (
-                _guarded_deletions(db_handle, payload) if guard_references else set()
-            )
+            if guard_references:
+                _lock_reference_writes(db_handle)
+            deletions = _replay_deletions(payload) if guard_references else set()
             # Keep candidates from before the replay in case deleting a record
-            # removes its backlinks from the map. Include any object written below.
+            # removes its backlinks from the map.
             referrers = {
                 backlink
                 for _, handle in deletions
                 for backlink in db_handle.find_backlink_handles(handle)
             }
+            written = set()
             for item in payload:
                 try:
                     class_name = item["_class"]
@@ -1082,14 +1177,14 @@ def apply_transactions(
                         if num_people_added or num_people_deleted:
                             update_usage_people(tree=tree, user_id=user_id)
                         raise ValueError("Unexpected transaction type")
-                    if deletions and trans_type in ("add", "update"):
-                        referrers.add((class_name, new_obj.handle))
+                    if guard_references and trans_type in ("add", "update"):
+                        written.add((class_name, new_obj.handle))
                 except (KeyError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
                     if num_people_added or num_people_deleted:
                         update_usage_people(tree=tree, user_id=user_id)
                     raise ValueError("Error while processing transaction")
-            if deletions:
-                _check_delete_references(db_handle, deletions, referrers)
+            if guard_references:
+                _check_replay_references(db_handle, deletions, referrers, written)
             trans_dict = transaction_to_json(trans)
         committed = True
     finally:
@@ -1102,43 +1197,60 @@ def apply_transactions(
     return trans_dict
 
 
-def _guarded_deletions(db: DbReadBase, payload: list[dict]) -> set[tuple[str, str]]:
-    """Identify delete targets and reserve the write lock before reading backlinks."""
+def _replay_deletions(payload: list[dict]) -> set[tuple[str, str]]:
+    """Identify the targets that will need a final existence check."""
     try:
-        deletions = {
+        return {
             (item["_class"], item["handle"])
             for item in payload
             if item["type"] == "delete"
         }
     except (KeyError, TypeError) as exc:
         raise ValueError("Error while processing transaction") from exc
-    if not deletions:
-        return deletions
 
+
+def _lock_reference_writes(db: DbReadBase) -> None:
+    """Serialize reference checks with database writers until commit."""
     # Acquire the writer lock before reading the map. PostgreSQL row locks
     # alone would still let another writer insert a new backlink.
     if is_sqlite(db):
         db.dbapi.execute("DELETE FROM reference WHERE 1 = 0")
     else:
         db.dbapi.execute("LOCK TABLE reference IN SHARE ROW EXCLUSIVE MODE")
-    return deletions
 
 
-def _check_delete_references(
-    db: DbReadBase, deletions: set[tuple[str, str]], referrers: set[tuple[str, str]]
+def _check_replay_references(
+    db: DbReadBase,
+    deletions: set[tuple[str, str]],
+    referrers: set[tuple[str, str]],
+    written: set[tuple[str, str]],
 ) -> None:
-    """Check the surviving objects themselves for links to deleted targets."""
-    for ref_class, ref_handle in sorted(referrers):
+    """Check the final links of written objects and outside referrers."""
+    existence: dict[tuple[str, str], bool] = {}
+
+    def exists(class_name: str, handle: str) -> bool:
+        key = (class_name, handle)
+        if key not in existence:
+            existence[key] = db.method("has_%s_handle", class_name)(handle)
+        return existence[key]
+
+    def references(ref_class: str, ref_handle: str):
         getter = db.method("get_%s_from_handle", ref_class)
         try:
             obj = getter(ref_handle)
         except HandleError:
-            continue
-        if obj is not None and any(
-            (target_class, target_handle) in deletions
-            for target_class, target_handle in obj.get_referenced_handles_recursively()
-        ):
-            abort_with_message(409, f"external_reference: {ref_class}")
+            return ()
+        return obj.get_referenced_handles_recursively() if obj is not None else ()
+
+    absent = {target for target in deletions if not exists(*target)}
+    if absent:
+        for ref_class, ref_handle in sorted(referrers - written):
+            if any(ref in absent for ref in references(ref_class, ref_handle)):
+                abort_with_message(409, f"external_reference: {ref_class}")
+    for ref_class, ref_handle in sorted(written):
+        for target_class, target_handle in references(ref_class, ref_handle):
+            if not exists(target_class, target_handle):
+                abort_with_message(409, f"missing_reference: {target_class}")
 
 
 def handle_delete(trans: DbTxn, class_name: str, handle: str) -> None:

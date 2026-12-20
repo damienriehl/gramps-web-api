@@ -27,6 +27,8 @@ from uuid import uuid4
 
 from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
+from gramps.gen.lib import Attribute, Event, EventRef, Family, Person
+from gramps.gen.lib.json_utils import object_to_dict
 
 from gramps_webapi.app import create_app
 from gramps_webapi.auth import add_user, get_guid, modify_user, user_db
@@ -179,7 +181,7 @@ class TestWriteGuards(unittest.TestCase):
 
                 response = self._replay([update, deletion], guard_references="true")
 
-                self._assert_conflict(response, "external_reference: Person")
+                self._assert_conflict(response, "missing_reference: Citation")
                 self.assertEqual(self._get(f"citations/{citation}").status_code, 200)
                 saved = self._get(f"people/{person}").json
                 self.assertEqual(
@@ -187,6 +189,92 @@ class TestWriteGuards(unittest.TestCase):
                     old["primary_name"]["first_name"],
                 )
                 self.assertEqual(saved["citation_list"], old["citation_list"])
+
+    def _unlink_citation(self):
+        citation, creation = self._add_citation()
+        person, person_creation = self._add_person(citation_handles=[citation])
+        old = person_creation[0]["new"]
+        response = self._replay(
+            [
+                {
+                    "type": "update",
+                    "_class": "Person",
+                    "handle": person,
+                    "old": old,
+                    "new": {**old, "citation_list": []},
+                }
+            ]
+        )
+        self.assertEqual(response.status_code, 200, response.json)
+        return creation, person, response.json
+
+    def test_guarded_update_only_inverse_refuses_missing_citation(self):
+        creation, person, unlink = self._unlink_citation()
+        self.assertEqual(self._replay(creation, undo=True).status_code, 200)
+
+        response = self._replay(unlink, undo=True, guard_references=True)
+
+        self._assert_conflict(response, "missing_reference: Citation")
+        self.assertEqual(self._get(f"people/{person}").json["citation_list"], [])
+
+    def test_guarded_commit_rechecks_references_after_preview(self):
+        creation, person, unlink = self._unlink_citation()
+        history = self._get("transactions/history/?sort=-id")
+        self.assertEqual(history.status_code, 200, history.json)
+        preview = self._get(f"transactions/history/{history.json[0]['id']}/undo")
+        self.assertEqual(preview.status_code, 200, preview.json)
+        self.assertTrue(preview.json["can_undo_without_force"])
+
+        # Commit a second writer's delete after the conflict preview.
+        self.assertEqual(self._replay(creation, undo=True).status_code, 200)
+        response = self._replay(unlink, undo=True, guard_references=True)
+
+        self._assert_conflict(response, "missing_reference: Citation")
+        self.assertEqual(self._get(f"people/{person}").json["citation_list"], [])
+
+    def test_guarded_replay_allows_deleting_and_recreating_a_referenced_handle(self):
+        note, creation = self._add_note()
+        person, _ = self._add_person(note)
+        add = creation[0]
+        delete = {**add, "type": "delete", "old": add["new"], "new": None}
+
+        response = self._replay([delete, add], guard_references=True)
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self._get(f"notes/{note}").status_code, 200)
+        self.assertEqual(self._get(f"people/{person}").json["note_list"], [note])
+
+    def test_guarded_replay_checks_nested_references(self):
+        missing_handle = uuid4().hex
+        person, event, family = Person(), Event(), Family()
+        event_ref = EventRef()
+        event_ref.set_reference_handle(missing_handle)
+        person.add_event_ref(event_ref)
+        attribute = Attribute()
+        attribute.add_citation(missing_handle)
+        event.add_attribute(attribute)
+        family.add_note(missing_handle)
+        for obj, target_class in (
+            (person, "Event"),
+            (event, "Citation"),
+            (family, "Note"),
+        ):
+            with self.subTest(target=target_class):
+                obj.handle = uuid4().hex
+                obj.gramps_id = f"X{obj.handle[:8]}"
+                response = self._replay(
+                    [
+                        {
+                            "type": "add",
+                            "_class": type(obj).__name__,
+                            "handle": obj.handle,
+                            "old": None,
+                            "new": object_to_dict(obj),
+                        }
+                    ],
+                    guard_references=True,
+                )
+                self._assert_conflict(response, f"missing_reference: {target_class}")
 
     def test_guarded_undo_allows_unlinking_a_surviving_referrer(self):
         person, person_creation = self._add_person()

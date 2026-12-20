@@ -41,6 +41,7 @@ from ...util.task_state import (
     reap,
     read_progress,
 )
+from ..artifacts import can_access_result
 from ..auth import has_permissions
 from ..blueprint import api_blueprint
 from ..tasks import get_task_result_cutoff
@@ -201,13 +202,9 @@ def _task_meta(task: AsyncResult) -> TaskMeta:
     return TaskMeta(state, result if payload is None else payload)
 
 
-def _row_meta(row: TaskTree | None, task_id: str) -> TaskMeta:
-    """Return state and result of a task from its row, in Celery's spelling.
-
-    Tasks without a tracked row (dispatched before the lifecycle was tracked
-    in the user database) are still looked up in the result backend.
-    """
-    if row is None or row.status == UNKNOWN:
+def _row_meta(row: TaskTree, task_id: str) -> TaskMeta:
+    """Return state and result of a tracked task in Celery's spelling."""
+    if row.status == UNKNOWN:
         return _task_meta(AsyncResult(task_id))
     if row.status == QUEUED:
         return TaskMeta("PENDING", None)
@@ -228,13 +225,13 @@ class TaskResource(ProtectedResource):
     def get(self, task_id: str):
         """Get info about a task."""
         row = user_db.session.get(TaskTree, task_id)
-        if row is not None:
-            tree = get_tree_from_jwt_or_fail()
-            if row.tree != tree:
-                abort(HTTPStatus.FORBIDDEN)
-            if row.status in ACTIVE:
-                reap(row.tree)
-                user_db.session.refresh(row)
+        if row is None or not can_access_result(
+            row.user_id, row.tree, row.result_private
+        ):
+            abort(HTTPStatus.NOT_FOUND)
+        if row.status in ACTIVE:
+            reap(row.tree)
+            user_db.session.refresh(row)
 
         meta = _row_meta(row, task_id)
         if meta.state == "FAILURE" and isinstance(meta.result, str):
@@ -249,17 +246,13 @@ class TaskResource(ProtectedResource):
             "info": serialized,
             "result": serialized,
         }
-        if row is not None:
-            result["task_id"] = row.task_id
-            result["name"] = row.name
-            result["status"] = row.status
-            result["created_at"] = row.created_at
-            result["user_id"] = row.user_id
-            if row.user_id:
-                user_row = user_db.session.get(User, row.user_id)
-                result["user_name"] = user_row.name if user_row else None
-            else:
-                result["user_name"] = None
+        result["task_id"] = row.task_id
+        result["name"] = row.name
+        result["status"] = row.status
+        result["created_at"] = row.created_at
+        result["user_id"] = row.user_id
+        user_row = user_db.session.get(User, row.user_id) if row.user_id else None
+        result["user_name"] = user_row.name if user_row else None
         return result
 
 

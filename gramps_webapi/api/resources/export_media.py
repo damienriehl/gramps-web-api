@@ -23,9 +23,11 @@ import os
 import re
 
 from flask import abort, current_app, jsonify, redirect, send_file
-from flask_jwt_extended import get_jwt_identity
+from flask_jwt_extended import get_jwt, get_jwt_identity
 
-from ...auth.const import PERM_VIEW_PRIVATE
+from ...auth.const import CLAIM_TOKEN_VERSION, PERM_VIEW_PRIVATE
+from ...types import ResponseReturnValue
+from ..artifacts import can_access_artifact, require_artifact_access
 from ..auth import has_permissions
 from ..media import (
     MediaHandlerS3,
@@ -44,7 +46,6 @@ from ..util import (
     get_tree_from_jwt_or_fail,
 )
 from . import ProtectedResource
-from gramps_webapi.types import ResponseReturnValue
 
 
 def get_limit() -> str:
@@ -58,20 +59,26 @@ class MediaArchiveResource(ProtectedResource):
     def post(self) -> ResponseReturnValue:
         """Create an archive of media files.
 
-        If an archive of the same media exists and can still be downloaded for
-        a while, it is returned instead. Only creating a new archive counts
-        towards the rate limit.
+        If the requester has an archive of the same media and can still
+        download it for a while, it is returned instead. Only creating a new
+        archive counts towards the rate limit.
         """
         # like downloading it, which needs the tree
         tree = get_tree_from_jwt_or_fail()
         user_id = get_jwt_identity()
         view_private = has_permissions({PERM_VIEW_PRIVATE})
         db_handle = get_db_handle()
-        file_name = get_archive_name(db_handle, include_private=view_private)
+        file_name = get_archive_name(
+            db_handle, include_private=view_private, user_id=user_id
+        )
         media_handler = get_media_handler(db_handle, tree=tree)
         info = media_handler.get_file_archive_info(tree, file_name)
         retention = current_app.config["EXPORT_RETENTION_SECONDS"]
-        if info is not None and is_archive_reusable(info[0], retention):
+        if (
+            info is not None
+            and is_archive_reusable(info[0], retention)
+            and can_access_artifact("media_archive", file_name)
+        ):
             return (
                 jsonify(
                     {
@@ -89,6 +96,7 @@ class MediaArchiveResource(ProtectedResource):
                 user_id=user_id,
                 view_private=view_private,
                 file_name=file_name,
+                token_version=get_jwt()[CLAIM_TOKEN_VERSION],
             )
         if isinstance(task, AsyncResult):
             return make_task_response(task)
@@ -111,6 +119,7 @@ class MediaArchiveFileResource(ProtectedResource):
             abort_with_message(422, "Invalid filename")
 
         tree = get_tree_from_jwt_or_fail()
+        require_artifact_access("media_archive", filename)
         retention = current_app.config["EXPORT_RETENTION_SECONDS"]
         media_handler = get_media_handler(get_db_handle(), tree=tree)
         if isinstance(media_handler, MediaHandlerS3):

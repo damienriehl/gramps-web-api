@@ -86,14 +86,14 @@ def is_archive_reusable(created: float, retention: float) -> bool:
     return time.time() - created < retention - ARCHIVE_REUSE_MIN_REMAINING_SECONDS
 
 
-def get_archive_name(db_handle: DbReadBase, include_private: bool) -> str:
+def get_archive_name(db_handle: DbReadBase, include_private: bool, user_id: str) -> str:
     """Return the file name of the media archive for the current media.
 
-    Archives are named after what they contain, so that requesting an archive
-    again while the media haven't changed returns the existing one. Archives
-    with and without private media never share a name.
+    The same user can reuse an archive while the media haven't changed.
+    Archives with and without private media never share a name.
     """
     sha256 = hashlib.sha256(b"private" if include_private else b"public")
+    sha256.update(f"\0{user_id}".encode("utf-8"))
     media = sorted(
         (obj.handle, obj.path, obj.checksum)
         for obj in db_handle.iter_media()

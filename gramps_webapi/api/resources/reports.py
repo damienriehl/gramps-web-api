@@ -27,7 +27,7 @@ import time
 from typing import Dict
 
 from flask import abort, current_app, jsonify, send_file
-from flask_jwt_extended import get_jwt_identity
+from flask_jwt_extended import get_jwt, get_jwt_identity
 from webargs import fields, validate
 
 from gramps_webapi.types import ResponseReturnValue
@@ -35,8 +35,9 @@ from gramps_webapi.types import ResponseReturnValue
 from marshmallow import Schema
 from webargs import fields, validate
 
-from ...auth.const import PERM_VIEW_PRIVATE
+from ...auth.const import CLAIM_TOKEN_VERSION, PERM_VIEW_PRIVATE
 from ...const import MIME_TYPES
+from ..artifacts import discard_artifact, require_artifact_access
 from ..auth import has_permissions
 from ..blueprint import api_blueprint
 from ..report import check_report_id_exists, get_reports, run_report
@@ -45,7 +46,7 @@ from ..util import (
     abort_with_message,
     get_buffer_for_file,
     get_db_handle,
-    get_tree_from_jwt,
+    get_tree_from_jwt_or_fail,
 )
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
@@ -170,7 +171,7 @@ class ReportFileResource(ProtectedResource, GrampsJSONEncoder):
                 abort_with_message(422, "Report options must be a JSON object")
         if "of" in report_options:
             abort(422)
-        tree = get_tree_from_jwt()
+        tree = get_tree_from_jwt_or_fail()
         user_id = get_jwt_identity()
         task = run_task(
             generate_report,
@@ -180,6 +181,7 @@ class ReportFileResource(ProtectedResource, GrampsJSONEncoder):
             options=report_options,
             view_private=has_permissions({PERM_VIEW_PRIVATE}),
             locale=args["locale"],
+            token_version=get_jwt()[CLAIM_TOKEN_VERSION],
         )
         if isinstance(task, AsyncResult):
             return make_task_response(task)
@@ -200,17 +202,19 @@ class ReportFileResultResource(ProtectedResource, GrampsJSONEncoder):
         regex = re.compile(
             r"([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})(\.[\w\.]*)"
         )
-        match = regex.match(filename)
+        match = regex.fullmatch(filename)
         if not match:
             abort(422)
 
         assert match is not None  # mypy
+        require_artifact_access("report", filename)
         file_type = match.group(2)
         file_path = os.path.join(report_path, filename)
         if not os.path.isfile(file_path):
             abort(404)
         date_lastmod = time.localtime(os.path.getmtime(file_path))
         buffer = get_buffer_for_file(file_path, delete=True)
+        discard_artifact("report", filename)
         mime_type = "application/octet-stream"
         if file_type != ".pl" and file_type in mimetypes.types_map:
             mime_type = mimetypes.types_map[file_type]

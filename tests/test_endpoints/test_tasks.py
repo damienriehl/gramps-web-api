@@ -83,8 +83,7 @@ class TestTask(unittest.TestCase):
             "/api/tasks/nope",
             headers={"Authorization": "Bearer {}".format(token)},
         )
-        assert rv.status_code == 200
-        assert rv.json["state"] == "PENDING"
+        assert rv.status_code == 404
 
 
 def _make_app(name):
@@ -231,13 +230,22 @@ class TestTaskEndpoints(unittest.TestCase):
     def _auth(self, role_name):
         return {"Authorization": f"Bearer {self._token(role_name)}"}
 
-    def _insert_row(self, task_id, name="test_task", user_id=None, tree=None, **cols):
+    def _insert_row(
+        self,
+        task_id,
+        name="test_task",
+        user_id=None,
+        tree=None,
+        result_private=True,
+        **cols,
+    ):
         with self.app.app_context():
             row = TaskTree(
                 task_id=task_id,
                 tree=tree if tree is not None else self.tree,
                 user_id=user_id,
                 name=name,
+                result_private=result_private,
                 **cols,
             )
             user_db.session.add(row)
@@ -340,19 +348,16 @@ class TestTaskEndpoints(unittest.TestCase):
         rv = self.client.get("/api/tasks/any-id")
         assert rv.status_code == 401
 
-    def test_get_task_without_db_row_returns_pending(self):
-        """Unknown task ID: existing fields present, new metadata fields absent."""
+    def test_get_task_without_db_row_returns_not_found(self):
+        """An untracked result has no recorded audience."""
         rv = self.client.get("/api/tasks/no-such-id", headers=self._auth("member"))
-        assert rv.status_code == 200
-        assert rv.json["state"] == "PENDING"
-        assert rv.json.get("name") is None
-        assert rv.json.get("created_at") is None
+        assert rv.status_code == 404
 
     def test_get_task_with_db_row_returns_metadata(self):
         """Task with a DB row: all metadata fields present alongside state."""
         task_id = str(uuid.uuid4())
         self._insert_row(task_id, name="export_db", user_id=self.owner_id)
-        rv = self.client.get(f"/api/tasks/{task_id}", headers=self._auth("member"))
+        rv = self.client.get(f"/api/tasks/{task_id}", headers=self._auth("owner"))
         assert rv.status_code == 200
         assert rv.json["task_id"] == task_id
         assert rv.json["name"] == "export_db"
@@ -365,7 +370,7 @@ class TestTaskEndpoints(unittest.TestCase):
     def test_get_task_with_db_row_state_pending_without_redis(self):
         """DB row present but no Redis entry: state is PENDING."""
         task_id = str(uuid.uuid4())
-        self._insert_row(task_id, user_id=self.owner_id)
+        self._insert_row(task_id, user_id=self.member_id)
         rv = self.client.get(f"/api/tasks/{task_id}", headers=self._auth("member"))
         assert rv.status_code == 200
         assert rv.json["state"] == "PENDING"
@@ -401,13 +406,32 @@ class TestTaskEndpoints(unittest.TestCase):
         assert rv.status_code == 200
         assert rv.json["user_name"] == "ep_member"
 
-    def test_get_task_user_name_none_for_system_task(self):
-        """System tasks (null user_id) have user_name=None in the task detail."""
+    def test_get_system_task_result_returns_not_found(self):
+        """A system task has no authorized requester for its result."""
         task_id = str(uuid.uuid4())
-        self._insert_row(task_id, name="send_telemetry_task", user_id=None)
+        self._insert_row(task_id, name="send_telemetry_task", result_private=None)
         rv = self.client.get(f"/api/tasks/{task_id}", headers=self._auth("owner"))
-        assert rv.status_code == 200
-        assert rv.json["user_name"] is None
+        assert rv.status_code == 404
+
+    def test_owner_cannot_read_another_users_task_result(self):
+        task_id = str(uuid.uuid4())
+        self._insert_row(
+            task_id, user_id=self.member_id, status="succeeded", result='"private"'
+        )
+        rv = self.client.get(f"/api/tasks/{task_id}", headers=self._auth("owner"))
+        assert rv.status_code == 404
+
+    def test_get_legacy_task_returns_not_found(self):
+        task_id = str(uuid.uuid4())
+        self._insert_row(
+            task_id,
+            user_id=self.owner_id,
+            result_private=None,
+            status="succeeded",
+            result='"private"',
+        )
+        rv = self.client.get(f"/api/tasks/{task_id}", headers=self._auth("owner"))
+        assert rv.status_code == 404
 
     def test_get_task_failed_with_abort(self):
         """A task aborted via abort_with_message reports the API error shape."""
