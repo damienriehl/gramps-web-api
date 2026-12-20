@@ -147,13 +147,18 @@ def get_name(guid: str) -> str:
     return user_name
 
 
-def get_name_and_token_version(guid: str) -> tuple[str, int]:
-    """Get the username and refresh token version of an existing user by GUID."""
+def get_name_and_token_version(
+    guid: str, *, active_only: bool = False
+) -> tuple[str, int]:
+    """Get the username and token version by GUID, optionally requiring an active user."""
     try:
         query = user_db.session.query(  # pylint: disable=no-member
             User.name, User.token_version
         )
-        row = query.filter_by(id=guid).one_or_none()
+        query = query.filter_by(id=guid)
+        if active_only:
+            query = query.filter(User.role >= 0)
+        row = query.one_or_none()
     except StatementError as exc:
         raise ValueError(f"User ID {guid} not found") from exc
     if row is None:
@@ -1152,7 +1157,7 @@ class User(user_db.Model):  # type: ignore
     # nullable in the schema, but always set via the default
     role: Mapped[int] = mapped_column(sa.Integer, nullable=True, default=0)
     tree: Mapped[str | None] = mapped_column(sa.String, index=True)
-    # copied into refresh tokens; increasing it makes all existing ones invalid
+    # Copied into JWTs issued for a user. Increasing it revokes versioned JWTs.
     token_version: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default="0"
     )

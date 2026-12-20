@@ -89,21 +89,31 @@ def get_tokens(
     include_refresh: bool = False,
     fresh: bool = False,
     oidc_provider: str | None = None,
-):
+    *,
+    token_version: int | None = None,
+    scope: str | None = None,
+) -> dict[str, str]:
     """Create access token (and refresh token if desired)."""
-    claims: dict[str, Any] = {"permissions": list(permissions)}
+    user_id = str(user_id)
+    if token_version is None:
+        _, token_version = get_name_and_token_version(user_id)
+    claims: dict[str, Any] = {
+        "permissions": list(permissions),
+        CLAIM_TOKEN_VERSION: token_version,
+    }
     if tree_id:
         claims["tree"] = tree_id
     if oidc_provider:
         claims["oidc_provider"] = oidc_provider
+    if scope is not None:
+        claims["scope"] = scope
     access_token = create_access_token(
-        identity=str(user_id), additional_claims=claims, fresh=fresh
+        identity=user_id, additional_claims=claims, fresh=fresh
     )
     if not include_refresh:
         return {"access_token": access_token}
-    _, token_version = get_name_and_token_version(str(user_id))
     refresh_token = create_refresh_token(
-        identity=str(user_id), additional_claims={CLAIM_TOKEN_VERSION: token_version}
+        identity=user_id, additional_claims={CLAIM_TOKEN_VERSION: token_version}
     )
     return {
         "access_token": access_token,
@@ -120,9 +130,9 @@ def issue_access_token(
     again on every call, so a token issued here always reflects the user's
     current state.
 
-    With a persistent access token ``scope``, the permissions are narrowed to
-    the scope's allowlist in ``ACCESS_TOKEN_SCOPE_PERMISSIONS``; without one
-    (token refresh), the user keeps all of their permissions.
+    A persistent access token's ``scope`` is included in the JWT and narrows
+    permissions to the scope's allowlist in ``ACCESS_TOKEN_SCOPE_PERMISSIONS``.
+    A token refresh keeps all of the user's permissions.
 
     With a ``token_version`` (from a refresh token), the token is refused with
     403 if the user's version has moved on since, i.e. after a password change
@@ -144,8 +154,9 @@ def issue_access_token(
         user_id=user_id,
         permissions=permissions,
         tree_id=tree_id,
-        include_refresh=False,
-        fresh=False,
+        # Keep the version observed during authorization even if it now changes.
+        token_version=current_version,
+        scope=scope,
     )
 
 

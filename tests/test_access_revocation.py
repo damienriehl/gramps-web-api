@@ -1,0 +1,203 @@
+#
+# Gramps Web API - A RESTful API for the Gramps genealogy program
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+#
+
+"""Tests for JWT access-token revocation and scoped token claims."""
+
+from pathlib import Path
+
+import pytest
+from flask_jwt_extended import create_access_token, decode_token
+from gramps.cli.clidbman import CLIDbManager
+from gramps.gen.dbstate import DbState
+
+from gramps_webapi.app import create_app
+from gramps_webapi.auth import (
+    add_user,
+    create_user_access_token,
+    get_guid,
+    get_user_details,
+    modify_user,
+    user_db,
+)
+from gramps_webapi.auth.const import (
+    ACCESS_TOKEN_SCOPE_SYNC,
+    CLAIM_LIMITED_SCOPE,
+    CLAIM_TOKEN_VERSION,
+    PERMISSIONS,
+    ROLE_ADMIN,
+    ROLE_DISABLED,
+    ROLE_EDITOR,
+    ROLE_MEMBER,
+    ROLE_OWNER,
+    SCOPE_CREATE_ADMIN,
+    SCOPE_CREATE_OWNER,
+)
+from gramps_webapi.const import ENV_CONFIG_FILE, TEST_AUTH_CONFIG
+
+NOTES_URL = "/api/notes/"
+NOTE = {"_class": "Note", "text": {"_class": "StyledText", "string": "Test note"}}
+
+
+@pytest.fixture
+def tree():
+    name = "Test access token revocation"
+    manager = CLIDbManager(DbState())
+    path, _ = manager.create_new_db_cli(name, dbid="sqlite")
+    try:
+        yield Path(path).name
+    finally:
+        manager.remove_database(name)
+
+
+@pytest.fixture
+def app(monkeypatch):
+    monkeypatch.setenv(ENV_CONFIG_FILE, TEST_AUTH_CONFIG)
+    app = create_app(
+        config={
+            "TESTING": True,
+            "MEDIA_PREFIX_TREE": True,
+            "RATELIMIT_ENABLED": False,
+            "DISABLE_TELEMETRY": True,
+        },
+        config_from_env=False,
+    )
+    with app.app_context():
+        user_db.create_all()
+    return app
+
+
+@pytest.fixture
+def editor(app, tree):
+    with app.app_context():
+        add_user(name="editor", password="test-password", role=ROLE_EDITOR, tree=tree)
+    return "editor"
+
+
+def auth_header(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def login(client, username):
+    response = client.post(
+        "/api/token/", json={"username": username, "password": "test-password"}
+    )
+    assert response.status_code == 200, response.json
+    return response.json
+
+
+def assert_revoked(response):
+    assert response.status_code == 401
+    assert response.json["message"] == "Token has been revoked"
+
+
+def test_disabling_editor_revokes_access_token(app, editor):
+    client = app.test_client()
+    tokens = login(client, editor)
+    headers = auth_header(tokens["access_token"])
+    assert client.post(NOTES_URL, headers=headers, json=NOTE).status_code == 201
+    assert client.get(NOTES_URL, headers=headers).status_code == 200
+
+    with app.app_context():
+        claims = decode_token(tokens["access_token"])
+        refresh_claims = decode_token(tokens["refresh_token"])
+        assert claims[CLAIM_TOKEN_VERSION] == refresh_claims[CLAIM_TOKEN_VERSION] == 0
+        assert "scope" not in claims
+        modify_user(name=editor, role=ROLE_DISABLED)
+
+    assert_revoked(client.post(NOTES_URL, headers=headers, json=NOTE))
+    assert_revoked(client.get(NOTES_URL, headers=headers))
+    refresh = client.post(
+        "/api/token/refresh/", headers=auth_header(tokens["refresh_token"])
+    )
+    assert refresh.status_code == 403
+    assert refresh.json["error"]["message"] == "Token has been revoked"
+
+    with app.app_context():
+        modify_user(name=editor, role=ROLE_MEMBER)
+
+    assert_revoked(client.post(NOTES_URL, headers=headers, json=NOTE))
+    assert_revoked(client.get(NOTES_URL, headers=headers))
+    new_headers = auth_header(login(client, editor)["access_token"])
+    assert client.get(NOTES_URL, headers=new_headers).status_code == 200
+    assert client.post(NOTES_URL, headers=new_headers, json=NOTE).status_code == 403
+
+
+def test_pre_upgrade_access_token_works(app, editor, tree):
+    with app.app_context():
+        token = create_access_token(
+            identity=str(get_guid(editor)),
+            additional_claims={
+                "permissions": list(PERMISSIONS[ROLE_EDITOR]),
+                "tree": tree,
+            },
+        )
+        # Exercise the migration exception with a version that has moved.
+        modify_user(name=editor, password="new-test-password")
+
+    response = app.test_client().get(NOTES_URL, headers=auth_header(token))
+    assert response.status_code == 200
+
+
+def test_sync_exchange_marks_scope_and_revokes_with_account(app, editor):
+    with app.app_context():
+        _, persistent_token = create_user_access_token(
+            editor, ACCESS_TOKEN_SCOPE_SYNC, "Test device"
+        )
+
+    client = app.test_client()
+    exchange = client.post("/api/token/sync/", json={"token": persistent_token})
+    assert exchange.status_code == 200, exchange.json
+    token = exchange.json["access_token"]
+    with app.app_context():
+        claims = decode_token(token)
+    assert claims["scope"] == ACCESS_TOKEN_SCOPE_SYNC
+    assert claims[CLAIM_TOKEN_VERSION] == 0
+    headers = auth_header(token)
+    assert client.get(NOTES_URL, headers=headers).status_code == 200
+
+    with app.app_context():
+        modify_user(name=editor, role=ROLE_DISABLED)
+
+    assert_revoked(client.get(NOTES_URL, headers=headers))
+
+
+@pytest.mark.parametrize(
+    ("with_tree", "scope", "role"),
+    [(True, SCOPE_CREATE_OWNER, ROLE_OWNER), (False, SCOPE_CREATE_ADMIN, ROLE_ADMIN)],
+)
+def test_create_owner_flow(app, tree, with_tree, scope, role):
+    client = app.test_client()
+    tree_arg = {"tree": tree} if with_tree else {}
+    response = client.post("/api/token/create_owner/", json=tree_arg)
+    assert response.status_code == 201, response.json
+    token = response.json["access_token"]
+    with app.app_context():
+        assert decode_token(token)[CLAIM_LIMITED_SCOPE] == scope
+
+    response = client.post(
+        "/api/users/first-user/create_owner/",
+        headers=auth_header(token),
+        json={
+            "password": "test-password",
+            "full_name": "First User",
+            "email": "first@example.com",
+            **tree_arg,
+        },
+    )
+    assert response.status_code == 201, response.json
+    with app.app_context():
+        assert get_user_details("first-user")["role"] == role

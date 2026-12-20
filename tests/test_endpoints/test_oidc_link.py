@@ -267,7 +267,8 @@ class TestOIDCLink(unittest.TestCase):
         with self.app.app_context():
             modify_user(name=self.user, role=ROLE_DISABLED)
         rv = self._complete(code, headers=header)
-        self.assertEqual(rv.status_code, 403)
+        self.assertEqual(rv.status_code, 401)
+        self.assertEqual(rv.json["message"], "Token has been revoked")
         self.assertIsNone(self._owner(sub))
 
     def test_link_needs_a_fresh_login(self):

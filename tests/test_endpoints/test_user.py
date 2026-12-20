@@ -49,6 +49,7 @@ from gramps_webapi.auth import (
 )
 from gramps_webapi.auth.const import (
     CLAIM_LIMITED_SCOPE,
+    PERMISSIONS,
     ROLE_ADMIN,
     ROLE_DISABLED,
     ROLE_MEMBER,
@@ -248,9 +249,17 @@ class TestUser(unittest.TestCase):
             json={"old_password": "123", "new_password": "456"},
         )
         assert rv.status_code == 201
+        new_token = rv.json["access_token"]
         rv = self.client.post(
             BASE_URL + "/users/-/password/change",
             headers={"Authorization": f"Bearer {token}"},
+            json={"old_password": "123", "new_password": "456"},
+        )
+        assert rv.status_code == 401
+        assert rv.json["message"] == "Token has been revoked"
+        rv = self.client.post(
+            BASE_URL + "/users/-/password/change",
+            headers={"Authorization": f"Bearer {new_token}"},
             json={"old_password": "123", "new_password": "456"},
         )
         assert rv.status_code == 403
@@ -1663,7 +1672,7 @@ class TestUser(unittest.TestCase):
         assert details["role"] == ROLE_ADMIN
 
     def test_edit_by_unknown_caller_forbidden(self):
-        """A caller whose own user cannot be found is refused, not let through."""
+        """Deleting the caller revokes their JWT and prevents edits with older JWTs."""
         with self.app.app_context():
             add_user(name="owner3", password="123", role=ROLE_OWNER, tree=self.tree)
         rv = self.client.post(
@@ -1673,13 +1682,22 @@ class TestUser(unittest.TestCase):
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
         with self.app.app_context():
+            legacy_token = create_access_token(
+                identity=str(get_guid("owner3")),
+                additional_claims={
+                    "tree": self.tree,
+                    "permissions": list(PERMISSIONS[ROLE_OWNER]),
+                },
+                fresh=True,
+            )
             delete_user("owner3")
-        rv = self.client.put(
-            BASE_URL + "/users/admin/",
-            headers={"Authorization": f"Bearer {token_owner}"},
-            json={"email": "takeover@example.com"},
-        )
-        assert rv.status_code == 403
+        for token, status in ((token_owner, 401), (legacy_token, 403)):
+            rv = self.client.put(
+                BASE_URL + "/users/admin/",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"email": "takeover@example.com"},
+            )
+            assert rv.status_code == status
         assert get_user_details("admin")["email"] == "admin@example.com"
 
     def test_edit_equal_role_allowed(self):

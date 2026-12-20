@@ -22,11 +22,44 @@
 from functools import wraps
 from typing import Iterable
 
-from flask import abort
+from flask import abort, current_app, request
 from flask_jwt_extended import get_jwt, verify_jwt_in_request
 from flask_jwt_extended.exceptions import NoAuthorizationError
 
-from ..auth.const import CLAIM_LIMITED_SCOPE
+from ..auth import get_name_and_token_version
+from ..auth.const import (
+    CLAIM_LIMITED_SCOPE,
+    CLAIM_TOKEN_VERSION,
+    SCOPE_CREATE_ADMIN,
+    SCOPE_CREATE_OWNER,
+)
+
+
+def is_access_token_revoked(_header: dict, claims: dict) -> bool:
+    """Check access-token revocation with one indexed user lookup per request.
+
+    Refresh tokens are checked by the refresh endpoint. Bootstrap tokens have
+    no user, and tokens issued before access-token versioning may run until expiry.
+    """
+    if (
+        claims["type"] == "refresh"
+        or claims.get(CLAIM_LIMITED_SCOPE) in (SCOPE_CREATE_ADMIN, SCOPE_CREATE_OWNER)
+        or CLAIM_TOKEN_VERSION not in claims
+    ):
+        return False
+
+    # Telemetry and the endpoint can verify the same token in one request.
+    checks = request.environ.setdefault("gramps_webapi.jwt_revocation", {})
+    token_id = claims["jti"]
+    if token_id not in checks:
+        user_id = claims[current_app.config["JWT_IDENTITY_CLAIM"]]
+        try:
+            _, current_version = get_name_and_token_version(user_id, active_only=True)
+        except ValueError:
+            checks[token_id] = True
+        else:
+            checks[token_id] = claims[CLAIM_TOKEN_VERSION] != current_version
+    return checks[token_id]
 
 
 def jwt_required(func):

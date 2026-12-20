@@ -18,8 +18,19 @@ Set `GRAMPSWEB_JWT_ACCESS_TOKEN_EXPIRES` in the environment or
 `JWT_ACCESS_TOKEN_EXPIRES` in the Python config file to control the access-token
 lifetime. The default is 900 seconds and the minimum is 120 seconds. Use integer
 seconds, a string containing integer seconds, or a `datetime.timedelta` in the
-config file. Shorter lifetimes reduce how long an already-issued access token can
-be used after an account is disabled.
+config file.
+
+User session access tokens carry a `token_version` claim. Disabling a user or
+changing their token version (for example, by changing their password) revokes
+those tokens on the next request. The API returns HTTP 401 with the JSON message
+`Token has been revoked`. Re-enabling the user keeps the old tokens revoked.
+During a rolling upgrade, access tokens issued without a `token_version`
+claim are accepted until they expire. Refresh tokens continue to use the refresh
+endpoint's version check. Bootstrap tokens for creating an owner or admin still
+work without a user account.
+
+Access tokens exchanged from a persistent scoped token include a `scope` claim
+with its scope name, such as `sync`.
 
 ## Related projects
 

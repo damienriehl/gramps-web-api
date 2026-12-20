@@ -40,6 +40,7 @@ from PIL import Image
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from .api import api_blueprint
+from .api.auth import is_access_token_revoked
 from .api.cache import persistent_cache, request_cache, thumbnail_cache
 from .api.deprecations import DEPRECATED_ENV_OPTIONS, check_deprecations
 from .api.ratelimiter import limiter, limiter_per_tree, limiter_per_user
@@ -200,7 +201,8 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
         gramps_config.set("database.port", str(app.config["POSTGRES_PORT"]))
 
     # instantiate JWT manager
-    JWTManager(app)
+    jwt = JWTManager(app)
+    jwt.token_in_blocklist_loader(is_access_token_revoked)
 
     app.config["SQLALCHEMY_DATABASE_URI"] = app.config["USER_DB_URI"]
     user_db.init_app(app)
