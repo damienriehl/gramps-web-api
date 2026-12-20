@@ -252,6 +252,9 @@ def modify_user(
 ) -> None:
     """Modify an existing user.
 
+    A password change or lower role increments the token version once,
+    revoking existing versioned access and refresh tokens.
+
     `person_handle` None removes the link to a person. When the user moves to
     another tree, the link is removed unless a new one is given.
     """
@@ -261,16 +264,13 @@ def modify_user(
         user.name = name_new
     if password is not None:
         user.pwhash = hash_password(password)
-        # a new password ends every existing session
+    if password is not None or (role is not None and role < (user.role or 0)):
         user.token_version = (user.token_version or 0) + 1
     if fullname is not None:
         user.fullname = fullname
     if email is not None:
         user.email = email
     if role is not None:
-        if role < 0 <= (user.role or 0):
-            # disabling an account ends every existing session
-            user.token_version = (user.token_version or 0) + 1
         user.role = role
     if tree is not None:
         # in a single-tree setup, an empty tree is the configured tree

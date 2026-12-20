@@ -135,8 +135,8 @@ def issue_access_token(
     A token refresh keeps all of the user's permissions.
 
     With a ``token_version`` (from a refresh token), the token is refused with
-    403 if the user's version has moved on since, i.e. after a password change
-    or after the account was disabled.
+    403 if the user's token version has changed, for example after a password
+    change or a role reduction.
     """
     try:
         username, current_version = get_name_and_token_version(user_id)

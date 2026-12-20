@@ -29,6 +29,7 @@ from gramps_webapi.auth import (
     add_user,
     create_user_access_token,
     get_guid,
+    get_name_and_token_version,
     get_user_details,
     modify_user,
     user_db,
@@ -134,6 +135,53 @@ def test_disabling_editor_revokes_access_token(app, editor):
     new_headers = auth_header(login(client, editor)["access_token"])
     assert client.get(NOTES_URL, headers=new_headers).status_code == 200
     assert client.post(NOTES_URL, headers=new_headers, json=NOTE).status_code == 403
+
+
+def test_demoting_editor_revokes_session_tokens(app, editor):
+    client = app.test_client()
+    tokens = login(client, editor)
+    headers = auth_header(tokens["access_token"])
+    assert client.post(NOTES_URL, headers=headers, json=NOTE).status_code == 201
+
+    with app.app_context():
+        modify_user(name=editor, role=ROLE_MEMBER)
+
+    assert_revoked(client.post(NOTES_URL, headers=headers, json=NOTE))
+    assert_revoked(client.get(NOTES_URL, headers=headers))
+    refresh = client.post(
+        "/api/token/refresh/", headers=auth_header(tokens["refresh_token"])
+    )
+    assert refresh.status_code == 403
+    assert refresh.json["error"]["message"] == "Token has been revoked"
+
+    new_headers = auth_header(login(client, editor)["access_token"])
+    assert client.get(NOTES_URL, headers=new_headers).status_code == 200
+    assert client.post(NOTES_URL, headers=new_headers, json=NOTE).status_code == 403
+
+
+@pytest.mark.parametrize("new_role", [ROLE_MEMBER, ROLE_EDITOR])
+def test_promotion_or_unchanged_role_preserves_access_token(app, tree, new_role):
+    with app.app_context():
+        add_user(name="member", password="test-password", role=ROLE_MEMBER, tree=tree)
+
+    client = app.test_client()
+    headers = auth_header(login(client, "member")["access_token"])
+
+    with app.app_context():
+        modify_user(name="member", role=new_role)
+
+    assert client.get(NOTES_URL, headers=headers).status_code == 200
+
+
+def test_demotion_with_password_change_increments_token_version_once(app, editor):
+    with app.app_context():
+        guid = str(get_guid(editor))
+        _, original_version = get_name_and_token_version(guid)
+
+        modify_user(name=editor, password="new-test-password", role=ROLE_DISABLED)
+
+        _, new_version = get_name_and_token_version(guid)
+        assert new_version == original_version + 1
 
 
 def test_pre_upgrade_access_token_works(app, editor, tree):
