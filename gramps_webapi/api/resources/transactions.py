@@ -21,10 +21,10 @@
 
 import json
 
-from marshmallow import Schema
 from flask import Response, request
 from flask_jwt_extended import get_jwt_identity
 from gramps.gen.db.dbconst import TXNADD, TXNDEL, TXNUPD
+from marshmallow import Schema
 from webargs import fields
 
 from ...auth.const import PERM_ADD_OBJ, PERM_DEL_OBJ, PERM_EDIT_OBJ
@@ -64,10 +64,22 @@ class TransactionsQueryArgs(Schema):
             "description": "If true, force applying the transaction even if objects have been modified."
         },
     )
+    guard_references = fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "Reject deletes referenced by objects outside the payload with HTTP 409."
+                " Guarded replay is synchronous even when background is requested."
+            )
+        },
+    )
     background = fields.Boolean(
         load_default=False,
         metadata={
-        "description": "If true and Celery is configured, apply the transactions in the background and return HTTP 202. Use this for anything but a few objects.",
+            "description": (
+                "With Celery configured, apply the transaction in the background and"
+                " return HTTP 202. Applies to requests without the reference guard."
+            ),
         },
     )
 
@@ -92,7 +104,7 @@ class TransactionsResource(ProtectedResource):
         To create, modify, or delete individual records, use the object
         endpoints (e.g. `POST /people/`) instead. Unless `force` is set, the
         transaction is rejected if any object's `old` state no longer matches
-        the database. Set `background` for anything but a few objects.
+        the database. Use `background` for large unguarded transactions.
         """
         require_permissions([PERM_ADD_OBJ, PERM_EDIT_OBJ, PERM_DEL_OBJ])
         payload = request.json
@@ -103,7 +115,7 @@ class TransactionsResource(ProtectedResource):
             payload = reverse_transaction(payload)
         tree = get_tree_from_jwt_or_fail()
         user_id = get_jwt_identity()
-        if args["background"]:
+        if args["background"] and not args["guard_references"]:
             task = run_task(
                 process_transactions,
                 tree=tree,
@@ -122,6 +134,7 @@ class TransactionsResource(ProtectedResource):
                 payload=payload,
                 force=args["force"],
                 message=args["message"],
+                guard_references=args["guard_references"],
             )
         except ValueError as exc:
             abort_with_message(400, str(exc))

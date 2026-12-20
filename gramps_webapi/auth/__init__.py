@@ -135,6 +135,18 @@ def get_guid(name: str) -> str:
     return user_id
 
 
+def lock_user_identity(name: str, expected_id: uuid.UUID) -> bool:
+    """Match a username and GUID and lock that identity until the session ends."""
+    # As in merge_users, a no-op update obtains the write lock on SQLite
+    # and locks the matching user row on PostgreSQL.
+    result = user_db.session.execute(  # pylint: disable=no-member
+        sa.update(User)
+        .where(User.name == name, User.id == expected_id)
+        .values(name=User.name)
+    )
+    return result.rowcount == 1
+
+
 def get_name(guid: str) -> str:
     """Get the username of an existing user by GUID."""
     try:

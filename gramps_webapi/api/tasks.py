@@ -85,6 +85,7 @@ from .media import (
 from .media_importer import MediaImporter
 from .report import run_report
 from .resources.bulk_edit import edit_objects_by_handle
+from .resources.db_backend import is_sqlite
 from .resources.delete import (
     delete_all_objects,
     delete_objects_by_handle,
@@ -1022,6 +1023,7 @@ def apply_transactions(
     payload: list[dict],
     force: bool,
     message: str = "Raw transaction",
+    guard_references: bool = False,
 ) -> list[dict]:
     """Apply a set of database transactions without updating search indices."""
     num_people_deleted = sum(
@@ -1039,6 +1041,8 @@ def apply_transactions(
     )
     try:
         with DbTxn(message, db_handle) as trans:
+            if guard_references:
+                _check_delete_references(db_handle, payload)
             for item in payload:
                 try:
                     class_name = item["_class"]
@@ -1082,6 +1086,28 @@ def apply_transactions(
     if media_changed:
         run_task(update_media_usage_task, tree=tree, user_id=user_id)
     return trans_dict
+
+
+def _check_delete_references(db: DbReadBase, payload: list[dict]) -> None:
+    """Refuse external backlinks while holding the reference-map write lock."""
+    try:
+        deletions = [item["handle"] for item in payload if item["type"] == "delete"]
+        if not deletions:
+            return
+        touched = {(item["_class"], item["handle"]) for item in payload}
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Error while processing transaction") from exc
+
+    # Acquire the writer lock before reading the map. PostgreSQL row locks
+    # alone would still let another writer insert a new backlink.
+    if is_sqlite(db):
+        db.dbapi.execute("DELETE FROM reference WHERE 1 = 0")
+    else:
+        db.dbapi.execute("LOCK TABLE reference IN SHARE ROW EXCLUSIVE MODE")
+    for handle in deletions:
+        for ref_class, ref_handle in db.find_backlink_handles(handle):
+            if (ref_class, ref_handle) not in touched:
+                abort_with_message(409, f"external_reference: {ref_class}")
 
 
 def handle_delete(trans: DbTxn, class_name: str, handle: str) -> None:

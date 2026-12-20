@@ -22,7 +22,8 @@
 
 import datetime
 from gettext import NullTranslations
-from typing import Callable, Optional, Tuple
+from typing import Callable, Optional
+from uuid import UUID
 
 from flask import abort, current_app, jsonify, render_template, request
 from flask_jwt_extended import (
@@ -51,7 +52,9 @@ from ...auth import (
     get_user_details,
     get_user_details_page,
     get_user_oidc_accounts,
+    lock_user_identity,
     modify_user,
+    user_db,
 )
 from ...auth.oidc_helpers import is_local_auth_disabled, is_oidc_enabled
 from ...auth.const import (
@@ -235,11 +238,39 @@ def check_person_links(user_details: list[dict]) -> None:
             details["person_handle"] = None
 
 
+def get_write_user_id(user_name: str, expected_id: UUID | None) -> str:
+    """Resolve a target for a write, locking the name-to-ID match if requested."""
+    if expected_id is None:
+        return str(get_guid(user_name))
+    if not lock_user_identity(user_name, expected_id):
+        abort_with_message(409, "expected_id mismatch")
+    return str(expected_id)
+
+
+def guard_token_user(user_name: str, user_id: str, expected_id: UUID | None) -> None:
+    """Apply the identity guard when the token supplies the user ID."""
+    if expected_id is not None:
+        if str(expected_id) != user_id:
+            abort_with_message(409, "expected_id mismatch")
+        get_write_user_id(user_name, expected_id)
+
+
+class ExpectedUserQueryArgs(Schema):
+    """Query arguments for operations on an existing user."""
+
+    expected_id = fields.UUID(
+        load_default=None,
+        metadata={"description": "Require the addressed user to have this UUID."},
+    )
+
+
 class UserChangeBase(ProtectedResource):
     """Base class for user change endpoints."""
 
-    def prepare_edit(self, user_name: str) -> Tuple[str, bool]:
-        """Cheks to do before processing the request."""
+    def prepare_edit(
+        self, user_name: str, expected_id: UUID | None
+    ) -> tuple[str, str, bool]:
+        """Resolve and authorize the account being edited."""
         if user_name == "-":
             require_permissions([PERM_EDIT_OWN_USER])
             user_id = get_jwt_identity()
@@ -247,10 +278,11 @@ class UserChangeBase(ProtectedResource):
                 user_name = get_name(user_id)
             except ValueError:
                 abort_with_message(401, "User not found for token ID")
+            guard_token_user(user_name, user_id, expected_id)
             other_tree = False
         else:
             try:
-                user_id = get_guid(user_name)
+                user_id = get_write_user_id(user_name, expected_id)
             except ValueError:
                 abort_with_message(404, "User with this name does not exist")
             source_tree = get_tree_from_jwt()
@@ -262,7 +294,7 @@ class UserChangeBase(ProtectedResource):
                 require_permissions([PERM_EDIT_OTHER_TREE_USER])
                 other_tree = True
             abort_if_higher_role(user_id)
-        return user_name, other_tree
+        return user_name, user_id, other_tree
 
 
 class UsersListArgsSchema(Schema):
@@ -507,8 +539,9 @@ class UserResource(UserChangeBase):
 
         return jsonify(details), 200
 
+    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query")
     @api_blueprint.arguments(UserPutBodyArgs, location="json")
-    def put(self, args, user_name: str):
+    def put(self, query, args, user_name: str):
         """Update a user's details.
 
         With `password`, sets another user's password without their old one,
@@ -519,10 +552,11 @@ class UserResource(UserChangeBase):
             # users may not choose who they are; editing other users is what
             # owners may do, so they can still link themselves
             require_permissions([PERM_EDIT_OTHER_USER])
-        user_name, other_tree = self.prepare_edit(user_name)
+        user_name, user_id, other_tree = self.prepare_edit(
+            user_name, query["expected_id"]
+        )
 
         if "password" in args:
-            user_id = get_guid(user_name)
             if is_own_user(user_id):
                 abort_with_message(
                     400, "Use the password change endpoint for your own password"
@@ -540,8 +574,7 @@ class UserResource(UserChangeBase):
                 abort_with_message(400, "Username cannot be a reserved name")
             try:
                 existing_id = get_guid(new_name)
-                current_id = get_guid(user_name)
-                if existing_id != current_id:
+                if str(existing_id) != user_id:
                     abort_with_message(409, "Username already exists")
             except ValueError:
                 pass
@@ -563,16 +596,13 @@ class UserResource(UserChangeBase):
         if "role" in args and args["role"] < ROLE_ADMIN and not is_single_tree():
             # demoting a site admin: only admins may be treeless, since a
             # non-admin without a tree could never obtain a token
-            try:
-                current_tree = get_tree_id_or_none(get_guid(user_name))
-            except ValueError:
-                current_tree = None
+            current_tree = get_tree_id_or_none(user_id)
             if not args.get("tree") and not current_tree:
                 abort_with_message(422, "Tree is required")
         if (
             "role" in args
             and args["role"] < ROLE_OWNER
-            and is_own_user(get_guid(user_name))
+            and is_own_user(user_id)
         ):
             # demoting oneself below owner: refuse if this would leave the
             # tree without anyone able to administer it
@@ -581,7 +611,7 @@ class UserResource(UserChangeBase):
                 "Cannot downgrade the only owner or higher user of a tree",
             )
         if args.get("person_handle"):
-            self.abort_unless_person_exists(user_name, args)
+            self.abort_unless_person_exists(user_id, args)
         try:
             modify_user(
                 name=user_name,
@@ -598,10 +628,10 @@ class UserResource(UserChangeBase):
         return "", 200
 
     @staticmethod
-    def abort_unless_person_exists(user_name: str, args: dict) -> None:
+    def abort_unless_person_exists(user_id: str, args: dict) -> None:
         """Abort unless the person to link exists in the user's tree."""
         # with a new tree, the person must be in that one
-        tree = args.get("tree") or get_tree_id_or_none(get_guid(user_name))
+        tree = args.get("tree") or get_tree_id_or_none(user_id)
         if not tree:
             abort_with_message(422, "User has no tree")
         if tree == get_tree_from_jwt():
@@ -654,13 +684,14 @@ class UserResource(UserChangeBase):
             abort_with_message(409, str(exc))
         return "", 201
 
-    def delete(self, user_name: str):
+    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query")
+    def delete(self, query, user_name: str):
         """Delete a user."""
         if user_name == "-":
             # Deleting the own user is currently not allowed
             abort(404)
         try:
-            user_id = get_guid(name=user_name)
+            user_id = get_write_user_id(user_name, query["expected_id"])
         except ValueError:
             abort(404)  # user not found
         source_tree = get_tree_from_jwt()
@@ -706,8 +737,8 @@ def locale_claims(locale: Optional[str]) -> dict:
     return {CLAIM_LOCALE: locale} if locale else {}
 
 
-class EmailLocaleQueryArgs(Schema):
-    """Query arguments of endpoints that send an e-mail."""
+class UserEmailQueryArgs(ExpectedUserQueryArgs):
+    """Query arguments for sending e-mail to an existing user."""
 
     locale = email_locale_field()
 
@@ -962,8 +993,9 @@ class UserChangePasswordResource(UserChangeBase):
     """Resource for changing a user password."""
 
     @api_blueprint.response(201, UserChangePasswordResponseSchema)
+    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query")
     @api_blueprint.arguments(UserChangePasswordBodyArgs, location="json")
-    def post(self, args, user_name: str):
+    def post(self, query, args, user_name: str):
         """Post new password.
 
         A new password ends every existing session of the user. When users
@@ -971,13 +1003,12 @@ class UserChangePasswordResource(UserChangeBase):
         refresh token so that this session continues; otherwise it is empty.
         """
         abort_if_local_auth_disabled()
-        user_name, _ = self.prepare_edit(user_name)
+        user_name, user_id, _ = self.prepare_edit(user_name, query["expected_id"])
         if not args["new_password"]:
             abort_with_message(400, "Empty password provided")
         if not authorized(user_name, args["old_password"]):
             abort_with_message(403, "Old password incorrect")
         modify_user(name=user_name, password=args["new_password"])
-        user_id = get_guid(user_name)
         if not is_own_user(user_id):
             return {}, 201
         tree_id, permissions = get_tree_id_and_permissions(
@@ -996,10 +1027,13 @@ class UserTriggerResetPasswordResource(Resource):
     """Resource for obtaining a one-time JWT for password reset."""
 
     @limiter.limit("1/second")
-    @api_blueprint.arguments(EmailLocaleQueryArgs, location="query")
+    @api_blueprint.arguments(UserEmailQueryArgs, location="query")
     def post(self, args, user_name):
         """Post username to initiate the password reset."""
         abort_if_local_auth_disabled()
+        expected_id = args["expected_id"]
+        if expected_id is not None:
+            get_write_user_id(user_name, expected_id)
         if user_name == "-":
             return "", 201
         details = get_user_details(user_name)
@@ -1014,6 +1048,8 @@ class UserTriggerResetPasswordResource(Resource):
             expires_delta=datetime.timedelta(hours=1),
             locale=args["locale"],
         )
+        if expected_id is not None:
+            user_db.session.rollback()  # release the identity lock before dispatch
         try:
             run_task(
                 send_email_reset_password,
@@ -1057,7 +1093,7 @@ def create_reset_password_token(
 class UserWelcomeResource(ProtectedResource):
     """Resource for sending a welcome e-mail to a new user."""
 
-    @api_blueprint.arguments(EmailLocaleQueryArgs, location="query")
+    @api_blueprint.arguments(UserEmailQueryArgs, location="query")
     def post(self, args, user_name: str):
         """Send a user an e-mail with a link to choose their password.
 
@@ -1071,7 +1107,7 @@ class UserWelcomeResource(ProtectedResource):
         # reveal user names to everybody
         require_permissions([PERM_ADD_USER])
         try:
-            user_id = get_guid(name=user_name)
+            user_id = get_write_user_id(user_name, args["expected_id"])
         except ValueError:
             abort_with_message(404, "User does not exist")
         # the same permissions as for adding the user in the first place
@@ -1093,6 +1129,8 @@ class UserWelcomeResource(ProtectedResource):
             locale=args["locale"],
         )
         own_details = get_user_details(get_name(get_jwt_identity())) or {}
+        if args["expected_id"] is not None:
+            user_db.session.rollback()  # release the identity lock before dispatch
         run_task(
             send_email_welcome,
             email=email,
@@ -1156,8 +1194,9 @@ class UserResetPasswordResource(Resource):
     """Resource for resetting a user password."""
 
     @jwt_limited_scope_required
+    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query")
     @api_blueprint.arguments(UserResetPasswordBodyArgs, location="json")
-    def post(self, args):
+    def post(self, query, args):
         """Post new password."""
         abort_if_local_auth_disabled()
         if not args["new_password"]:
@@ -1171,6 +1210,7 @@ class UserResetPasswordResource(Resource):
             username = get_name(user_id)
         except ValueError:
             abort_with_message(401, "User not found for token ID")
+        guard_token_user(username, user_id, query["expected_id"])
         # the old PW hash is stored in the reset JWT to check if the token has
         # been used already
         if claims["old_hash"] != get_pwhash(username):
@@ -1255,7 +1295,8 @@ class UserResetPasswordResource(Resource):
 class UserConfirmEmailResource(LimitedScopeProtectedResource):
     """Resource for confirming an email address."""
 
-    def get(self):
+    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query")
+    def get(self, query):
         """Show email confirmation dialog."""
         user_id = get_jwt_identity()
         try:
@@ -1266,6 +1307,7 @@ class UserConfirmEmailResource(LimitedScopeProtectedResource):
         if claims[CLAIM_LIMITED_SCOPE] != SCOPE_CONF_EMAIL:
             # This is a wrong token!
             abort_with_message(403, "Wrong token")
+        guard_token_user(username, user_id, query["expected_id"])
         current_details = get_user_details(username)
         assert current_details is not None  # for type checker
         # the email is stored in the JWT

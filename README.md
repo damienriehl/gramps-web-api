@@ -34,6 +34,21 @@ or admin still work without a user account.
 Access tokens exchanged from a persistent scoped token include a `scope` claim
 with its scope name, such as `sync`.
 
+`POST /api/transactions/?guard_references=true` checks the reference map in
+the replay's write transaction before applying any changes. If an object
+outside the payload references a record being deleted, the entire replay
+returns HTTP 409 with `external_reference: <ReferrerClass>`. This also applies
+to replays with `undo=true`. The guard defaults to false. Guarded replay runs
+synchronously even if `background=true` is supplied.
+
+Pass the user's `user_id` as `expected_id=<uuid>` to guard
+`PUT /api/users/<user_name>/`, including changes to passwords and person links.
+The server returns HTTP 409 with `expected_id mismatch` if the addressed account
+does not match and applies no changes. The same query parameter is supported
+when deleting an existing user, changing a password, requesting a welcome or
+password reset email, submitting a password reset, or confirming an email.
+The parameter is optional on each route.
+
 ## Related projects
 
 - Gramps Web frontend repository: https://github.com/gramps-project/gramps-web
