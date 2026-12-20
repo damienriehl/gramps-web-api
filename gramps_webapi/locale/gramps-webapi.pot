@@ -164,6 +164,10 @@ msgid "Use \"Forgot password\" on the login page to get a new link."
 msgstr ""
 
 #: gramps_webapi/api/resources/user.py
+msgid "This link has already been used"
+msgstr ""
+
+#: gramps_webapi/api/resources/user.py
 msgid "This link has expired"
 msgstr ""
 
@@ -173,10 +177,6 @@ msgstr ""
 
 #: gramps_webapi/api/resources/user.py
 msgid "Check that you opened the whole link from the e-mail."
-msgstr ""
-
-#: gramps_webapi/api/resources/user.py
-msgid "This link has already been used"
 msgstr ""
 
 #: gramps_webapi/api/resources/user.py
