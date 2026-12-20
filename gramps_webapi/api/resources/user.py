@@ -35,7 +35,7 @@ from flask_jwt_extended import (
 )
 from flask_jwt_extended.exceptions import JWTExtendedException
 from jwt.exceptions import ExpiredSignatureError, PyJWTError
-from marshmallow import Schema, validate
+from marshmallow import EXCLUDE, Schema, validate
 from webargs import fields
 
 from ...auth import (
@@ -539,7 +539,7 @@ class UserResource(UserChangeBase):
 
         return jsonify(details), 200
 
-    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query")
+    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query", unknown=EXCLUDE)
     @api_blueprint.arguments(UserPutBodyArgs, location="json")
     def put(self, query, args, user_name: str):
         """Update a user's details.
@@ -684,7 +684,7 @@ class UserResource(UserChangeBase):
             abort_with_message(409, str(exc))
         return "", 201
 
-    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query")
+    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query", unknown=EXCLUDE)
     def delete(self, query, user_name: str):
         """Delete a user."""
         if user_name == "-":
@@ -993,7 +993,7 @@ class UserChangePasswordResource(UserChangeBase):
     """Resource for changing a user password."""
 
     @api_blueprint.response(201, UserChangePasswordResponseSchema)
-    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query")
+    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query", unknown=EXCLUDE)
     @api_blueprint.arguments(UserChangePasswordBodyArgs, location="json")
     def post(self, query, args, user_name: str):
         """Post new password.
@@ -1194,9 +1194,8 @@ class UserResetPasswordResource(Resource):
     """Resource for resetting a user password."""
 
     @jwt_limited_scope_required
-    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query")
     @api_blueprint.arguments(UserResetPasswordBodyArgs, location="json")
-    def post(self, query, args):
+    def post(self, args):
         """Post new password."""
         abort_if_local_auth_disabled()
         if not args["new_password"]:
@@ -1210,7 +1209,6 @@ class UserResetPasswordResource(Resource):
             username = get_name(user_id)
         except ValueError:
             abort_with_message(401, "User not found for token ID")
-        guard_token_user(username, user_id, query["expected_id"])
         # the old PW hash is stored in the reset JWT to check if the token has
         # been used already
         if claims["old_hash"] != get_pwhash(username):
@@ -1295,8 +1293,7 @@ class UserResetPasswordResource(Resource):
 class UserConfirmEmailResource(LimitedScopeProtectedResource):
     """Resource for confirming an email address."""
 
-    @api_blueprint.arguments(ExpectedUserQueryArgs, location="query")
-    def get(self, query):
+    def get(self):
         """Show email confirmation dialog."""
         user_id = get_jwt_identity()
         try:
@@ -1307,7 +1304,6 @@ class UserConfirmEmailResource(LimitedScopeProtectedResource):
         if claims[CLAIM_LIMITED_SCOPE] != SCOPE_CONF_EMAIL:
             # This is a wrong token!
             abort_with_message(403, "Wrong token")
-        guard_token_user(username, user_id, query["expected_id"])
         current_details = get_user_details(username)
         assert current_details is not None  # for type checker
         # the email is stored in the JWT

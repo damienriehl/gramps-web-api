@@ -45,9 +45,8 @@ Pass the user's `user_id` as `expected_id=<uuid>` to guard
 `PUT /api/users/<user_name>/`, including changes to passwords and person links.
 The server returns HTTP 409 with `expected_id mismatch` if the addressed account
 does not match and applies no changes. The same query parameter is supported
-when deleting an existing user, changing a password, requesting a welcome or
-password reset email, submitting a password reset, or confirming an email.
-The parameter is optional on each route.
+when deleting an existing user, changing a password, or requesting a welcome or
+password reset email. The parameter is optional on each route.
 
 ## Related projects
 

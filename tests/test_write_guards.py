@@ -61,7 +61,8 @@ class TestWriteGuards(unittest.TestCase):
             self.member_id = get_guid("member")
         token = self._login("owner", "owner-pw")
         self.assertEqual(token.status_code, 200, token.json)
-        self.headers = {"Authorization": f"Bearer {token.json['access_token']}"}
+        self.access_token = token.json["access_token"]
+        self.headers = {"Authorization": f"Bearer {self.access_token}"}
 
     def _login(self, username, password):
         return self.client.post(
@@ -162,9 +163,8 @@ class TestWriteGuards(unittest.TestCase):
         person, _ = self._add_person()
         response = self.client.put(
             "/api/users/member/",
-            query_string={"expected_id": str(self.member_id)},
+            query_string={"expected_id": str(self.member_id), "jwt": self.access_token},
             json={"password": "new-pw", "person_handle": person},
-            headers=self.headers,
         )
 
         self.assertEqual(response.status_code, 200, response.json)
@@ -220,6 +220,25 @@ class TestWriteGuards(unittest.TestCase):
         self._assert_conflict(response, "expected_id mismatch")
         self.assertEqual(self._login("member", "member-pw").status_code, 200)
 
+    def test_delete_accepts_query_jwt_with_expected_id(self):
+        response = self.client.delete(
+            "/api/users/member/",
+            query_string={"expected_id": str(self.member_id), "jwt": self.access_token},
+        )
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self._get("users/member/").status_code, 404)
+
+    def test_password_change_accepts_query_jwt_with_expected_id(self):
+        response = self.client.post(
+            "/api/users/member/password/change",
+            query_string={"expected_id": str(self.member_id), "jwt": self.access_token},
+            json={"old_password": "member-pw", "new_password": "new-pw"},
+        )
+
+        self.assertEqual(response.status_code, 201, response.json)
+        self.assertEqual(self._login("member", "new-pw").status_code, 200)
+
     def test_user_email_routes_only_dispatch_for_the_expected_id(self):
         for path in ("welcome/", "password/reset/trigger/"):
             with self.subTest(path=path):
@@ -235,10 +254,11 @@ class TestWriteGuards(unittest.TestCase):
 
                     response = self.client.post(
                         url,
-                        query_string={"expected_id": str(self.member_id)},
+                        query_string={"expected_id": str(self.member_id), "locale": "de"},
                         headers=self.headers,
                     )
                     self.assertEqual(response.status_code, 201, response.json)
                     self.assertEqual(
                         dispatch.call_args.kwargs["email"], "member@example.com"
                     )
+                    self.assertEqual(dispatch.call_args.kwargs["locale"], "de")

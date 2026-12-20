@@ -330,7 +330,7 @@ class TestUser(unittest.TestCase):
         # now that should work
         rv = self.client.post(
             BASE_URL + "/users/-/password/reset/",
-            headers={"Authorization": f"Bearer {token}"},
+            query_string={"jwt": token},
             json={"new_password": "789"},
         )
         self.assertEqual(rv.status_code, 201)
