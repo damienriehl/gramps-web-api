@@ -103,6 +103,7 @@ def client(monkeypatch, tmp_path):
             assert response.status_code == 201, response.json
         (tmp_path / PRIVATE_MEDIA).write_text("Synthetic private media")
         media = Media()
+        media.set_handle(uuid4().hex)
         media.gramps_id = "O0001"
         media.set_path(PRIVATE_MEDIA)
         media.set_mime_type("text/plain")
