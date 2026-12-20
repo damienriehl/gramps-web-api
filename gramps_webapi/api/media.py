@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import time
@@ -38,6 +39,13 @@ from gramps.gen.utils.file import expand_media_path
 from ..auth import get_tree_usage, set_tree_usage
 from ..types import FilenameOrPath
 from ..util import get_extension
+from .artifacts import (
+    Audience,
+    can_access_artifact,
+    can_access_audience,
+    decode_audience,
+    discard_artifact,
+)
 from .file import (
     FileHandler,
     LocalFileHandler,
@@ -142,6 +150,7 @@ def delete_expired_local_archives(retention: float) -> None:
         try:
             if path.stat().st_mtime < cutoff:
                 path.unlink()
+                discard_artifact(path)
         except FileNotFoundError:
             pass  # removed by a concurrent export
 
@@ -200,7 +209,7 @@ class MediaHandlerBase:
     def get_file_archive_info(
         self, tree: str, file_name: str
     ) -> tuple[float, int] | None:
-        """Return the creation time and size of a media archive, if it exists."""
+        """Return the creation time and size of an accessible media archive."""
         raise NotImplementedError
 
 
@@ -294,8 +303,10 @@ class MediaHandlerLocal(MediaHandlerBase):
     def get_file_archive_info(
         self, tree: str, file_name: str
     ) -> tuple[float, int] | None:
-        """Return the creation time and size of a media archive, if it exists."""
+        """Return the creation time and size of an accessible media archive."""
         path = os.path.join(get_local_archive_dir(tree), file_name)
+        if not can_access_artifact(path):
+            return None
         try:
             stat = os.stat(path)
         except FileNotFoundError:
@@ -470,6 +481,8 @@ class MediaHandlerS3(MediaHandlerBase):
         tree: str,
         retention: float,
         file_name: str | None = None,
+        *,
+        audience: Audience,
     ) -> None:
         """Upload a media archive and delete expired archives.
 
@@ -483,7 +496,10 @@ class MediaHandlerS3(MediaHandlerBase):
             str(zip_filename),
             self.bucket_name,
             key,
-            ExtraArgs={"ContentType": "application/zip"},
+            ExtraArgs={
+                "ContentType": "application/zip",
+                "Metadata": {"audience": json.dumps(audience)},
+            },
         )
         cutoff = time.time() - retention - ARCHIVE_GRACE_SECONDS
         # covers all trees under this handler's prefix
@@ -494,40 +510,43 @@ class MediaHandlerS3(MediaHandlerBase):
                 if obj["Key"] != key and obj["LastModified"].timestamp() < cutoff:
                     client.delete_object(Bucket=self.bucket_name, Key=obj["Key"])
 
-    def get_file_archive_info(
-        self, tree: str, file_name: str
-    ) -> tuple[float, int] | None:
-        """Return the creation time and size of a media archive, if it exists."""
+    def _head_authorized_archive(self, client, key: str) -> dict | None:
+        """Read metadata for an existing archive authorized for this request."""
         from botocore.exceptions import ClientError
 
-        from .s3 import get_client
-
-        client = get_client(self.endpoint_url)
-        key = self._get_archive_key(tree, file_name)
         try:
             head = client.head_object(Bucket=self.bucket_name, Key=key)
         except ClientError as exc:
             if exc.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
                 return None
             raise
+        audience = decode_audience(head.get("Metadata", {}).get("audience"))
+        return head if can_access_audience(audience) else None
+
+    def get_file_archive_info(
+        self, tree: str, file_name: str
+    ) -> tuple[float, int] | None:
+        """Return the creation time and size of an accessible media archive."""
+        from .s3 import get_client
+
+        client = get_client(self.endpoint_url)
+        key = self._get_archive_key(tree, file_name)
+        head = self._head_authorized_archive(client, key)
+        if head is None:
+            return None
         return head["LastModified"].timestamp(), head["ContentLength"]
 
     def get_file_archive_url(
         self, tree: str, file_name: str, retention: float
     ) -> str | None:
         """Return a presigned download URL for an unexpired media archive."""
-        from botocore.exceptions import ClientError
-
         from .s3 import get_client
 
         client = get_client(self.endpoint_url)
         key = self._get_archive_key(tree, file_name)
-        try:
-            head = client.head_object(Bucket=self.bucket_name, Key=key)
-        except ClientError as exc:
-            if exc.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
-                return None
-            raise
+        head = self._head_authorized_archive(client, key)
+        if head is None:
+            return None
         created = head["LastModified"].timestamp()
         if is_archive_expired(created, retention):
             return None

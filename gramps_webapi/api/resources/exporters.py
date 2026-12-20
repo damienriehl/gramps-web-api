@@ -272,15 +272,14 @@ class ExporterFileResultResource(ProtectedResource, GrampsJSONEncoder):
         if not match:
             abort_with_message(422, "Invalid filename")
         assert match is not None  # mypy
-        require_artifact_access("export", filename)
-
         file_type = match.group(2)
         file_path = os.path.join(export_path, filename)
+        require_artifact_access(file_path)
         if not os.path.isfile(file_path):
             abort(404)
         date_lastmod = time.localtime(os.path.getmtime(file_path))
         buffer = get_buffer_for_file(file_path, delete=True)
-        discard_artifact("export", filename)
+        discard_artifact(file_path)
         mime_type = "application/octet-stream"
         if file_type != ".pl" and file_type in mimetypes.types_map:
             mime_type = mimetypes.types_map[file_type]

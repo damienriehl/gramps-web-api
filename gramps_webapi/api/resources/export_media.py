@@ -27,7 +27,7 @@ from flask_jwt_extended import get_jwt, get_jwt_identity
 
 from ...auth.const import CLAIM_TOKEN_VERSION, PERM_VIEW_PRIVATE
 from ...types import ResponseReturnValue
-from ..artifacts import can_access_artifact, require_artifact_access
+from ..artifacts import require_artifact_access
 from ..auth import has_permissions
 from ..media import (
     MediaHandlerS3,
@@ -74,11 +74,7 @@ class MediaArchiveResource(ProtectedResource):
         media_handler = get_media_handler(db_handle, tree=tree)
         info = media_handler.get_file_archive_info(tree, file_name)
         retention = current_app.config["EXPORT_RETENTION_SECONDS"]
-        if (
-            info is not None
-            and is_archive_reusable(info[0], retention)
-            and can_access_artifact("media_archive", file_name)
-        ):
+        if info is not None and is_archive_reusable(info[0], retention):
             return (
                 jsonify(
                     {
@@ -119,7 +115,6 @@ class MediaArchiveFileResource(ProtectedResource):
             abort_with_message(422, "Invalid filename")
 
         tree = get_tree_from_jwt_or_fail()
-        require_artifact_access("media_archive", filename)
         retention = current_app.config["EXPORT_RETENTION_SECONDS"]
         media_handler = get_media_handler(get_db_handle(), tree=tree)
         if isinstance(media_handler, MediaHandlerS3):
@@ -131,6 +126,7 @@ class MediaArchiveFileResource(ProtectedResource):
             return redirect(url, 307)
 
         file_path = os.path.join(get_local_archive_dir(tree), filename)
+        require_artifact_access(file_path)
         try:
             created = os.path.getmtime(file_path)
         except FileNotFoundError:

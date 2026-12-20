@@ -65,9 +65,10 @@ from ..util.task_state import (
     mark_failed,
     progress_reporter,
     run_tracked,
+    store_task_audience,
 )
 from ..verify_lib import run_verify
-from .artifacts import record_artifact
+from .artifacts import Audience, record_artifact
 from .auth import account_authorizes
 from .backup import (
     extract_data,
@@ -166,27 +167,9 @@ def _acquire(
     """
     tree = kwargs.get("tree")
     user_id = kwargs.get("user_id")
-    result_private = None
-    if tree and user_id and has_request_context():
-        try:
-            claims = get_jwt()
-        except RuntimeError:
-            claims = {}
-        if (
-            CLAIM_TOKEN_VERSION in claims
-            and not claims.get(CLAIM_LIMITED_SCOPE)
-            and claims.get("tree") == tree
-            and get_jwt_identity() == user_id
-        ):
-            # Tasks without an explicit visibility setting may return private data.
-            result_private = kwargs.get(
-                "view_private", kwargs.get("include_private", True)
-            )
     try:
         _purge_expired_task_rows()
-        return acquire(
-            task_id, task.name, tree, user_id, lock_key, result_private=result_private
-        )
+        return acquire(task_id, task.name, tree, user_id, lock_key)
     except TaskLocked as exc:
         abort_with_message(
             HTTPStatus.CONFLICT,
@@ -210,6 +193,28 @@ def _acquire(
             exc_info=True,
         )
         return None
+
+
+def _request_audience(kwargs: dict) -> Audience | None:
+    """Identify the requester authorized to poll this job for its result."""
+    tree = kwargs.get("tree")
+    user_id = kwargs.get("user_id")
+    if not tree or not user_id or not has_request_context():
+        return None
+    try:
+        claims = get_jwt()
+    except RuntimeError:
+        return None
+    if (
+        CLAIM_TOKEN_VERSION not in claims
+        or claims.get(CLAIM_LIMITED_SCOPE)
+        or claims.get("tree") != tree
+        or get_jwt_identity() != user_id
+    ):
+        return None
+    # Tasks without an explicit visibility setting may return private data.
+    private = kwargs.get("view_private", kwargs.get("include_private", True))
+    return Audience(user_id=user_id, tree=tree, private=private)
 
 
 def run_task(task: Task, **kwargs) -> Union[AsyncResult, Any]:
@@ -241,6 +246,9 @@ def run_task(task: Task, **kwargs) -> Union[AsyncResult, Any]:
     if holder_id is not None:
         return AsyncResult(holder_id)
     try:
+        audience = _request_audience(kwargs)
+        if audience is not None:
+            store_task_audience(task_id, dict(audience))
         return task.apply_async(kwargs=kwargs, task_id=task_id)
     except Exception as exc:
         try:
@@ -736,7 +744,6 @@ def _require_job_authorization(
 
 
 def _publish_processed_file(
-    kind: str,
     directory: str,
     filename: str,
     tree: str,
@@ -744,14 +751,17 @@ def _publish_processed_file(
     view_private: bool,
     token_version: int | None,
 ) -> None:
+    file_path = os.path.join(current_app.config[directory], filename)
     try:
         _require_job_authorization(
             tree, user_id, token_version, {PERM_VIEW_PRIVATE} if view_private else set()
         )
-        record_artifact(kind, tree, filename, user_id, view_private)
+        record_artifact(
+            file_path, Audience(user_id=user_id, tree=tree, private=view_private)
+        )
     except Exception:
         try:
-            os.remove(os.path.join(current_app.config[directory], filename))
+            os.remove(file_path)
         except FileNotFoundError:
             pass
         raise
@@ -787,7 +797,7 @@ def export_db(
         close_db(db_handle)
 
     _publish_processed_file(
-        "export", "EXPORT_DIR", file_name, tree, user_id, view_private, token_version
+        "EXPORT_DIR", file_name, tree, user_id, view_private, token_version
     )
     extension = file_type.lstrip(".")
     return {
@@ -826,7 +836,7 @@ def generate_report(
         close_db(db_handle)
 
     _publish_processed_file(
-        "report", "REPORT_DIR", file_name, tree, user_id, view_private, token_version
+        "REPORT_DIR", file_name, tree, user_id, view_private, token_version
     )
     return {
         "file_name": file_name,
@@ -882,18 +892,25 @@ def export_media(
     try:
         _require_job_authorization(tree, user_id, token_version, permissions)
         file_size = os.path.getsize(partial_filename)
+        file_path = os.path.join(archive_dir, file_name)
+        audience = Audience(user_id=user_id, tree=tree, private=view_private)
         if isinstance(media_handler, MediaHandlerS3):
             # serve the archive from object storage rather than through the API
             media_handler.upload_file_archive(
-                partial_filename, tree=tree, retention=retention, file_name=file_name
+                partial_filename,
+                tree=tree,
+                retention=retention,
+                file_name=file_name,
+                audience=audience,
             )
         else:
-            os.replace(partial_filename, os.path.join(archive_dir, file_name))
+            os.replace(partial_filename, file_path)
+        _require_job_authorization(tree, user_id, token_version, permissions)
+        if not isinstance(media_handler, MediaHandlerS3):
+            record_artifact(file_path, audience)
     finally:
         if os.path.exists(partial_filename):
             os.remove(partial_filename)
-    _require_job_authorization(tree, user_id, token_version, permissions)
-    record_artifact("media_archive", tree, file_name, user_id, view_private, retention)
     return {
         "file_name": file_name,
         "url": f"/api/media/archive/{file_name}",

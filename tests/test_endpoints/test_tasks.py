@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
 import pytest
+from celery import Celery
 from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
 
@@ -38,7 +39,7 @@ from gramps_webapi.auth.const import (
     ROLE_OWNER,
 )
 from gramps_webapi.const import ENV_CONFIG_FILE, TEST_AUTH_CONFIG
-from gramps_webapi.util.task_state import acquire
+from gramps_webapi.util.task_state import acquire, store_task_audience
 
 
 @pytest.mark.usefixtures("celery_session_app")
@@ -195,6 +196,11 @@ class TestTaskEndpoints(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app, cls.dbman, cls.tree = _make_app("TestTaskEndpoints")
+        celery = Celery(backend="cache+memory://", set_as_current=False)
+        cls.enterClassContext(
+            patch("gramps_webapi.util.task_state.current_celery_app", celery)
+        )
+        cls.app.config["CELERY_CONFIG"] = {"result_backend": "cache+memory://"}
         cls.client = cls.app.test_client()
         with cls.app.app_context():
             user_db.create_all()
@@ -236,7 +242,7 @@ class TestTaskEndpoints(unittest.TestCase):
         name="test_task",
         user_id=None,
         tree=None,
-        result_private=True,
+        record_audience=True,
         **cols,
     ):
         with self.app.app_context():
@@ -245,11 +251,14 @@ class TestTaskEndpoints(unittest.TestCase):
                 tree=tree if tree is not None else self.tree,
                 user_id=user_id,
                 name=name,
-                result_private=result_private,
                 **cols,
             )
             user_db.session.add(row)
             user_db.session.commit()
+            if record_audience and user_id is not None:
+                store_task_audience(
+                    task_id, {"user_id": user_id, "tree": row.tree, "private": True}
+                )
 
     # --- GET /api/tasks/ ---
 
@@ -356,7 +365,9 @@ class TestTaskEndpoints(unittest.TestCase):
     def test_get_task_with_db_row_returns_metadata(self):
         """Task with a DB row: all metadata fields present alongside state."""
         task_id = str(uuid.uuid4())
-        self._insert_row(task_id, name="export_db", user_id=self.owner_id)
+        self._insert_row(
+            task_id, name="export_db", user_id=self.owner_id, status="queued"
+        )
         rv = self.client.get(f"/api/tasks/{task_id}", headers=self._auth("owner"))
         assert rv.status_code == 200
         assert rv.json["task_id"] == task_id
@@ -370,7 +381,7 @@ class TestTaskEndpoints(unittest.TestCase):
     def test_get_task_with_db_row_state_pending_without_redis(self):
         """DB row present but no Redis entry: state is PENDING."""
         task_id = str(uuid.uuid4())
-        self._insert_row(task_id, user_id=self.member_id)
+        self._insert_row(task_id, user_id=self.member_id, status="queued")
         rv = self.client.get(f"/api/tasks/{task_id}", headers=self._auth("member"))
         assert rv.status_code == 200
         assert rv.json["state"] == "PENDING"
@@ -401,7 +412,9 @@ class TestTaskEndpoints(unittest.TestCase):
     def test_get_task_user_name_populated(self):
         """user_name is resolved from user_id in the task detail response."""
         task_id = str(uuid.uuid4())
-        self._insert_row(task_id, name="export_db", user_id=self.member_id)
+        self._insert_row(
+            task_id, name="export_db", user_id=self.member_id, status="queued"
+        )
         rv = self.client.get(f"/api/tasks/{task_id}", headers=self._auth("member"))
         assert rv.status_code == 200
         assert rv.json["user_name"] == "ep_member"
@@ -409,7 +422,7 @@ class TestTaskEndpoints(unittest.TestCase):
     def test_get_system_task_result_returns_not_found(self):
         """A system task has no authorized requester for its result."""
         task_id = str(uuid.uuid4())
-        self._insert_row(task_id, name="send_telemetry_task", result_private=None)
+        self._insert_row(task_id, name="send_telemetry_task")
         rv = self.client.get(f"/api/tasks/{task_id}", headers=self._auth("owner"))
         assert rv.status_code == 404
 
@@ -426,7 +439,7 @@ class TestTaskEndpoints(unittest.TestCase):
         self._insert_row(
             task_id,
             user_id=self.owner_id,
-            result_private=None,
+            record_audience=False,
             status="succeeded",
             result='"private"',
         )

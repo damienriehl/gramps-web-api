@@ -143,12 +143,15 @@ class TestMediaArchiv(unittest.TestCase):
         rv.close()
         # other archives are deleted after the grace period
         old = path.parent / f"{uuid.uuid4()}.zip"
+        old_sidecar = old.with_name(f".{old.name}.audience.json")
         old.write_bytes(b"")
+        old_sidecar.write_text("{}")
         expired -= ARCHIVE_GRACE_SECONDS
         os.utime(old, (expired, expired))
         os.utime(path, (expired, expired))
         self._create_archive(headers)
         assert not old.exists()
+        assert not old_sidecar.exists()
         assert path.exists()
 
     def test_archive_of_other_tree(self):

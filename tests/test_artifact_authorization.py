@@ -6,16 +6,18 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 from zipfile import ZipFile
 
+import boto3
 import pytest
+from celery import Celery
 from celery.result import AsyncResult
 from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
 from gramps.gen.lib import Media
 from gramps.gen.lib.json_utils import object_to_dict
+from moto import mock_aws
 from werkzeug.exceptions import HTTPException
 
 from gramps_webapi.api import tasks
-from gramps_webapi.api.media import MediaHandlerS3
 from gramps_webapi.app import create_app
 from gramps_webapi.auth import add_user, modify_user, user_db
 from gramps_webapi.auth.const import ROLE_DISABLED, ROLE_GUEST, ROLE_MEMBER, ROLE_OWNER
@@ -114,6 +116,17 @@ def client(monkeypatch, tmp_path):
         dbman.remove_database(name)
 
 
+@pytest.fixture
+def result_backend(client, monkeypatch):
+    """Allow polling and recording result metadata without Redis."""
+    celery = Celery(backend="cache+memory://", set_as_current=False)
+    monkeypatch.setattr("gramps_webapi.util.task_state.current_celery_app", celery)
+    monkeypatch.setitem(
+        client.application.config, "CELERY_CONFIG", {"result_backend": "cache+memory://"}
+    )
+    return celery.backend
+
+
 @pytest.mark.parametrize("endpoint", [EXPORT, ARCHIVE, REPORT])
 def test_private_file_requires_requester_and_current_private_access(client, endpoint):
     member_headers = headers(client, "member")
@@ -159,33 +172,42 @@ def test_processed_public_export_survives_requesters_demotion(client):
         assert response.status_code == 200
 
 
+@mock_aws
 def test_private_archive_is_authorized_before_signing_s3_redirect(client, monkeypatch):
+    s3 = boto3.resource("s3", region_name="us-east-1")
+    bucket = s3.create_bucket(Bucket="artifact-test")
+    monkeypatch.setitem(client.application.config, "MEDIA_BASE_DIR", "s3://artifact-test")
     member_headers = headers(client, "member")
     result = client.post(ARCHIVE, headers=member_headers)
     assert result.status_code == 201, result.json
     url = result.json["url"]
-    handler = Mock(spec=MediaHandlerS3)
-    handler.get_file_archive_url.return_value = "https://example.com/synthetic.zip"
-    monkeypatch.setattr(
-        "gramps_webapi.api.resources.export_media.get_media_handler",
-        lambda *args, **kwargs: handler,
-    )
     assert client.get(url, headers=member_headers).status_code == 307
-    handler.reset_mock()
 
-    with client.application.app_context():
-        modify_user("member", role=ROLE_GUEST)
+    with patch("botocore.signers.RequestSigner.generate_presigned_url") as sign:
+        with client.application.app_context():
+            modify_user("member", role=ROLE_GUEST)
+        response = client.get(url, headers=headers(client, "member"))
+        assert response.status_code == 404
+        assert "Location" not in response.headers
 
-    response = client.get(url, headers=headers(client, "member"))
-    assert response.status_code == 404
-    assert "Location" not in response.headers
-    handler.get_file_archive_url.assert_not_called()
+        # Even the original requester cannot download an object without metadata.
+        with client.application.app_context():
+            modify_user("member", role=ROLE_MEMBER)
+        (archive,) = bucket.objects.filter(Prefix="media_archives/")
+        bucket.put_object(Key=archive.key, Body=b"legacy archive")
+        response = client.get(url, headers=headers(client, "member"))
+        assert response.status_code == 404
+        assert "Location" not in response.headers
+        sign.assert_not_called()
 
 
-def test_processed_legacy_file_without_authorization_is_not_found(client):
+@pytest.mark.parametrize("sidecar", [None, "{", '{"private": false}'])
+def test_processed_file_without_valid_authorization_is_not_found(client, sidecar):
     path = Path(client.application.config["EXPORT_DIR"], f"{uuid4()}.gramps")
     path.parent.mkdir(exist_ok=True)
     path.write_bytes(b"old export")
+    if sidecar is not None:
+        path.with_name(f".{path.name}.audience.json").write_text(sidecar)
     response = client.get(
         f"{EXPORT}/processed/{path.name}", headers=headers(client, "owner")
     )
@@ -195,26 +217,26 @@ def test_processed_legacy_file_without_authorization_is_not_found(client):
 
 def dispatch(client, task, endpoint, username, **request_args):
     """Dispatch through the real endpoint without contacting a broker."""
-    task_id = str(uuid4())
-    result = Mock(spec=AsyncResult, id=task_id)
-    auth = headers(client, username)
-    with (
-        patch.dict(
-            client.application.config, CELERY_CONFIG={"task_always_eager": False}
-        ),
-        patch.object(task, "apply_async", return_value=result) as apply_async,
-    ):
-        response = client.post(endpoint, headers=auth, **request_args)
+    def fake_send(*, task_id, kwargs):
+        return Mock(spec=AsyncResult, id=task_id)
+
+    with patch.object(task, "apply_async", side_effect=fake_send) as apply_async:
+        response = client.post(
+            endpoint, headers=headers(client, username), **request_args
+        )
     assert response.status_code == 202, response.json
-    assert apply_async.call_args.kwargs["task_id"] == task_id
+    call = apply_async.call_args.kwargs
+    assert call["task_id"] == response.json["task"]["id"]
     return (
         response.json["task"]["href"],
-        task_id,
-        apply_async.call_args.kwargs["kwargs"],
+        call["task_id"],
+        call["kwargs"],
     )
 
 
-def test_queued_transaction_rejects_disabled_requester_before_writing(client):
+def test_queued_transaction_rejects_disabled_requester_before_writing(
+    client, result_backend
+):
     payload = note_payload()
     _, _, kwargs = dispatch(
         client, tasks.process_transactions, TRANSACTIONS, "owner", json=payload
@@ -233,7 +255,9 @@ def test_queued_transaction_rejects_disabled_requester_before_writing(client):
 
 
 @pytest.mark.parametrize("new_role", [ROLE_DISABLED, ROLE_GUEST, ROLE_MEMBER])
-def test_queued_export_rejects_revoked_version_before_opening_tree(client, new_role):
+def test_queued_export_rejects_revoked_version_before_opening_tree(
+    client, result_backend, new_role
+):
     _, _, kwargs = dispatch(client, tasks.export_db, EXPORT, "member")
     assert kwargs["token_version"] == 0
     with (
@@ -249,7 +273,9 @@ def test_queued_export_rejects_revoked_version_before_opening_tree(client, new_r
     open_db.assert_not_called()
 
 
-def test_export_rechecks_authorization_before_releasing_file(client, monkeypatch):
+def test_export_rechecks_authorization_before_releasing_file(
+    client, result_backend, monkeypatch
+):
     _, _, kwargs = dispatch(client, tasks.export_db, EXPORT, "member")
     real_export = tasks.run_export
 
@@ -265,10 +291,16 @@ def test_export_rechecks_authorization_before_releasing_file(client, monkeypatch
     assert not list(Path(client.application.config["EXPORT_DIR"]).glob("*.gramps"))
 
 
-def test_private_task_result_requires_requester_and_current_private_access(client):
+def test_private_task_result_requires_requester_and_current_private_access(
+    client, result_backend
+):
     href, task_id, kwargs = dispatch(client, tasks.export_db, EXPORT, "member")
+    response = client.get(href, headers=headers(client, "member"))
+    assert response.status_code == 200
+    assert response.json["state"] == "PENDING"
     with client.application.app_context():
         expected = run_tracked(task_id, lambda: tasks.export_db.run(**kwargs))
+    result_backend.store_result(task_id, expected, "SUCCESS")
     response = client.get(href, headers=headers(client, "member"))
     assert response.status_code == 200
     assert response.json["result_object"] == expected

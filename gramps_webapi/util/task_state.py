@@ -47,6 +47,7 @@ from typing import Any, Callable
 
 import sqlalchemy as sa
 from celery import current_app as current_celery_app
+from celery.states import SUCCESS
 from flask import current_app
 from gramps.gen.lib.json_utils import object_to_string
 from werkzeug.exceptions import HTTPException
@@ -162,13 +163,7 @@ def reap(tree: str | None) -> None:
 
 
 def acquire(
-    task_id: str,
-    name: str,
-    tree: str | None,
-    user_id: str | None,
-    lock_key: str | None,
-    *,
-    result_private: bool | None = None,
+    task_id: str, name: str, tree: str | None, user_id: str | None, lock_key: str | None
 ) -> str | None:
     """Record a task as queued, taking its lock if it has a key.
 
@@ -182,7 +177,6 @@ def acquire(
         task_id=task_id,
         tree=tree,
         user_id=user_id,
-        result_private=result_private,
         name=name,
         created_at=_now(),
         status=QUEUED,
@@ -423,3 +417,26 @@ def read_progress(task_id: str) -> Any:
     if meta.get("status") != PROGRESS:
         return None
     return meta.get("result")
+
+
+def store_task_audience(task_id: str, audience: dict[str, Any]) -> None:
+    """Store task result metadata before dispatch, with the backend's result TTL.
+
+    Use a separate key for this metadata so Celery's state transitions cannot
+    overwrite it. The metadata is available even while the task is queued.
+    """
+    current_celery_app.backend.store_result(f"{task_id}:audience", audience, SUCCESS)
+
+
+def read_task_audience(task_id: str) -> Any:
+    """Return the audience of a queued task's result, if still available."""
+    if not current_app.config["CELERY_CONFIG"]:
+        return None
+    try:
+        meta = current_celery_app.backend.get_task_meta(
+            f"{task_id}:audience", cache=False
+        )
+    except Exception:
+        logger.warning("Failed to read task audience", exc_info=True)
+        return None
+    return meta.get("result") if meta.get("status") == SUCCESS else None

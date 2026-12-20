@@ -40,12 +40,13 @@ from ...util.task_state import (
     UNKNOWN,
     reap,
     read_progress,
+    read_task_audience,
 )
-from ..artifacts import can_access_result
+from ..artifacts import can_access_audience
 from ..auth import has_permissions
 from ..blueprint import api_blueprint
 from ..tasks import get_task_result_cutoff
-from ..util import get_tree_from_jwt_or_fail
+from ..util import get_tree_from_jwt, get_tree_from_jwt_or_fail
 from . import ProtectedResource
 
 
@@ -225,8 +226,11 @@ class TaskResource(ProtectedResource):
     def get(self, task_id: str):
         """Get info about a task."""
         row = user_db.session.get(TaskTree, task_id)
-        if row is None or not can_access_result(
-            row.user_id, row.tree, row.result_private
+        if (
+            row is None
+            or row.user_id != get_jwt_identity()
+            or row.tree != get_tree_from_jwt()
+            or not can_access_audience(read_task_audience(task_id))
         ):
             abort(HTTPStatus.NOT_FOUND)
         if row.status in ACTIVE:

@@ -1370,8 +1370,6 @@ class TaskTree(user_db.Model):  # type: ignore
     task_id: Mapped[str] = mapped_column(sa.String(155), primary_key=True)
     tree: Mapped[str | None] = mapped_column(sa.String, index=True)
     user_id: Mapped[str | None] = mapped_column(sa.String, index=True)
-    # NULL identifies jobs without recorded authorization for result access.
-    result_private: Mapped[bool | None] = mapped_column(sa.Boolean)
     name: Mapped[str] = mapped_column(sa.String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime, nullable=False, server_default=sa.func.now()
@@ -1398,16 +1396,3 @@ class TaskTree(user_db.Model):  # type: ignore
     def __repr__(self):
         """Return string representation of instance."""
         return f"<TaskTree(task_id='{self.task_id}', tree='{self.tree}', name='{self.name}')>"
-
-
-class ArtifactAccess(user_db.Model):  # type: ignore
-    """Access recorded when a processed file is ready to download."""
-
-    __tablename__ = "artifact_access"
-
-    kind: Mapped[str] = mapped_column(sa.String, primary_key=True)
-    tree: Mapped[str] = mapped_column(sa.String, primary_key=True)
-    filename: Mapped[str] = mapped_column(sa.String, primary_key=True)
-    user_id: Mapped[str] = mapped_column(sa.String, nullable=False)
-    private: Mapped[bool] = mapped_column(sa.Boolean, nullable=False)
-    expires_at: Mapped[datetime | None] = mapped_column(sa.DateTime, index=True)
