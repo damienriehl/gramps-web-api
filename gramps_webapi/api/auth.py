@@ -24,7 +24,7 @@ from typing import Iterable
 
 from flask import abort, current_app, request
 from flask_jwt_extended import get_jwt, verify_jwt_in_request
-from flask_jwt_extended.exceptions import NoAuthorizationError
+from flask_jwt_extended.exceptions import NoAuthorizationError, RevokedTokenError
 
 from ..auth import get_name_and_token_version
 from ..auth.const import (
@@ -37,7 +37,11 @@ from ..auth.const import (
 )
 
 
-def is_access_token_revoked(_header: dict, claims: dict) -> bool:
+class EmailLinkVersionMismatch(RevokedTokenError):
+    """An e-mail link was revoked because the account version changed."""
+
+
+def is_access_token_revoked(header: dict, claims: dict) -> bool:
     """Check access-token revocation with one indexed user lookup per request.
 
     Refresh tokens are checked by the refresh endpoint. Bootstrap tokens have
@@ -53,19 +57,25 @@ def is_access_token_revoked(_header: dict, claims: dict) -> bool:
         return True
 
     # Telemetry and the endpoint can verify the same token in one request.
-    checks = request.environ.setdefault("gramps_webapi.jwt_revocation", {})
+    versions = request.environ.setdefault("gramps_webapi.jwt_revocation", {})
+    is_email_link = scope in (SCOPE_CONF_EMAIL, SCOPE_RESET_PW)
     token_id = claims["jti"]
-    if token_id not in checks:
+    if token_id not in versions:
         user_id = claims[current_app.config["JWT_IDENTITY_CLAIM"]]
         try:
-            _, current_version = get_name_and_token_version(
-                user_id, active_only=scope not in (SCOPE_CONF_EMAIL, SCOPE_RESET_PW)
+            _, versions[token_id] = get_name_and_token_version(
+                user_id, active_only=not is_email_link
             )
         except ValueError:
-            checks[token_id] = True
-        else:
-            checks[token_id] = claims[CLAIM_TOKEN_VERSION] != current_version
-    return checks[token_id]
+            versions[token_id] = None
+    current_version = versions[token_id]
+    if current_version is None:
+        return True
+    if claims[CLAIM_TOKEN_VERSION] == current_version:
+        return False
+    if is_email_link:
+        raise EmailLinkVersionMismatch(header, claims)
+    return True
 
 
 def jwt_required(func):

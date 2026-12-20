@@ -21,6 +21,7 @@
 """User administration resources."""
 
 import datetime
+from functools import wraps
 from gettext import NullTranslations
 from typing import Callable, Optional
 from uuid import UUID
@@ -89,6 +90,7 @@ from ...auth.const import (
 from ...i18n import get_translation, html_lang
 from ...single_tree import get_single_tree_id, is_single_tree, resolve_tree_argument
 from ..auth import (
+    EmailLinkVersionMismatch,
     has_permissions,
     jwt_limited_scope_required,
     require_permissions,
@@ -1194,6 +1196,30 @@ def _new_link_hint(_: Callable[[str], str]) -> str:
     return _('Use "Forgot password" on the login page to get a new link.')
 
 
+def _used_link_response(claims: dict):
+    """Show the used-link page or return the password form's JSON error."""
+    if request.method == "POST":
+        abort_with_message(409, "This token can only be used once")
+    translation = get_translation(claims.get(CLAIM_LOCALE))
+    _ = translation.gettext
+    return _link_error_page(
+        _("This link has already been used"), _new_link_hint(_), 409, translation
+    )
+
+
+def _handle_used_email_link(view):
+    """Render a version mismatch as a used link on e-mail link endpoints."""
+
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        try:
+            return view(*args, **kwargs)
+        except EmailLinkVersionMismatch as exc:
+            return _used_link_response(exc.jwt_data)
+
+    return wrapper
+
+
 def _expired_link_locale() -> Optional[str]:
     """Return the language stored in the expired token of the request."""
     token = request.args.get(current_app.config["JWT_QUERY_STRING_NAME"])
@@ -1208,6 +1234,8 @@ def _expired_link_locale() -> Optional[str]:
 
 class UserResetPasswordResource(Resource):
     """Resource for resetting a user password."""
+
+    decorators = [_handle_used_email_link]
 
     @jwt_limited_scope_required
     @api_blueprint.arguments(UserResetPasswordBodyArgs, location="json")
@@ -1229,7 +1257,7 @@ class UserResetPasswordResource(Resource):
         # been used already
         if claims["old_hash"] != get_pwhash(username):
             # the one-time token has been used before!
-            abort_with_message(409, "This token can only be used once")
+            return _used_link_response(claims)
         modify_user(name=username, password=args["new_password"])
         return "", 201
 
@@ -1263,8 +1291,6 @@ class UserResetPasswordResource(Resource):
                 translation,
             )
         claims = get_jwt()
-        translation = get_translation(claims.get(CLAIM_LOCALE))
-        _ = translation.gettext
         if claims.get(CLAIM_LIMITED_SCOPE) != SCOPE_RESET_PW:
             # This is a wrong token!
             abort_with_message(403, "Wrong token")
@@ -1275,12 +1301,9 @@ class UserResetPasswordResource(Resource):
         # the old PW hash is stored in the reset JWT to check if the token has
         # been used already
         if claims["old_hash"] != get_pwhash(username):
-            return _link_error_page(
-                _("This link has already been used"),
-                _new_link_hint(_),
-                409,
-                translation,
-            )
+            return _used_link_response(claims)
+        translation = get_translation(claims.get(CLAIM_LOCALE))
+        _ = translation.gettext
         welcome = claims.get(CLAIM_WELCOME, False)
         texts = {
             "title": _("Set your password") if welcome else _("Reset password"),
@@ -1310,6 +1333,8 @@ class UserResetPasswordResource(Resource):
 
 class UserConfirmEmailResource(LimitedScopeProtectedResource):
     """Resource for confirming an email address."""
+
+    decorators = [*LimitedScopeProtectedResource.decorators, _handle_used_email_link]
 
     def get(self):
         """Show email confirmation dialog."""

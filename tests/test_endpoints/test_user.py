@@ -45,6 +45,7 @@ from gramps_webapi.auth import (
     get_pwhash,
     get_user_details,
     get_user_oidc_accounts,
+    modify_user,
     user_db,
 )
 from gramps_webapi.auth.const import (
@@ -341,8 +342,11 @@ class TestUser(unittest.TestCase):
             headers={"Authorization": f"Bearer {token}"},
             json={"new_password": "789"},
         )
-        self.assertEqual(rv.status_code, 401)
-        self.assertEqual(rv.json["message"], "Token has been revoked")
+        self.assertEqual(rv.status_code, 409)
+        self.assertEqual(
+            rv.json,
+            {"error": {"code": 409, "message": "This token can only be used once"}},
+        )
         # old password doesn't work anymore
         rv = self.client.post(
             BASE_URL + "/token/", json={"username": "user", "password": "123"}
@@ -1386,6 +1390,15 @@ class TestUser(unittest.TestCase):
                 headers={"Authorization": f"Bearer {token}"},
             )
             self.assertEqual(rv.status_code, 401)
+
+            with self.app.app_context():
+                modify_user(name="new_user_3", password="changed")
+            rv = self.client.get(
+                BASE_URL + "/users/-/email/confirm/", query_string={"jwt": token}
+            )
+            self.assertEqual(rv.status_code, 409)
+            self.assertEqual(rv.mimetype, "text/html")
+            self.assertIn(b"This link has already been used", rv.data)
 
     def test_delete_user(self):
         # get user token

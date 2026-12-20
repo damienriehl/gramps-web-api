@@ -187,6 +187,26 @@ class TestUserWelcome(unittest.TestCase):
         self.assertNotIn(b"Set your password", rv.data)
         self.assertIn(b"Log in</a>", rv.data)
 
+    def test_reset_link_is_refused_after_password_change(self):
+        rv = self.client.post(BASE_URL + "/users/newbie/password/reset/trigger/")
+        self.assertEqual(rv.status_code, 201)
+        link = self._link()
+        rv = self._login("newbie", "random")
+        self.assertEqual(rv.status_code, 200)
+        rv = self.client.post(
+            BASE_URL + "/users/-/password/change",
+            headers={"Authorization": f"Bearer {rv.json['access_token']}"},
+            json={"old_password": "random", "new_password": "changed"},
+        )
+        self.assertEqual(rv.status_code, 201)
+
+        rv = self._page(link)
+        self.assertEqual(rv.status_code, 409)
+        self.assertEqual(rv.mimetype, "text/html")
+        self.assertIn(b"This link has already been used", rv.data)
+        self.assertEqual(self._set_password(link).status_code, 409)
+        self.assertEqual(self._login("newbie", "changed").status_code, 200)
+
     def test_locale(self):
         with german_catalog_only():
             self.assertEqual(
