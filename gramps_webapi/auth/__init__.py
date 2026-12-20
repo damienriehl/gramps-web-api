@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Union
 import sqlalchemy as sa
 from flask import current_app
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy.exc import IntegrityError, StatementError
+from sqlalchemy.exc import IntegrityError, NoResultFound, StatementError
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql.functions import coalesce
 
@@ -135,16 +135,32 @@ def get_guid(name: str) -> str:
     return user_id
 
 
-def lock_user_identity(name: str, expected_id: uuid.UUID) -> bool:
-    """Match a username and GUID and lock that identity until the session ends."""
+def lock_user_state(
+    name: str,
+    *,
+    expected_id: uuid.UUID | None = None,
+    expected_role: int | None = None,
+    expected_email: str | None = None,
+    expected_person_handle: str | None = None,
+) -> str | None:
+    """Match the expected account state and hold the lock until the session ends."""
+    predicates = [User.name == name]
+    if expected_id is not None:
+        predicates.append(User.id == expected_id)
+    if expected_role is not None:
+        predicates.append(User.role == expected_role)
+    if expected_email is not None:
+        predicates.append(User.email == expected_email)
+    if expected_person_handle is not None:
+        predicates.append(coalesce(User.person_handle, "") == expected_person_handle)
     # As in merge_users, a no-op update obtains the write lock on SQLite
-    # and locks the matching user row on PostgreSQL.
+    # and locks the matching user row on PostgreSQL. Compare in that statement
+    # so no other writer can change the values between the comparison and lock.
     result = user_db.session.execute(  # pylint: disable=no-member
-        sa.update(User)
-        .where(User.name == name, User.id == expected_id)
-        .values(name=User.name)
+        sa.update(User).where(*predicates).values(name=User.name),
+        execution_options={"synchronize_session": False},
     )
-    return result.rowcount == 1
+    return str(get_guid(name)) if result.rowcount == 1 else None
 
 
 def get_name(guid: str) -> str:
@@ -176,6 +192,15 @@ def get_name_and_token_version(
     if row is None:
         raise ValueError(f"User ID {guid} not found")
     return row.name, row.token_version or 0
+
+
+def get_token_user(guid: str) -> "User":
+    """Read the account for token issuance in one query."""
+    try:
+        query = user_db.session.query(User)  # pylint: disable=no-member
+        return query.populate_existing().filter_by(id=guid).one()
+    except (NoResultFound, StatementError) as exc:
+        raise ValueError(f"User ID {guid} not found") from exc
 
 
 def get_tree(guid: str) -> Optional[str]:
@@ -270,29 +295,44 @@ def modify_user(
     `person_handle` None removes the link to a person. When the user moves to
     another tree, the link is removed unless a new one is given.
     """
-    query = user_db.session.query(User)  # pylint: disable=no-member
-    user = query.filter_by(name=name).one()
+    values: dict[str, Any] = {}
     if name_new is not None:
-        user.name = name_new
+        values["name"] = name_new
     if password is not None:
-        user.pwhash = hash_password(password)
-    if password is not None or (role is not None and role < (user.role or 0)):
-        user.token_version = (user.token_version or 0) + 1
+        values["pwhash"] = hash_password(password)
+        values["token_version"] = User.token_version + 1
+    elif role is not None:
+        values["token_version"] = sa.case(
+            (coalesce(User.role, 0) > role, User.token_version + 1),
+            else_=User.token_version,
+        )
     if fullname is not None:
-        user.fullname = fullname
+        values["fullname"] = fullname
     if email is not None:
-        user.email = email
+        values["email"] = email
     if role is not None:
-        user.role = role
+        values["role"] = role
     if tree is not None:
+        values["tree"] = tree
         # in a single-tree setup, an empty tree is the configured tree
-        if (tree or get_single_tree_id()) != (user.tree or get_single_tree_id()):
-            # the handle means nothing in another tree
-            user.person_handle = None
-        user.tree = tree
+        if person_handle is UNCHANGED:
+            single_tree = get_single_tree_id() or ""
+            current_tree = coalesce(sa.func.nullif(User.tree, ""), single_tree)
+            values["person_handle"] = sa.case(
+                (current_tree == (tree or single_tree), User.person_handle),
+                else_=None,
+            )
     if person_handle is not UNCHANGED:
-        user.person_handle = person_handle
+        values["person_handle"] = person_handle
     try:
+        result = user_db.session.execute(  # pylint: disable=no-member
+            sa.update(User)
+            .where(User.name == name)
+            .values(values or {"name": User.name}),
+            execution_options={"synchronize_session": False},
+        )
+        if result.rowcount != 1:
+            raise NoResultFound(f"User {name} not found")
         user_db.session.commit()  # pylint: disable=no-member
     except IntegrityError as exc:
         user_db.session.rollback()  # pylint: disable=no-member
@@ -321,7 +361,7 @@ def authorized(username: str, password: str) -> bool:
     return verify_password(password=password, salt_hash=user.pwhash)
 
 
-# Auth statuses returned by `get_auth_status`. Only revealed to the caller
+# Auth statuses returned by `authenticate_user`. Only revealed to the caller
 # once the password has been verified, so a wrong-password guess never
 # discloses whether an account exists or is unconfirmed/disabled.
 AUTH_STATUS_OK = "ok"
@@ -330,17 +370,17 @@ AUTH_STATUS_ACCOUNT_UNCONFIRMED = "account_unconfirmed"
 AUTH_STATUS_ACCOUNT_DISABLED = "account_disabled"
 
 
-def get_auth_status(username: str, password: str) -> str:
-    """Return the authentication status for a username/password pair."""
-    query = user_db.session.query(User)  # pylint: disable=no-member
+def authenticate_user(username: str, password: str) -> tuple[str, Optional["User"]]:
+    """Return the status and the same account snapshot that verified the password."""
+    query = user_db.session.query(User).populate_existing()  # pylint: disable=no-member
     user = query.filter_by(name=username).scalar()
     if user is None or not verify_password(password=password, salt_hash=user.pwhash):
-        return AUTH_STATUS_INVALID_CREDENTIALS
+        return AUTH_STATUS_INVALID_CREDENTIALS, None
     if user.role == ROLE_UNCONFIRMED:
-        return AUTH_STATUS_ACCOUNT_UNCONFIRMED
+        return AUTH_STATUS_ACCOUNT_UNCONFIRMED, None
     if user.role < 0:
-        return AUTH_STATUS_ACCOUNT_DISABLED
-    return AUTH_STATUS_OK
+        return AUTH_STATUS_ACCOUNT_DISABLED, None
+    return AUTH_STATUS_OK, user
 
 
 def get_pwhash(username: str) -> str:
@@ -575,7 +615,7 @@ def get_user_from_access_token(token: str, scope: str) -> Optional["User"]:
         return None
     scope = normalize_access_token_scope(scope)
     token_hash = _hash_string(token)
-    query = user_db.session.query(User)  # pylint: disable=no-member
+    query = user_db.session.query(User).populate_existing()  # pylint: disable=no-member
     return (
         query.join(AccessToken, AccessToken.user_id == User.id)
         .filter(
@@ -749,12 +789,17 @@ def get_permissions(username: str, tree: str | None) -> Set[str]:
     """
     query = user_db.session.query(User)  # pylint: disable=no-member
     user = query.filter_by(name=username).one()
-    permissions = PERMISSIONS[user.role].copy()
+    return get_permissions_for_role(user.role, tree)
+
+
+def get_permissions_for_role(role: int, tree: str | None) -> Set[str]:
+    """Get permissions for a role, including the tree's chat permission."""
+    permissions = PERMISSIONS[role].copy()
     # check & add chat permissions
     query = user_db.session.query(Tree)  # pylint: disable=no-member
     tree_obj = query.filter_by(id=tree).scalar()
     if tree_obj and tree_obj.min_role_ai is not None:
-        if user.role >= tree_obj.min_role_ai:
+        if role >= tree_obj.min_role_ai:
             permissions.add(PERM_USE_CHAT)
     return permissions
 

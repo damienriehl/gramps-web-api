@@ -35,11 +35,13 @@ from ...auth import (
     AUTH_STATUS_ACCOUNT_DISABLED,
     AUTH_STATUS_ACCOUNT_UNCONFIRMED,
     AUTH_STATUS_OK,
+    User,
+    authenticate_user,
     get_all_user_details,
-    get_auth_status,
-    get_guid,
     get_name_and_token_version,
     get_permissions,
+    get_permissions_for_role,
+    get_token_user,
     is_tree_disabled,
     mark_access_token_used,
 )
@@ -53,7 +55,7 @@ from ...auth.const import (
     SCOPE_CREATE_ADMIN,
     SCOPE_CREATE_OWNER,
 )
-from ...single_tree import resolve_tree_argument
+from ...single_tree import get_single_tree_id, resolve_tree_argument
 from ..blueprint import api_blueprint
 from ..ratelimiter import limiter
 from ..util import abort_with_message, get_tree_id_or_none, tree_exists
@@ -71,6 +73,12 @@ def get_tree_id_and_permissions(
     """
     tree_id = get_tree_id_or_none(user_id)
     permissions = get_permissions(username=username, tree=tree_id)
+    check_token_tree(tree_id, permissions)
+    return tree_id, permissions
+
+
+def check_token_tree(tree_id: str | None, permissions: set[str]) -> None:
+    """Check whether the resolved tree and permissions allow a token."""
     if tree_id is None and PERM_VIEW_OTHER_TREE not in permissions:
         # A token without a tree claim cannot address any tree-scoped data,
         # so it is only useful to users allowed to look across trees; this is
@@ -79,7 +87,6 @@ def get_tree_id_and_permissions(
         abort_with_message(403, "Forbidden")
     if tree_id is not None and is_tree_disabled(tree=tree_id):
         abort_with_message(503, "This tree is temporarily disabled")
-    return tree_id, permissions
 
 
 def get_tokens(
@@ -126,36 +133,40 @@ def issue_access_token(
 ) -> dict[str, str]:
     """Create a non-fresh access token, without a refresh token, for a user.
 
-    The tree, the permissions and whether the tree is disabled are looked up
-    again on every call, so a token issued here always reflects the user's
-    current state.
-
-    A persistent access token's ``scope`` is included in the JWT and narrows
-    permissions to the scope's allowlist in ``ACCESS_TOKEN_SCOPE_PERMISSIONS``.
-    A token refresh keeps all of the user's permissions.
-
     With a ``token_version`` (from a refresh token), the token is refused with
     403 if the user's token version has changed, for example after a password
     change or a role reduction.
     """
     try:
-        username, current_version = get_name_and_token_version(user_id)
+        user = get_token_user(user_id)
     except ValueError:
         abort_with_message(401, "User not found for token ID")
-    if token_version is not None and token_version != current_version:
+    if token_version is not None and token_version != user.token_version:
         # 403, not 401: the frontend logs out on a 403 from refresh
         abort_with_message(403, "Token has been revoked")
-    tree_id, permissions = get_tree_id_and_permissions(
-        user_id=user_id, username=username
-    )
+    return get_tokens_for_user(user, scope=scope)
+
+
+def get_tokens_for_user(
+    user: User,
+    *,
+    include_refresh: bool = False,
+    fresh: bool = False,
+    scope: str | None = None,
+) -> dict[str, str]:
+    """Issue tokens using the same account snapshot that authorized them."""
+    tree_id = user.tree or get_single_tree_id()
+    permissions = get_permissions_for_role(user.role, tree_id)
+    check_token_tree(tree_id, permissions)
     if scope is not None:
         permissions = permissions & ACCESS_TOKEN_SCOPE_PERMISSIONS[scope]
     return get_tokens(
-        user_id=user_id,
+        user_id=str(user.id),
         permissions=permissions,
         tree_id=tree_id,
-        # Keep the version observed during authorization even if it now changes.
-        token_version=current_version,
+        include_refresh=include_refresh,
+        fresh=fresh,
+        token_version=user.token_version,
         scope=scope,
     )
 
@@ -204,28 +215,18 @@ class TokenResource(Resource):
 
         if "username" not in args or "password" not in args:
             abort_with_message(401, "Missing username or password")
-        auth_status = get_auth_status(args.get("username"), args.get("password"))
+        auth_status, user = authenticate_user(args["username"], args["password"])
         if auth_status == AUTH_STATUS_ACCOUNT_UNCONFIRMED:
             abort_with_message(
                 403, "Account not confirmed", error_type="account_unconfirmed"
             )
         if auth_status == AUTH_STATUS_ACCOUNT_DISABLED:
             abort_with_message(403, "Account disabled", error_type="account_disabled")
-        if auth_status != AUTH_STATUS_OK:
+        if auth_status != AUTH_STATUS_OK or user is None:
             abort_with_message(
                 403, "Invalid username or password", error_type="invalid_credentials"
             )
-        user_id = get_guid(args["username"])
-        tree_id, permissions = get_tree_id_and_permissions(
-            user_id=user_id, username=args["username"]
-        )
-        return get_tokens(
-            user_id=user_id,
-            permissions=permissions,
-            tree_id=tree_id,
-            include_refresh=True,
-            fresh=True,
-        )
+        return get_tokens_for_user(user, include_refresh=True, fresh=True)
 
 
 class TokenSchema(Schema):
@@ -276,7 +277,7 @@ class TokenSyncResource(Resource):
         authenticated user can create a sync token.
         """
         user = get_active_user_from_access_token(args["token"], ACCESS_TOKEN_SCOPE_SYNC)
-        tokens = issue_access_token(str(user.id), scope=ACCESS_TOKEN_SCOPE_SYNC)
+        tokens = get_tokens_for_user(user, scope=ACCESS_TOKEN_SCOPE_SYNC)
         mark_access_token_used(args["token"], ACCESS_TOKEN_SCOPE_SYNC)
         return tokens
 

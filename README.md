@@ -26,27 +26,28 @@ revokes those tokens on the next request. The API returns HTTP 401 for revoked
 access tokens and HTTP 403 for revoked refresh tokens, with the JSON message
 `Token has been revoked`. Promotions and unchanged roles preserve the token
 version when the password stays the same. Re-enabling the user keeps the old
-tokens revoked.
-During a rolling upgrade, access tokens issued without a `token_version`
-claim are accepted until they expire. Bootstrap tokens for creating an owner
-or admin still work without a user account.
+tokens revoked. Access tokens issued without a `token_version` claim receive
+HTTP 401 with `Token has been revoked`. This applies to existing welcome,
+password reset, and email confirmation links too. Bootstrap tokens for creating
+an owner or admin are exempt.
 
 Access tokens exchanged from a persistent scoped token include a `scope` claim
 with its scope name, such as `sync`.
 
-`POST /api/transactions/?guard_references=true` checks the reference map in
-the replay's write transaction before applying any changes. If an object
-outside the payload references a record being deleted, the entire replay
-returns HTTP 409 with `external_reference: <ReferrerClass>`. This also applies
-to replays with `undo=true`. The guard defaults to false. Guarded replay runs
-synchronously even if `background=true` is supplied.
+`POST /api/transactions/?guard_references=true` checks for surviving references
+after applying the replay and before committing. A surviving reference to a
+deleted record, including a link added by the replay, rolls back the entire
+replay and returns HTTP 409 with `external_reference: <ReferrerClass>`. The
+guard applies to `undo=true` and runs synchronously even if `background=true`
+is supplied. It defaults to false.
 
-Pass the user's `user_id` as `expected_id=<uuid>` to guard
-`PUT /api/users/<user_name>/`, including changes to passwords and person links.
-The server returns HTTP 409 with `expected_id mismatch` if the addressed account
-does not match and applies no changes. The same query parameter is supported
-when deleting an existing user, changing a password, or requesting a welcome or
-password reset email. The parameter is optional on each route.
+Username-addressed user updates, deletions, password changes, and requests for
+welcome or password reset emails accept optional `expected_id` (UUID),
+`expected_role` (integer), `expected_email` (string), and
+`expected_person_handle` (string). Use an empty `expected_person_handle` to
+require an unlinked account. The server checks all supplied values together
+while locking the account. Any mismatch returns HTTP 409 with
+`expected state mismatch` and leaves the account unchanged.
 
 ## Related projects
 

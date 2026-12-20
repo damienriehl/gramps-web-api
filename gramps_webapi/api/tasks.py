@@ -1039,10 +1039,19 @@ def apply_transactions(
     db_handle = get_db_outside_request(
         tree=tree, view_private=True, readonly=False, user_id=user_id
     )
+    committed = False
     try:
         with DbTxn(message, db_handle) as trans:
-            if guard_references:
-                _check_delete_references(db_handle, payload)
+            deletions = (
+                _guarded_deletions(db_handle, payload) if guard_references else set()
+            )
+            # Keep candidates from before the replay in case deleting a record
+            # removes its backlinks from the map. Include any object written below.
+            referrers = {
+                backlink
+                for _, handle in deletions
+                for backlink in db_handle.find_backlink_handles(handle)
+            }
             for item in payload:
                 try:
                     class_name = item["_class"]
@@ -1073,14 +1082,19 @@ def apply_transactions(
                         if num_people_added or num_people_deleted:
                             update_usage_people(tree=tree, user_id=user_id)
                         raise ValueError("Unexpected transaction type")
+                    if deletions and trans_type in ("add", "update"):
+                        referrers.add((class_name, new_obj.handle))
                 except (KeyError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
                     if num_people_added or num_people_deleted:
                         update_usage_people(tree=tree, user_id=user_id)
                     raise ValueError("Error while processing transaction")
+            if deletions:
+                _check_delete_references(db_handle, deletions, referrers)
             trans_dict = transaction_to_json(trans)
+        committed = True
     finally:
-        # close the *writeable* db handle regardless of errors
-        close_db(db_handle)
+        # Discard metadata kept in memory by Gramps if the replay rolled back.
+        close_db(db_handle, update=committed)
     if num_people_new:
         update_usage_people(tree=tree, user_id=user_id)
     if media_changed:
@@ -1088,15 +1102,18 @@ def apply_transactions(
     return trans_dict
 
 
-def _check_delete_references(db: DbReadBase, payload: list[dict]) -> None:
-    """Refuse external backlinks while holding the reference-map write lock."""
+def _guarded_deletions(db: DbReadBase, payload: list[dict]) -> set[tuple[str, str]]:
+    """Identify delete targets and reserve the write lock before reading backlinks."""
     try:
-        deletions = [item["handle"] for item in payload if item["type"] == "delete"]
-        if not deletions:
-            return
-        touched = {(item["_class"], item["handle"]) for item in payload}
+        deletions = {
+            (item["_class"], item["handle"])
+            for item in payload
+            if item["type"] == "delete"
+        }
     except (KeyError, TypeError) as exc:
         raise ValueError("Error while processing transaction") from exc
+    if not deletions:
+        return deletions
 
     # Acquire the writer lock before reading the map. PostgreSQL row locks
     # alone would still let another writer insert a new backlink.
@@ -1104,10 +1121,24 @@ def _check_delete_references(db: DbReadBase, payload: list[dict]) -> None:
         db.dbapi.execute("DELETE FROM reference WHERE 1 = 0")
     else:
         db.dbapi.execute("LOCK TABLE reference IN SHARE ROW EXCLUSIVE MODE")
-    for handle in deletions:
-        for ref_class, ref_handle in db.find_backlink_handles(handle):
-            if (ref_class, ref_handle) not in touched:
-                abort_with_message(409, f"external_reference: {ref_class}")
+    return deletions
+
+
+def _check_delete_references(
+    db: DbReadBase, deletions: set[tuple[str, str]], referrers: set[tuple[str, str]]
+) -> None:
+    """Check the surviving objects themselves for links to deleted targets."""
+    for ref_class, ref_handle in sorted(referrers):
+        getter = db.method("get_%s_from_handle", ref_class)
+        try:
+            obj = getter(ref_handle)
+        except HandleError:
+            continue
+        if obj is not None and any(
+            (target_class, target_handle) in deletions
+            for target_class, target_handle in obj.get_referenced_handles_recursively()
+        ):
+            abort_with_message(409, f"external_reference: {ref_class}")
 
 
 def handle_delete(trans: DbTxn, class_name: str, handle: str) -> None:

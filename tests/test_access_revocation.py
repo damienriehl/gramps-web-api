@@ -17,7 +17,9 @@
 
 """Tests for JWT access-token revocation and scoped token claims."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 from flask_jwt_extended import create_access_token, decode_token
@@ -31,8 +33,10 @@ from gramps_webapi.auth import (
     get_guid,
     get_name_and_token_version,
     get_user_details,
+    hash_password,
     modify_user,
     user_db,
+    verify_password,
 )
 from gramps_webapi.auth.const import (
     ACCESS_TOKEN_SCOPE_SYNC,
@@ -65,7 +69,7 @@ def tree():
 
 
 @pytest.fixture
-def app(monkeypatch):
+def app(monkeypatch, tmp_path):
     monkeypatch.setenv(ENV_CONFIG_FILE, TEST_AUTH_CONFIG)
     app = create_app(
         config={
@@ -73,6 +77,7 @@ def app(monkeypatch):
             "MEDIA_PREFIX_TREE": True,
             "RATELIMIT_ENABLED": False,
             "DISABLE_TELEMETRY": True,
+            "USER_DB_URI": f"sqlite:///{tmp_path / 'users.sqlite'}",
         },
         config_from_env=False,
     )
@@ -184,7 +189,97 @@ def test_demotion_with_password_change_increments_token_version_once(app, editor
         assert new_version == original_version + 1
 
 
-def test_pre_upgrade_access_token_works(app, editor, tree):
+def test_concurrent_password_changes_increment_token_version_twice(
+    app, editor, monkeypatch
+):
+    with app.app_context():
+        guid = str(get_guid(editor))
+        _, original_version = get_name_and_token_version(guid)
+
+    both_changing = Barrier(2)
+
+    def synchronized_hash(password):
+        both_changing.wait(timeout=10)
+        return hash_password(password)
+
+    def change_password(password):
+        with app.app_context():
+            modify_user(name=editor, password=password)
+
+    monkeypatch.setattr("gramps_webapi.auth.hash_password", synchronized_hash)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(change_password, ["first-test-password", "second-test-password"]))
+
+    with app.app_context():
+        assert get_name_and_token_version(guid)[1] == original_version + 2
+
+
+@pytest.mark.parametrize("reuse_username", [False, True])
+def test_login_keeps_one_account_snapshot(
+    app, editor, tree, monkeypatch, reuse_username
+):
+    with app.app_context():
+        original_id = str(get_guid(editor))
+
+    def verify_during_account_change(**kwargs):
+        verified = verify_password(**kwargs)
+        with app.app_context():
+            if reuse_username:
+                modify_user(name=editor, name_new="original-editor", role=ROLE_MEMBER)
+                add_user(
+                    name=editor, password="replacement", role=ROLE_EDITOR, tree=tree
+                )
+            else:
+                modify_user(name=editor, role=ROLE_MEMBER)
+        return verified
+
+    monkeypatch.setattr(
+        "gramps_webapi.auth.verify_password", verify_during_account_change
+    )
+    client = app.test_client()
+    token = login(client, editor)["access_token"]
+    with app.app_context():
+        claims = decode_token(token)
+    assert claims["sub"] == original_id
+    assert claims[CLAIM_TOKEN_VERSION] == 0
+    assert_revoked(client.get(NOTES_URL, headers=auth_header(token)))
+
+
+@pytest.mark.parametrize("method", ["login", "refresh", "sync"])
+def test_issuance_keeps_its_version_if_demoted_before_signing(
+    app, editor, monkeypatch, method
+):
+    client = app.test_client()
+    refresh = login(client, editor)["refresh_token"]
+    with app.app_context():
+        _, sync = create_user_access_token(
+            editor, ACCESS_TOKEN_SCOPE_SYNC, "Test device"
+        )
+
+    def demote_after_permissions(**_):
+        with app.app_context():
+            modify_user(name=editor, role=ROLE_MEMBER)
+        return False
+
+    monkeypatch.setattr(
+        "gramps_webapi.api.resources.token.is_tree_disabled", demote_after_permissions
+    )
+    if method == "login":
+        token = login(client, editor)["access_token"]
+    else:
+        if method == "refresh":
+            exchange = client.post("/api/token/refresh/", headers=auth_header(refresh))
+        else:
+            exchange = client.post("/api/token/sync/", json={"token": sync})
+        assert exchange.status_code == 200, exchange.json
+        token = exchange.json["access_token"]
+
+    with app.app_context():
+        assert decode_token(token)[CLAIM_TOKEN_VERSION] == 0
+    assert_revoked(client.get(NOTES_URL, headers=auth_header(token)))
+
+
+def test_pre_upgrade_access_token_is_revoked(app, editor, tree):
     with app.app_context():
         token = create_access_token(
             identity=str(get_guid(editor)),
@@ -193,11 +288,9 @@ def test_pre_upgrade_access_token_works(app, editor, tree):
                 "tree": tree,
             },
         )
-        # Exercise the migration exception with a version that has moved.
-        modify_user(name=editor, password="new-test-password")
 
     response = app.test_client().get(NOTES_URL, headers=auth_header(token))
-    assert response.status_code == 200
+    assert_revoked(response)
 
 
 def test_sync_exchange_marks_scope_and_revokes_with_account(app, editor):

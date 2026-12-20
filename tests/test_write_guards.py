@@ -21,6 +21,7 @@
 
 import os
 import unittest
+from copy import deepcopy
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -84,7 +85,21 @@ class TestWriteGuards(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.json)
         return handle, response.json
 
-    def _add_person(self, *note_handles):
+    def _add_citation(self):
+        handle = uuid4().hex
+        response = self.client.post(
+            "/api/citations/",
+            json={
+                "_class": "Citation",
+                "handle": handle,
+                "gramps_id": f"C{handle[:8]}",
+            },
+            headers=self.headers,
+        )
+        self.assertEqual(response.status_code, 201, response.json)
+        return handle, response.json
+
+    def _add_person(self, *note_handles, citation_handles=()):
         handle = uuid4().hex
         response = self.client.post(
             "/api/people/",
@@ -93,6 +108,7 @@ class TestWriteGuards(unittest.TestCase):
                 "handle": handle,
                 "gramps_id": f"I{handle[:8]}",
                 "note_list": list(note_handles),
+                "citation_list": list(citation_handles),
             },
             headers=self.headers,
         )
@@ -135,6 +151,65 @@ class TestWriteGuards(unittest.TestCase):
         self.assertEqual(self._get(f"notes/{note}").status_code, 404)
         self.assertEqual(self._get(f"people/{person}").status_code, 404)
 
+    def test_guard_refuses_retained_or_new_citation_link(self):
+        for retain_link in (True, False):
+            with self.subTest(retain_link=retain_link):
+                citation, creation = self._add_citation()
+                person, person_creation = self._add_person(
+                    citation_handles=[citation] if retain_link else []
+                )
+                old = person_creation[0]["new"]
+                new = deepcopy(old)
+                new["primary_name"]["first_name"] = "Updated"
+                new["citation_list"] = [citation]
+                update = {
+                    "type": "update",
+                    "_class": "Person",
+                    "handle": person,
+                    "old": old,
+                    "new": new,
+                }
+                deletion = {
+                    "type": "delete",
+                    "_class": "Citation",
+                    "handle": citation,
+                    "old": creation[0]["new"],
+                    "new": None,
+                }
+
+                response = self._replay([update, deletion], guard_references="true")
+
+                self._assert_conflict(response, "external_reference: Person")
+                self.assertEqual(self._get(f"citations/{citation}").status_code, 200)
+                saved = self._get(f"people/{person}").json
+                self.assertEqual(
+                    saved["primary_name"]["first_name"],
+                    old["primary_name"]["first_name"],
+                )
+                self.assertEqual(saved["citation_list"], old["citation_list"])
+
+    def test_guarded_undo_allows_unlinking_a_surviving_referrer(self):
+        person, person_creation = self._add_person()
+        citation, creation = self._add_citation()
+        old = person_creation[0]["new"]
+        new = {**old, "citation_list": [citation]}
+        update = {
+            "type": "update",
+            "_class": "Person",
+            "handle": person,
+            "old": old,
+            "new": new,
+        }
+        forward = self._replay([update])
+        self.assertEqual(forward.status_code, 200, forward.json)
+        response = self._replay(
+            creation + forward.json, undo="true", guard_references="true"
+        )
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self._get(f"citations/{citation}").status_code, 404)
+        self.assertEqual(self._get(f"people/{person}").json["citation_list"], [])
+
     def test_undo_without_guard_keeps_raw_replay_behavior(self):
         note, creation = self._add_note()
         person, _ = self._add_person(note)
@@ -163,7 +238,13 @@ class TestWriteGuards(unittest.TestCase):
         person, _ = self._add_person()
         response = self.client.put(
             "/api/users/member/",
-            query_string={"expected_id": str(self.member_id), "jwt": self.access_token},
+            query_string={
+                "expected_id": str(self.member_id),
+                "expected_role": ROLE_MEMBER,
+                "expected_email": "member@example.com",
+                "expected_person_handle": "",
+                "jwt": self.access_token,
+            },
             json={"password": "new-pw", "person_handle": person},
         )
 
@@ -190,7 +271,7 @@ class TestWriteGuards(unittest.TestCase):
             headers=self.headers,
         )
 
-        self._assert_conflict(response, "expected_id mismatch")
+        self._assert_conflict(response, "expected state mismatch")
         for name, password in [("original", "member-pw"), ("member", "replacement-pw")]:
             details = self._get(f"users/{name}/").json
             self.assertIsNone(details["person_handle"])
@@ -210,15 +291,33 @@ class TestWriteGuards(unittest.TestCase):
         response = self.client.delete(
             "/api/users/member/", query_string=query, headers=self.headers
         )
-        self._assert_conflict(response, "expected_id mismatch")
+        self._assert_conflict(response, "expected state mismatch")
         response = self.client.post(
             "/api/users/member/password/change",
             query_string=query,
             json={"old_password": "member-pw", "new_password": "new-pw"},
             headers=self.headers,
         )
-        self._assert_conflict(response, "expected_id mismatch")
+        self._assert_conflict(response, "expected state mismatch")
         self.assertEqual(self._login("member", "member-pw").status_code, 200)
+
+    def test_any_expected_state_mismatch_leaves_account_unchanged(self):
+        before = self._get("users/member/").json
+        for query in (
+            {"expected_role": ROLE_MEMBER + 1},
+            {"expected_email": "previous@example.com"},
+            {"expected_person_handle": uuid4().hex},
+        ):
+            with self.subTest(query=query):
+                response = self.client.put(
+                    "/api/users/member/",
+                    query_string=query,
+                    json={"email": "changed@example.com", "password": "new-pw"},
+                    headers=self.headers,
+                )
+                self._assert_conflict(response, "expected state mismatch")
+                self.assertEqual(self._get("users/member/").json, before)
+                self.assertEqual(self._login("member", "member-pw").status_code, 200)
 
     def test_delete_accepts_query_jwt_with_expected_id(self):
         response = self.client.delete(
@@ -249,7 +348,13 @@ class TestWriteGuards(unittest.TestCase):
                         query_string={"expected_id": str(uuid4())},
                         headers=self.headers,
                     )
-                    self._assert_conflict(response, "expected_id mismatch")
+                    self._assert_conflict(response, "expected state mismatch")
+                    response = self.client.post(
+                        url,
+                        query_string={"expected_email": "previous@example.com"},
+                        headers=self.headers,
+                    )
+                    self._assert_conflict(response, "expected state mismatch")
                     dispatch.assert_not_called()
 
                     response = self.client.post(

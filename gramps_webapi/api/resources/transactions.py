@@ -68,7 +68,7 @@ class TransactionsQueryArgs(Schema):
         load_default=False,
         metadata={
             "description": (
-                "Reject deletes referenced by objects outside the payload with HTTP 409."
+                "Return HTTP 409 if any surviving object references a deleted record."
                 " Guarded replay is synchronous even when background is requested."
             )
         },

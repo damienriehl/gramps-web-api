@@ -49,6 +49,7 @@ from gramps_webapi.auth import (
 )
 from gramps_webapi.auth.const import (
     CLAIM_LIMITED_SCOPE,
+    CLAIM_TOKEN_VERSION,
     PERMISSIONS,
     ROLE_ADMIN,
     ROLE_DISABLED,
@@ -340,7 +341,8 @@ class TestUser(unittest.TestCase):
             headers={"Authorization": f"Bearer {token}"},
             json={"new_password": "789"},
         )
-        self.assertEqual(rv.status_code, 409)
+        self.assertEqual(rv.status_code, 401)
+        self.assertEqual(rv.json["message"], "Token has been revoked")
         # old password doesn't work anymore
         rv = self.client.post(
             BASE_URL + "/token/", json={"username": "user", "password": "123"}
@@ -1270,6 +1272,7 @@ class TestUser(unittest.TestCase):
                 additional_claims={
                     "old_hash": get_pwhash("user"),
                     CLAIM_LIMITED_SCOPE: SCOPE_RESET_PW,
+                    CLAIM_TOKEN_VERSION: 0,
                 },
             )
         header = {"Authorization": f"Bearer {token}"}
@@ -1691,13 +1694,13 @@ class TestUser(unittest.TestCase):
                 fresh=True,
             )
             delete_user("owner3")
-        for token, status in ((token_owner, 401), (legacy_token, 403)):
+        for token in (token_owner, legacy_token):
             rv = self.client.put(
                 BASE_URL + "/users/admin/",
                 headers={"Authorization": f"Bearer {token}"},
                 json={"email": "takeover@example.com"},
             )
-            assert rv.status_code == status
+            assert rv.status_code == 401
         assert get_user_details("admin")["email"] == "admin@example.com"
 
     def test_edit_equal_role_allowed(self):

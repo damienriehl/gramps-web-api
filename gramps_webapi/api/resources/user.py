@@ -33,7 +33,7 @@ from flask_jwt_extended import (
     get_jwt_identity,
     verify_jwt_in_request,
 )
-from flask_jwt_extended.exceptions import JWTExtendedException
+from flask_jwt_extended.exceptions import JWTExtendedException, RevokedTokenError
 from jwt.exceptions import ExpiredSignatureError, PyJWTError
 from marshmallow import EXCLUDE, Schema, validate
 from webargs import fields
@@ -46,19 +46,22 @@ from ...auth import (
     delete_user,
     get_guid,
     get_name,
+    get_name_and_token_version,
     get_number_users,
     get_pwhash,
     get_role,
+    get_token_user,
     get_user_details,
     get_user_details_page,
     get_user_oidc_accounts,
-    lock_user_identity,
+    lock_user_state,
     modify_user,
     user_db,
 )
 from ...auth.oidc_helpers import is_local_auth_disabled, is_oidc_enabled
 from ...auth.const import (
     CLAIM_LIMITED_SCOPE,
+    CLAIM_TOKEN_VERSION,
     CLAIM_WELCOME,
     PERM_ADD_OTHER_TREE_USER,
     PERM_ADD_USER,
@@ -112,7 +115,7 @@ from ..util import (
 )
 from . import LimitedScopeProtectedResource, ProtectedResource, Resource
 from .schemas import RegistrationConfigSchema, UserSchema
-from .token import get_tokens, get_tree_id_and_permissions
+from .token import get_tokens_for_user
 
 
 def is_own_user(user_id) -> bool:
@@ -238,38 +241,58 @@ def check_person_links(user_details: list[dict]) -> None:
             details["person_handle"] = None
 
 
-def get_write_user_id(user_name: str, expected_id: UUID | None) -> str:
-    """Resolve a target for a write, locking the name-to-ID match if requested."""
-    if expected_id is None:
+def get_write_user_id(user_name: str, query: dict) -> str:
+    """Resolve a target for a write, locking and checking state if requested."""
+    expected = {
+        key: query[key]
+        for key in (
+            "expected_id",
+            "expected_role",
+            "expected_email",
+            "expected_person_handle",
+        )
+        if key in query
+    }
+    if not expected:
         return str(get_guid(user_name))
-    if not lock_user_identity(user_name, expected_id):
-        abort_with_message(409, "expected_id mismatch")
-    return str(expected_id)
+    user_id = lock_user_state(user_name, **expected)
+    if user_id is None:
+        abort_with_message(409, "expected state mismatch")
+    return user_id
 
 
 def guard_token_user(user_name: str, user_id: str, expected_id: UUID | None) -> None:
     """Apply the identity guard when the token supplies the user ID."""
     if expected_id is not None:
-        if str(expected_id) != user_id:
+        if str(expected_id) != user_id or lock_user_state(
+            user_name, expected_id=expected_id
+        ) is None:
             abort_with_message(409, "expected_id mismatch")
-        get_write_user_id(user_name, expected_id)
 
 
 class ExpectedUserQueryArgs(Schema):
     """Query arguments for operations on an existing user."""
 
     expected_id = fields.UUID(
-        load_default=None,
         metadata={"description": "Require the addressed user to have this UUID."},
+    )
+    expected_role = fields.Int(
+        metadata={"description": "Require the addressed user to have this role."},
+    )
+    expected_email = fields.Str(
+        metadata={"description": "Require the addressed user to have this email."},
+    )
+    expected_person_handle = fields.Str(
+        metadata={
+            "description": "Require this stored person handle. Empty means no link."
+        },
     )
 
 
 class UserChangeBase(ProtectedResource):
     """Base class for user change endpoints."""
 
-    def prepare_edit(
-        self, user_name: str, expected_id: UUID | None
-    ) -> tuple[str, str, bool]:
+    def prepare_edit(self, user_name: str, query: dict) -> tuple[str, str, bool]:
         """Resolve and authorize the account being edited."""
         if user_name == "-":
             require_permissions([PERM_EDIT_OWN_USER])
@@ -278,11 +301,11 @@ class UserChangeBase(ProtectedResource):
                 user_name = get_name(user_id)
             except ValueError:
                 abort_with_message(401, "User not found for token ID")
-            guard_token_user(user_name, user_id, expected_id)
+            guard_token_user(user_name, user_id, query.get("expected_id"))
             other_tree = False
         else:
             try:
-                user_id = get_write_user_id(user_name, expected_id)
+                user_id = get_write_user_id(user_name, query)
             except ValueError:
                 abort_with_message(404, "User with this name does not exist")
             source_tree = get_tree_from_jwt()
@@ -552,9 +575,7 @@ class UserResource(UserChangeBase):
             # users may not choose who they are; editing other users is what
             # owners may do, so they can still link themselves
             require_permissions([PERM_EDIT_OTHER_USER])
-        user_name, user_id, other_tree = self.prepare_edit(
-            user_name, query["expected_id"]
-        )
+        user_name, user_id, other_tree = self.prepare_edit(user_name, query)
 
         if "password" in args:
             if is_own_user(user_id):
@@ -691,7 +712,7 @@ class UserResource(UserChangeBase):
             # Deleting the own user is currently not allowed
             abort(404)
         try:
-            user_id = get_write_user_id(user_name, query["expected_id"])
+            user_id = get_write_user_id(user_name, query)
         except ValueError:
             abort(404)  # user not found
         source_tree = get_tree_from_jwt()
@@ -861,11 +882,13 @@ class UserRegisterResource(Resource):
         except ValueError as exc:
             abort_with_message(409, str(exc))
         user_id = get_guid(name=user_name)
+        _, token_version = get_name_and_token_version(user_id)
         token = create_access_token(
             identity=str(user_id),
             additional_claims={
                 "email": args["email"],
                 CLAIM_LIMITED_SCOPE: SCOPE_CONF_EMAIL,
+                CLAIM_TOKEN_VERSION: token_version,
                 **locale_claims(args["locale"]),
             },
             # link does not expire
@@ -1003,7 +1026,7 @@ class UserChangePasswordResource(UserChangeBase):
         refresh token so that this session continues; otherwise it is empty.
         """
         abort_if_local_auth_disabled()
-        user_name, user_id, _ = self.prepare_edit(user_name, query["expected_id"])
+        user_name, user_id, _ = self.prepare_edit(user_name, query)
         if not args["new_password"]:
             abort_with_message(400, "Empty password provided")
         if not authorized(user_name, args["old_password"]):
@@ -1011,15 +1034,7 @@ class UserChangePasswordResource(UserChangeBase):
         modify_user(name=user_name, password=args["new_password"])
         if not is_own_user(user_id):
             return {}, 201
-        tree_id, permissions = get_tree_id_and_permissions(
-            user_id=str(user_id), username=user_name
-        )
-        tokens = get_tokens(
-            user_id=str(user_id),
-            permissions=permissions,
-            tree_id=tree_id,
-            include_refresh=True,
-        )
+        tokens = get_tokens_for_user(get_token_user(user_id), include_refresh=True)
         return tokens, 201
 
 
@@ -1031,9 +1046,10 @@ class UserTriggerResetPasswordResource(Resource):
     def post(self, args, user_name):
         """Post username to initiate the password reset."""
         abort_if_local_auth_disabled()
-        expected_id = args["expected_id"]
-        if expected_id is not None:
-            get_write_user_id(user_name, expected_id)
+        try:
+            get_write_user_id(user_name, args)
+        except ValueError:
+            return "", 201
         if user_name == "-":
             return "", 201
         details = get_user_details(user_name)
@@ -1048,8 +1064,7 @@ class UserTriggerResetPasswordResource(Resource):
             expires_delta=datetime.timedelta(hours=1),
             locale=args["locale"],
         )
-        if expected_id is not None:
-            user_db.session.rollback()  # release the identity lock before dispatch
+        user_db.session.rollback()  # release any account lock before dispatch
         try:
             run_task(
                 send_email_reset_password,
@@ -1074,17 +1089,19 @@ def create_reset_password_token(
     With `welcome`, the page greets a new user instead of offering a reset.
     With `locale`, the page is shown in that language.
     """
-    claims: dict[str, str | bool] = {
+    user = get_token_user(get_guid(name=user_name))
+    claims: dict[str, str | bool | int] = {
         # the hash of the existing password is stored in the token in order
         # to make sure the reset token can only be used once
-        "old_hash": get_pwhash(user_name),
+        "old_hash": user.pwhash,
         CLAIM_LIMITED_SCOPE: SCOPE_RESET_PW,
+        CLAIM_TOKEN_VERSION: user.token_version,
     }
     if welcome:
         claims[CLAIM_WELCOME] = True
     claims.update(locale_claims(locale))
     return create_access_token(
-        identity=str(get_guid(name=user_name)),
+        identity=str(user.id),
         additional_claims=claims,
         expires_delta=expires_delta,
     )
@@ -1107,7 +1124,7 @@ class UserWelcomeResource(ProtectedResource):
         # reveal user names to everybody
         require_permissions([PERM_ADD_USER])
         try:
-            user_id = get_write_user_id(user_name, args["expected_id"])
+            user_id = get_write_user_id(user_name, args)
         except ValueError:
             abort_with_message(404, "User does not exist")
         # the same permissions as for adding the user in the first place
@@ -1129,8 +1146,7 @@ class UserWelcomeResource(ProtectedResource):
             locale=args["locale"],
         )
         own_details = get_user_details(get_name(get_jwt_identity())) or {}
-        if args["expected_id"] is not None:
-            user_db.session.rollback()  # release the identity lock before dispatch
+        user_db.session.rollback()  # release any account lock before dispatch
         run_task(
             send_email_welcome,
             email=email,
@@ -1232,6 +1248,8 @@ class UserResetPasswordResource(Resource):
             return _link_error_page(
                 _("This link has expired"), _new_link_hint(_), 401, translation
             )
+        except RevokedTokenError:
+            raise
         except (JWTExtendedException, PyJWTError):
             # a broken token has no language to read
             translation = get_translation(None)
