@@ -71,6 +71,35 @@ class TestOpenapiOperationIds(unittest.TestCase):
         methods = self.spec["paths"][path]
         return methods[method]
 
+    def test_reset_trigger_documents_ignored_expectations(self):
+        reset = self._operation(
+            "/api/users/{user_name}/password/reset/trigger/", "post"
+        )
+        welcome = self._operation("/api/users/{user_name}/welcome/", "post")
+        reset_query = {
+            parameter["name"]: parameter
+            for parameter in reset["parameters"]
+            if parameter["in"] == "query"
+        }
+        welcome_query = {
+            parameter["name"]: parameter
+            for parameter in welcome["parameters"]
+            if parameter["in"] == "query"
+        }
+        for name in (
+            "expected_id",
+            "expected_role",
+            "expected_email",
+            "expected_person_handle",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(reset_query[name]["required"])
+                self.assertIn("Ignored", reset_query[name]["description"])
+                self.assertIn("Require", welcome_query[name]["description"])
+        description = reset.get("description", "")
+        self.assertIn("empty 201", description)
+        self.assertIn("Delivery is unconfirmed", description)
+
     def test_every_operation_has_a_unique_operation_id(self):
         """Every operation in the spec has a non-null, unique operationId."""
         operation_ids = [

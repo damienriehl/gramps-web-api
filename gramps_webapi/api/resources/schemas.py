@@ -2012,6 +2012,32 @@ class RegistrationConfigSchema(_Base):
     )
 
 
+def email_locale_field() -> fields.Str:
+    """Return the field for the language of an email sent by an endpoint."""
+    return fields.Str(
+        load_default=None,
+        validate=validate.Length(min=1, max=5),
+        metadata={
+            "description": (
+                "Language code for the email and the page its link opens. "
+                "English is the default and fallback language."
+            )
+        },
+    )
+
+
+class UserResetTriggerQueryArgs(Schema):
+    """Query arguments for the anonymous password reset trigger."""
+
+    locale = email_locale_field()
+    expected_id = fields.Str(metadata={"description": "Ignored legacy parameter."})
+    expected_role = fields.Str(metadata={"description": "Ignored legacy parameter."})
+    expected_email = fields.Str(metadata={"description": "Ignored legacy parameter."})
+    expected_person_handle = fields.Str(
+        metadata={"description": "Ignored legacy parameter."}
+    )
+
+
 class OIDCTokenExchangeSchema(_Base):
     """Body of a POST to the /oidc/tokens/ exchange endpoint."""
 

@@ -116,7 +116,12 @@ from ..util import (
     tree_exists,
 )
 from . import LimitedScopeProtectedResource, ProtectedResource, Resource
-from .schemas import RegistrationConfigSchema, UserSchema
+from .schemas import (
+    RegistrationConfigSchema,
+    UserResetTriggerQueryArgs,
+    UserSchema,
+    email_locale_field,
+)
 from .token import get_tokens_for_user
 
 
@@ -251,13 +256,15 @@ EXPECTED_USER_FIELDS = (
 )
 
 
-def resolve_named_write_user(user_name: str, query: dict) -> str:
+def resolve_named_write_user(user_name: str, query: dict, permission: str) -> str:
     """Keep a guarded target stable from authorization through the write."""
     if not any(key in query for key in EXPECTED_USER_FIELDS):
         return str(get_guid(user_name))
     user_id = lock_user_state(user_name)
     if user_id is None:
-        raise ValueError("User not found")
+        # Without a target, only the route's permission can be checked.
+        require_permissions([permission])
+        abort_with_message(409, "expected state mismatch")
     return user_id
 
 
@@ -318,7 +325,9 @@ class UserChangeBase(ProtectedResource):
             other_tree = False
         else:
             try:
-                user_id = resolve_named_write_user(user_name, query)
+                user_id = resolve_named_write_user(
+                    user_name, query, PERM_EDIT_OTHER_USER
+                )
             except ValueError:
                 abort_with_message(404, "User with this name does not exist")
             source_tree = get_tree_from_jwt()
@@ -727,7 +736,7 @@ class UserResource(UserChangeBase):
             # Deleting the own user is currently not allowed
             abort(404)
         try:
-            user_id = resolve_named_write_user(user_name, query)
+            user_id = resolve_named_write_user(user_name, query, PERM_DEL_USER)
         except ValueError:
             abort(404)  # user not found
         source_tree = get_tree_from_jwt()
@@ -752,21 +761,6 @@ class UserResource(UserChangeBase):
 # JWT claim with the language chosen when an e-mail link was sent, so that
 # the page the link opens is shown in that language as well
 CLAIM_LOCALE = "locale"
-
-
-def email_locale_field() -> fields.Str:
-    """Return the field for the language of an e-mail sent by an endpoint."""
-    return fields.Str(
-        load_default=None,
-        validate=validate.Length(min=1, max=5),
-        metadata={
-            "description": (
-                "Language code for the e-mail and for the page its link opens. "
-                "Without one, or for a language without translations, they "
-                "are in English."
-            )
-        },
-    )
 
 
 def locale_claims(locale: Optional[str]) -> dict:
@@ -1060,9 +1054,13 @@ class UserTriggerResetPasswordResource(Resource):
     """Resource for obtaining a one-time JWT for password reset."""
 
     @limiter.limit("1/second")
-    @api_blueprint.arguments(UserEmailQueryArgs, location="query")
+    @api_blueprint.arguments(UserResetTriggerQueryArgs, location="query")
     def post(self, args, user_name):
-        """Initiate a password reset. Ignore expected-state fields on this route."""
+        """Request a password reset email.
+
+        The trigger ignores all expected-state fields. An empty 201 acknowledges
+        the request. Delivery is unconfirmed.
+        """
         abort_if_local_auth_disabled()
         if user_name == "-":
             return "", 201
@@ -1072,13 +1070,12 @@ class UserTriggerResetPasswordResource(Resource):
         email = details.get("email")
         if not email:
             return "", 201
-        # password reset has to be triggered within 1h
-        token = create_reset_password_token(
-            user_name,
-            expires_delta=datetime.timedelta(hours=1),
-            locale=args["locale"],
-        )
         try:
+            token = create_reset_password_token(
+                user_name,
+                expires_delta=datetime.timedelta(hours=1),
+                locale=args["locale"],
+            )
             run_task(
                 send_email_reset_password,
                 email=email,
@@ -1086,8 +1083,10 @@ class UserTriggerResetPasswordResource(Resource):
                 token=token,
                 locale=args["locale"],
             )
-        except ValueError:
-            abort_with_message(500, "Error while trying to send e-mail")
+        except Exception:
+            current_app.logger.error(
+                "Password reset email preparation or dispatch failed."
+            )
         return "", 201
 
 
@@ -1137,7 +1136,7 @@ class UserWelcomeResource(ProtectedResource):
         # reveal user names to everybody
         require_permissions([PERM_ADD_USER])
         try:
-            user_id = resolve_named_write_user(user_name, args)
+            user_id = resolve_named_write_user(user_name, args, PERM_ADD_USER)
         except ValueError:
             abort_with_message(404, "User does not exist")
         # the same permissions as for adding the user in the first place

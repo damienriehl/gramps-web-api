@@ -41,13 +41,18 @@ replay and returns HTTP 409 with `external_reference: <ReferrerClass>`. The
 guard applies to `undo=true` and runs synchronously even if `background=true`
 is supplied. It defaults to false.
 
-Username-addressed user updates, deletions, password changes, and requests for
-welcome or password reset emails accept optional `expected_id` (UUID),
-`expected_role` (integer), `expected_email` (string), and
+Username-addressed user updates, deletions, password changes, and welcome
+emails require authentication and permission. They accept optional
+`expected_id` (UUID), `expected_role` (integer), `expected_email` (string), and
 `expected_person_handle` (string). Use an empty `expected_person_handle` to
-require an unlinked account. The server checks all supplied values together
-while locking the account. Any mismatch returns HTTP 409 with
-`expected state mismatch` and leaves the account unchanged.
+require an unlinked account. The server checks all supplied values while
+locking the account. For an authorized guarded request, a missing username
+or a mismatch returns HTTP 409 with `expected state mismatch` before any
+account change.
+
+`POST /api/users/<user_name>/password/reset/trigger/` is anonymous and ignores
+all four expected-state fields. The trigger uses the stored email address.
+It returns an empty HTTP 201 for every accepted request. Delivery is unconfirmed.
 
 ## Related projects
 

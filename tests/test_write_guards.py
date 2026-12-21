@@ -391,6 +391,62 @@ class TestWriteGuards(unittest.TestCase):
             self.assertNotEqual(details["full_name"], body["full_name"])
             self.assertEqual(self._login(name, password).status_code, 200)
 
+    def test_renamed_target_refuses_guarded_writes_with_expected_state_conflict(self):
+        rename = self.client.put(
+            "/api/users/member/", json={"name_new": "renamed"}, headers=self.headers
+        )
+        self.assertEqual(rename.status_code, 200, rename.json)
+        token = self._login("renamed", "member-pw").json["access_token"]
+        member_headers = {"Authorization": f"Bearer {token}"}
+        query = {"expected_id": str(self.member_id)}
+        for method, suffix, body in (
+            ("PUT", "", {"password": "new-pw"}),
+            ("DELETE", "", None),
+            (
+                "POST",
+                "password/change",
+                {"old_password": "member-pw", "new_password": "new-pw"},
+            ),
+            ("POST", "welcome/", None),
+        ):
+            with self.subTest(method=method, suffix=suffix):
+                url = f"/api/users/member/{suffix}"
+                response = self.client.open(
+                    url,
+                    method=method,
+                    query_string=query,
+                    headers=self.headers,
+                    json=body,
+                )
+                self.assertEqual(response.status_code, 409, response.json)
+                self.assertEqual(
+                    response.json,
+                    {"error": {"code": 409, "message": "expected state mismatch"}},
+                )
+                self.assertEqual(
+                    self.client.open(
+                        url, method=method, headers=self.headers, json=body
+                    ).status_code,
+                    404,
+                )
+                self.assertEqual(
+                    self.client.open(
+                        url,
+                        method=method,
+                        query_string=query,
+                        headers=member_headers,
+                        json=body,
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.open(
+                        url, method=method, query_string=query, json=body
+                    ).status_code,
+                    401,
+                )
+        self.assertEqual(self._login("renamed", "member-pw").status_code, 200)
+
     def test_update_without_expected_id(self):
         response = self.client.put(
             "/api/users/member/", json={"full_name": "Updated"}, headers=self.headers
@@ -519,6 +575,7 @@ class TestWriteGuards(unittest.TestCase):
             {"expected_role": ROLE_OWNER},
             {"expected_email": "previous@example.com"},
             {"expected_person_handle": uuid4().hex},
+            {"expected_id": "ignored", "expected_role": "ignored"},
         ):
             with self.subTest(fields=tuple(expected_state)):
                 with patch("gramps_webapi.api.resources.user.run_task") as dispatch:
@@ -532,3 +589,17 @@ class TestWriteGuards(unittest.TestCase):
                         dispatch.call_args.kwargs["email"], "member@example.com"
                     )
                     self.assertEqual(dispatch.call_args.kwargs["locale"], "de")
+
+    def test_anonymous_reset_trigger_acknowledges_smtp_failure(self):
+        url = "/api/users/{}/password/reset/trigger/"
+        with patch(
+            "gramps_webapi.api.util.smtplib.SMTP_SSL",
+            side_effect=ConnectionRefusedError,
+        ) as smtp:
+            with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                existing = self.client.post(url.format("member"))
+                missing = self.client.post(url.format("missing"))
+        smtp.assert_called_once()
+        self.assertEqual((existing.status_code, existing.data), (201, b""))
+        self.assertEqual((missing.status_code, missing.data), (201, b""))
+        self.assertIn("Password reset email", "\n".join(logs.output))
