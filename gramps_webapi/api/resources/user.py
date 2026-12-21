@@ -243,24 +243,35 @@ def check_person_links(user_details: list[dict]) -> None:
             details["person_handle"] = None
 
 
-def get_write_user_id(user_name: str, query: dict) -> str:
-    """Resolve a target for a write, locking and checking state if requested."""
-    expected = {
-        key: query[key]
-        for key in (
-            "expected_id",
-            "expected_role",
-            "expected_email",
-            "expected_person_handle",
-        )
-        if key in query
-    }
-    if not expected:
+EXPECTED_USER_FIELDS = (
+    "expected_id",
+    "expected_role",
+    "expected_email",
+    "expected_person_handle",
+)
+
+
+def resolve_named_write_user(user_name: str, query: dict) -> str:
+    """Keep a guarded target stable from authorization through the write."""
+    if not any(key in query for key in EXPECTED_USER_FIELDS):
         return str(get_guid(user_name))
-    user_id = lock_user_state(user_name, **expected)
+    user_id = lock_user_state(user_name)
     if user_id is None:
-        abort_with_message(409, "expected state mismatch")
+        raise ValueError("User not found")
     return user_id
+
+
+def guard_named_user(user_name: str, user_id: str, query: dict) -> None:
+    """Check the authorized target's state if requested."""
+    expected = {key: query[key] for key in EXPECTED_USER_FIELDS if key in query}
+    if not expected:
+        return
+    target_id = UUID(user_id)
+    if (
+        expected.pop("expected_id", target_id) != target_id
+        or lock_user_state(user_name, expected_id=target_id, **expected) is None
+    ):
+        abort_with_message(409, "expected state mismatch")
 
 
 def guard_token_user(user_name: str, user_id: str, expected_id: UUID | None) -> None:
@@ -307,7 +318,7 @@ class UserChangeBase(ProtectedResource):
             other_tree = False
         else:
             try:
-                user_id = get_write_user_id(user_name, query)
+                user_id = resolve_named_write_user(user_name, query)
             except ValueError:
                 abort_with_message(404, "User with this name does not exist")
             source_tree = get_tree_from_jwt()
@@ -577,7 +588,7 @@ class UserResource(UserChangeBase):
             # users may not choose who they are; editing other users is what
             # owners may do, so they can still link themselves
             require_permissions([PERM_EDIT_OTHER_USER])
-        user_name, user_id, other_tree = self.prepare_edit(user_name, query)
+        target_name, user_id, other_tree = self.prepare_edit(user_name, query)
 
         if "password" in args:
             if is_own_user(user_id):
@@ -630,14 +641,16 @@ class UserResource(UserChangeBase):
             # demoting oneself below owner: refuse if this would leave the
             # tree without anyone able to administer it
             abort_if_last_owner(
-                user_name,
+                target_name,
                 "Cannot downgrade the only owner or higher user of a tree",
             )
         if args.get("person_handle"):
             self.abort_unless_person_exists(user_id, args)
+        if user_name != "-":
+            guard_named_user(target_name, user_id, query)
         try:
             modify_user(
-                name=user_name,
+                name=target_name,
                 name_new=args.get("name_new"),
                 password=args.get("password"),
                 email=args.get("email"),
@@ -714,7 +727,7 @@ class UserResource(UserChangeBase):
             # Deleting the own user is currently not allowed
             abort(404)
         try:
-            user_id = get_write_user_id(user_name, query)
+            user_id = resolve_named_write_user(user_name, query)
         except ValueError:
             abort(404)  # user not found
         source_tree = get_tree_from_jwt()
@@ -731,6 +744,7 @@ class UserResource(UserChangeBase):
                 user_name,
                 "Cannot delete the only owner or higher user of a tree",
             )
+        guard_named_user(user_name, user_id, query)
         delete_user(name=user_name)
         return "", 200
 
@@ -1028,12 +1042,14 @@ class UserChangePasswordResource(UserChangeBase):
         refresh token so that this session continues; otherwise it is empty.
         """
         abort_if_local_auth_disabled()
-        user_name, user_id, _ = self.prepare_edit(user_name, query)
+        target_name, user_id, _ = self.prepare_edit(user_name, query)
         if not args["new_password"]:
             abort_with_message(400, "Empty password provided")
-        if not authorized(user_name, args["old_password"]):
+        if not authorized(target_name, args["old_password"]):
             abort_with_message(403, "Old password incorrect")
-        modify_user(name=user_name, password=args["new_password"])
+        if user_name != "-":
+            guard_named_user(target_name, user_id, query)
+        modify_user(name=target_name, password=args["new_password"])
         if not is_own_user(user_id):
             return {}, 201
         tokens = get_tokens_for_user(get_token_user(user_id), include_refresh=True)
@@ -1046,12 +1062,8 @@ class UserTriggerResetPasswordResource(Resource):
     @limiter.limit("1/second")
     @api_blueprint.arguments(UserEmailQueryArgs, location="query")
     def post(self, args, user_name):
-        """Post username to initiate the password reset."""
+        """Initiate a password reset. Ignore expected-state fields on this route."""
         abort_if_local_auth_disabled()
-        try:
-            get_write_user_id(user_name, args)
-        except ValueError:
-            return "", 201
         if user_name == "-":
             return "", 201
         details = get_user_details(user_name)
@@ -1066,7 +1078,6 @@ class UserTriggerResetPasswordResource(Resource):
             expires_delta=datetime.timedelta(hours=1),
             locale=args["locale"],
         )
-        user_db.session.rollback()  # release any account lock before dispatch
         try:
             run_task(
                 send_email_reset_password,
@@ -1126,7 +1137,7 @@ class UserWelcomeResource(ProtectedResource):
         # reveal user names to everybody
         require_permissions([PERM_ADD_USER])
         try:
-            user_id = get_write_user_id(user_name, args)
+            user_id = resolve_named_write_user(user_name, args)
         except ValueError:
             abort_with_message(404, "User does not exist")
         # the same permissions as for adding the user in the first place
@@ -1135,6 +1146,7 @@ class UserWelcomeResource(ProtectedResource):
         if source_tree is None or source_tree != destination_tree:
             require_permissions([PERM_ADD_OTHER_TREE_USER])
         abort_if_higher_role(user_id)
+        guard_named_user(user_name, user_id, args)
         details = get_user_details(user_name)
         assert details is not None  # for type checker
         email = details.get("email")

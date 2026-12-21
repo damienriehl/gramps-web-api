@@ -1155,6 +1155,11 @@ def apply_transactions(
         with DbTxn(message, db_handle) as trans:
             if guard_references:
                 _lock_reference_writes(db_handle)
+            default_handle = (
+                db_handle.get_default_handle()
+                if guard_references and num_people_deleted
+                else None
+            )
             deletions = _replay_deletions(payload) if guard_references else set()
             # Keep candidates from before the replay in case deleting a record
             # removes its backlinks from the map.
@@ -1182,7 +1187,8 @@ def apply_transactions(
                     if trans_type == "delete":
                         handle_delete(trans, class_name, handle)
                         if (
-                            class_name == "Person"
+                            not guard_references
+                            and class_name == "Person"
                             and handle == db_handle.get_default_handle()
                         ):
                             db_handle.set_default_person_handle(None)
@@ -1202,6 +1208,12 @@ def apply_transactions(
                     raise ValueError("Error while processing transaction")
             if guard_references:
                 _check_replay_references(db_handle, deletions, referrers, written)
+                if (
+                    default_handle is not None
+                    and ("Person", default_handle) in deletions
+                    and not db_handle.has_person_handle(default_handle)
+                ):
+                    db_handle.set_default_person_handle(None)
             trans_dict = transaction_to_json(trans)
         committed = True
     finally:

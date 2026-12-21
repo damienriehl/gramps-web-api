@@ -32,8 +32,9 @@ from gramps.gen.lib.json_utils import object_to_dict
 
 from gramps_webapi.app import create_app
 from gramps_webapi.auth import add_user, get_guid, modify_user, user_db
-from gramps_webapi.auth.const import ROLE_MEMBER, ROLE_OWNER
+from gramps_webapi.auth.const import ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER
 from gramps_webapi.const import ENV_CONFIG_FILE, TEST_AUTH_CONFIG
+from gramps_webapi.dbmanager import WebDbManager
 
 
 class TestWriteGuards(unittest.TestCase):
@@ -244,6 +245,30 @@ class TestWriteGuards(unittest.TestCase):
         self.assertEqual(self._get(f"notes/{note}").status_code, 200)
         self.assertEqual(self._get(f"people/{person}").json["note_list"], [note])
 
+    def test_guarded_replay_preserves_a_recreated_default_person(self):
+        person, creation = self._add_person()
+        dbmgr = WebDbManager(name=self.name, create_if_missing=False)
+        db = dbmgr.get_db(force_unlock=True).db
+        try:
+            db.set_default_person_handle(person)
+        finally:
+            db.close()
+        self.assertEqual(self._get("metadata/").json["default_person"], person)
+        add = creation[0]
+        delete = {**add, "type": "delete", "old": add["new"], "new": None}
+
+        response = self._replay([delete, add], guard_references=True)
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self._get(f"people/{person}").status_code, 200)
+        self.assertEqual(self._get("metadata/").json["default_person"], person)
+
+        response = self._replay([delete], guard_references=True)
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self._get(f"people/{person}").status_code, 404)
+        self.assertIsNone(self._get("metadata/").json["default_person"])
+
     def test_guarded_replay_checks_nested_references(self):
         missing_handle = uuid4().hex
         person, event, family = Person(), Event(), Family()
@@ -426,31 +451,83 @@ class TestWriteGuards(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.json)
         self.assertEqual(self._login("member", "new-pw").status_code, 200)
 
-    def test_user_email_routes_only_dispatch_for_the_expected_id(self):
-        for path in ("welcome/", "password/reset/trigger/"):
-            with self.subTest(path=path):
-                url = f"/api/users/member/{path}"
+    def test_named_writes_check_tree_and_target_authority_before_expected_state(self):
+        other_tree_name = f"Test write guards {uuid4().hex}"
+        path, _ = self.dbman.create_new_db_cli(other_tree_name, dbid="sqlite")
+        self.addCleanup(self.dbman.remove_database, other_tree_name)
+        with self.app.app_context():
+            add_user(name="higher", password="test-pw", role=ROLE_ADMIN, tree=self.tree)
+            add_user(
+                name="other",
+                password="test-pw",
+                role=ROLE_MEMBER,
+                tree=os.path.basename(path),
+            )
+        for target, role in (("higher", ROLE_ADMIN), ("other", ROLE_MEMBER)):
+            for method, suffix, body in (
+                ("PUT", "", {"full_name": "Updated"}),
+                ("DELETE", "", None),
+                (
+                    "POST",
+                    "password/change",
+                    {"old_password": "test-pw", "new_password": "changed"},
+                ),
+                ("POST", "welcome/", None),
+            ):
+                with self.subTest(target=target, method=method, suffix=suffix):
+                    for expected_role in (role, ROLE_OWNER):
+                        response = self.client.open(
+                            f"/api/users/{target}/{suffix}",
+                            method=method,
+                            query_string={"expected_role": expected_role},
+                            headers=self.headers,
+                            json=body,
+                        )
+                        self.assertEqual(response.status_code, 403, response.json)
+
+    def test_welcome_only_dispatches_for_the_expected_state(self):
+        url = "/api/users/member/welcome/"
+        with patch("gramps_webapi.api.resources.user.run_task") as dispatch:
+            for query in (
+                {"expected_id": str(uuid4())},
+                {"expected_email": "previous@example.com"},
+            ):
+                response = self.client.post(
+                    url, query_string=query, headers=self.headers
+                )
+                self._assert_conflict(response, "expected state mismatch")
+            dispatch.assert_not_called()
+
+            response = self.client.post(
+                url,
+                query_string={"expected_id": str(self.member_id), "locale": "de"},
+                headers=self.headers,
+            )
+            self.assertEqual(response.status_code, 201, response.json)
+            self.assertEqual(dispatch.call_args.kwargs["email"], "member@example.com")
+            self.assertEqual(dispatch.call_args.kwargs["locale"], "de")
+
+    def test_anonymous_reset_trigger_ignores_expected_state(self):
+        url = "/api/users/member/password/reset/trigger/"
+        for expected_state in (
+            {},
+            {
+                "expected_id": str(self.member_id),
+                "expected_email": "member@example.com",
+            },
+            {"expected_id": str(uuid4())},
+            {"expected_role": ROLE_OWNER},
+            {"expected_email": "previous@example.com"},
+            {"expected_person_handle": uuid4().hex},
+        ):
+            with self.subTest(fields=tuple(expected_state)):
                 with patch("gramps_webapi.api.resources.user.run_task") as dispatch:
                     response = self.client.post(
-                        url,
-                        query_string={"expected_id": str(uuid4())},
-                        headers=self.headers,
-                    )
-                    self._assert_conflict(response, "expected state mismatch")
-                    response = self.client.post(
-                        url,
-                        query_string={"expected_email": "previous@example.com"},
-                        headers=self.headers,
-                    )
-                    self._assert_conflict(response, "expected state mismatch")
-                    dispatch.assert_not_called()
-
-                    response = self.client.post(
-                        url,
-                        query_string={"expected_id": str(self.member_id), "locale": "de"},
-                        headers=self.headers,
+                        url, query_string={**expected_state, "locale": "de"}
                     )
                     self.assertEqual(response.status_code, 201, response.json)
+                    self.assertEqual(response.data, b"")
+                    dispatch.assert_called_once()
                     self.assertEqual(
                         dispatch.call_args.kwargs["email"], "member@example.com"
                     )

@@ -30,6 +30,7 @@ from gramps.gen.dbstate import DbState
 from gramps_webapi.app import create_app
 from gramps_webapi.auth import add_user, get_guid, modify_user, user_db
 from gramps_webapi.auth.const import (
+    CLAIM_TOKEN_VERSION,
     ROLE_DISABLED,
     ROLE_MEMBER,
     ROLE_OWNER,
@@ -143,6 +144,21 @@ class TestTokenRevocation(unittest.TestCase):
         )
         self.assertEqual(rv.status_code, 200)
         self.assertEqual(self._refresh(member_tokens["refresh_token"]).status_code, 403)
+
+    def test_refresh_requires_an_active_role_even_with_a_matching_version(self):
+        with self.app.app_context():
+            add_user(
+                name="inactive", password="test-pw", role=ROLE_DISABLED, tree=self.tree
+            )
+            refresh_token = create_refresh_token(
+                identity=str(get_guid("inactive")),
+                additional_claims={CLAIM_TOKEN_VERSION: 0},
+            )
+
+        response = self._refresh(refresh_token)
+
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn("access_token", response.json)
 
     def test_enabling_again_does_not_revive_old_sessions(self):
         tokens = self._login("member", "456")

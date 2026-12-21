@@ -52,6 +52,7 @@ from ...auth.const import (
     CLAIM_LIMITED_SCOPE,
     CLAIM_TOKEN_VERSION,
     PERM_VIEW_OTHER_TREE,
+    ROLE_GUEST,
     SCOPE_CREATE_ADMIN,
     SCOPE_CREATE_OWNER,
 )
@@ -133,15 +134,16 @@ def issue_access_token(
 ) -> dict[str, str]:
     """Create a non-fresh access token, without a refresh token, for a user.
 
-    With a ``token_version`` (from a refresh token), the token is refused with
-    403 if the user's token version has changed, for example after a password
-    change or a role reduction.
+    Refuse inactive users with 403. If a refresh token supplies a
+    ``token_version``, also refuse it when the user's token version has changed.
     """
     try:
         user = get_token_user(user_id)
     except ValueError:
         abort_with_message(401, "User not found for token ID")
-    if token_version is not None and token_version != user.token_version:
+    if user.role < ROLE_GUEST or (
+        token_version is not None and token_version != user.token_version
+    ):
         # 403, not 401: the frontend logs out on a 403 from refresh
         abort_with_message(403, "Token has been revoked")
     return get_tokens_for_user(user, scope=scope)
