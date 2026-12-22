@@ -49,7 +49,6 @@ from ...auth import (
     get_name,
     get_name_and_token_version,
     get_number_users,
-    get_pwhash,
     get_role,
     get_token_user,
     get_user_details,
@@ -57,6 +56,8 @@ from ...auth import (
     get_user_oidc_accounts,
     lock_user_state,
     modify_user,
+    replace_password_from_reset,
+    resolve_login_users,
     user_db,
 )
 from ...auth.oidc_helpers import is_local_auth_disabled, is_oidc_enabled
@@ -90,14 +91,19 @@ from ...auth.const import (
 from ...i18n import get_translation, html_lang
 from ...single_tree import get_single_tree_id, is_single_tree, resolve_tree_argument
 from ..auth import (
+    CLAIM_LOCALE,
     EmailLinkVersionMismatch,
+    create_reset_password_token,
+    get_reset_link_user,
     has_permissions,
     jwt_limited_scope_required,
+    locale_claims,
     require_permissions,
 )
 from ..blueprint import api_blueprint
 from ..ratelimiter import limiter
 from ..tasks import (
+    request_password_reset,
     run_task,
     send_email_confirm_email,
     send_email_new_user,
@@ -118,6 +124,7 @@ from ..util import (
 from . import LimitedScopeProtectedResource, ProtectedResource, Resource
 from .schemas import (
     RegistrationConfigSchema,
+    UserResetRequestSchema,
     UserResetTriggerQueryArgs,
     UserSchema,
     email_locale_field,
@@ -758,16 +765,6 @@ class UserResource(UserChangeBase):
         return "", 200
 
 
-# JWT claim with the language chosen when an e-mail link was sent, so that
-# the page the link opens is shown in that language as well
-CLAIM_LOCALE = "locale"
-
-
-def locale_claims(locale: Optional[str]) -> dict:
-    """Return the JWT claims that carry the language of an e-mail link."""
-    return {CLAIM_LOCALE: locale} if locale else {}
-
-
 class UserEmailQueryArgs(ExpectedUserQueryArgs):
     """Query arguments for sending e-mail to an existing user."""
 
@@ -1056,7 +1053,7 @@ class UserTriggerResetPasswordResource(Resource):
     @limiter.limit("1/second")
     @api_blueprint.arguments(UserResetTriggerQueryArgs, location="query")
     def post(self, args, user_name):
-        """Request a password reset email.
+        """Request a password reset email by exact username.
 
         The trigger ignores all expected-state fields. An empty 201 acknowledges
         the request. Delivery is unconfirmed.
@@ -1064,22 +1061,20 @@ class UserTriggerResetPasswordResource(Resource):
         abort_if_local_auth_disabled()
         if user_name == "-":
             return "", 201
-        details = get_user_details(user_name)
-        if details is None:
+        users = resolve_login_users(user_name, allow_email=False)
+        if not users or not users[0].email or users[0].role is None:
             return "", 201
-        email = details.get("email")
-        if not email:
-            return "", 201
+        user = users[0]
         try:
             token = create_reset_password_token(
-                user_name,
+                user,
                 expires_delta=datetime.timedelta(hours=1),
                 locale=args["locale"],
             )
             run_task(
                 send_email_reset_password,
-                email=email,
-                user_name=user_name,
+                email=user.email,
+                user_name=user.name,
                 token=token,
                 locale=args["locale"],
             )
@@ -1090,33 +1085,25 @@ class UserTriggerResetPasswordResource(Resource):
         return "", 201
 
 
-def create_reset_password_token(
-    user_name: str,
-    expires_delta: datetime.timedelta,
-    welcome: bool = False,
-    locale: Optional[str] = None,
-) -> str:
-    """Create a one-time token for the reset password page.
+class UserResetRequestResource(Resource):
+    """Anonymous password reset request with the identifier in the JSON body."""
 
-    With `welcome`, the page greets a new user instead of offering a reset.
-    With `locale`, the page is shown in that language.
-    """
-    user = get_token_user(get_guid(name=user_name))
-    claims: dict[str, str | bool | int] = {
-        # the hash of the existing password is stored in the token in order
-        # to make sure the reset token can only be used once
-        "old_hash": user.pwhash,
-        CLAIM_LIMITED_SCOPE: SCOPE_RESET_PW,
-        CLAIM_TOKEN_VERSION: user.token_version,
-    }
-    if welcome:
-        claims[CLAIM_WELCOME] = True
-    claims.update(locale_claims(locale))
-    return create_access_token(
-        identity=str(user.id),
-        additional_claims=claims,
-        expires_delta=expires_delta,
-    )
+    @api_blueprint.response(201)
+    @limiter.limit("1/second")
+    @api_blueprint.arguments(UserResetRequestSchema, location="json")
+    def post(self, args):
+        """Queue a password reset request. An empty 201 acknowledges receipt."""
+        kwargs = {"identifier": args["identifier"], "locale": args["lang"]}
+        try:
+            if current_app.config["CELERY_CONFIG"]:
+                # No account lookups, tracking row or result handle are needed.
+                request_password_reset.apply_async(kwargs=kwargs, kwargsrepr="<hidden>")
+            else:
+                # The usual no-broker development/test fallback runs inline.
+                run_task(request_password_reset, **kwargs)
+        except Exception:
+            current_app.logger.error("Password reset request dispatch failed.")
+        return current_app.response_class(status=201)
 
 
 class UserWelcomeResource(ProtectedResource):
@@ -1146,14 +1133,13 @@ class UserWelcomeResource(ProtectedResource):
             require_permissions([PERM_ADD_OTHER_TREE_USER])
         abort_if_higher_role(user_id)
         guard_named_user(user_name, user_id, args)
-        details = get_user_details(user_name)
-        assert details is not None  # for type checker
-        email = details.get("email")
+        user = get_token_user(user_id)
+        email = user.email
         if not email:
             abort_with_message(422, "User has no e-mail address")
         days = int(current_app.config["WELCOME_LINK_EXPIRY_DAYS"])
         token = create_reset_password_token(
-            user_name,
+            user,
             expires_delta=datetime.timedelta(days=days),
             welcome=True,
             locale=args["locale"],
@@ -1260,16 +1246,15 @@ class UserResetPasswordResource(Resource):
             # This is a wrong token!
             abort_with_message(403, "Wrong token")
         user_id = get_jwt_identity()
-        try:
-            username = get_name(user_id)
-        except ValueError:
-            abort_with_message(401, "User not found for token ID")
-        # the old PW hash is stored in the reset JWT to check if the token has
-        # been used already
-        if claims["old_hash"] != get_pwhash(username):
-            # the one-time token has been used before!
+        user = get_reset_link_user(user_id, claims)
+        if user is None or not replace_password_from_reset(
+            user_id,
+            args["new_password"],
+            expected_hash=user.pwhash,
+            version=claims[CLAIM_TOKEN_VERSION],
+            email=user.email,
+        ):
             return _used_link_response(claims)
-        modify_user(name=username, password=args["new_password"])
         return "", 201
 
     def get(self):
@@ -1305,13 +1290,8 @@ class UserResetPasswordResource(Resource):
         if claims.get(CLAIM_LIMITED_SCOPE) != SCOPE_RESET_PW:
             # This is a wrong token!
             abort_with_message(403, "Wrong token")
-        try:
-            username = get_name(get_jwt_identity())
-        except ValueError:
-            abort_with_message(401, "User not found for token ID")
-        # the old PW hash is stored in the reset JWT to check if the token has
-        # been used already
-        if claims["old_hash"] != get_pwhash(username):
+        user = get_reset_link_user(get_jwt_identity(), claims)
+        if user is None:
             return _used_link_response(claims)
         translation = get_translation(claims.get(CLAIM_LOCALE))
         _ = translation.gettext
@@ -1335,7 +1315,7 @@ class UserResetPasswordResource(Resource):
         }
         return render_template(
             "reset_password.html",
-            username=username,
+            username=user.name,
             login_url=_login_url(),
             texts=texts,
             lang=html_lang(translation),

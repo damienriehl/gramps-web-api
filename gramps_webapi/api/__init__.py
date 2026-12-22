@@ -192,6 +192,7 @@ from .resources.user import (
     UserCreateOwnerResource,
     UserRegisterResource,
     UserResetPasswordResource,
+    UserResetRequestResource,
     UserResource,
     UsersResource,
     UserTriggerResetPasswordResource,
@@ -944,6 +945,12 @@ register_endpt(
     UserResetPasswordResource,
     "/users/-/password/reset/",
     "reset_password",
+    tags=["Users"],
+)
+register_endpt(
+    UserResetRequestResource,
+    "/users/-/password/reset/request/",
+    "request_password_reset",
     tags=["Users"],
 )
 register_endpt(

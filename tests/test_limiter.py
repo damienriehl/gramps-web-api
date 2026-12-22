@@ -75,6 +75,13 @@ class TestRateLimits(unittest.TestCase):
         )
         assert rv.status_code == 200
 
+    def test_reset_request_limits_by_ip_across_identifiers(self):
+        path = "/api/users/-/password/reset/request/"
+        response = self.client.post(path, json={"identifier": "first@example.invalid"})
+        assert (response.status_code, response.data) == (201, b"")
+        response = self.client.post(path, json={"identifier": "second@example.invalid"})
+        assert response.status_code == 429
+
     def _header(self, username: str) -> dict:
         # the token endpoint is rate limited to one request per second
         sleep(1)

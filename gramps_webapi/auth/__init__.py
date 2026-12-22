@@ -52,6 +52,8 @@ from .sql_guid import GUID
 user_db = SQLAlchemy()
 
 MAX_PUSH_SUBSCRIPTIONS_PER_USER = 20
+# Cap mailbox fan-out and the total number of password hashes per email login.
+MAX_EMAIL_ACCOUNTS = 8
 
 # default for arguments where None is a valid new value
 UNCHANGED: Any = object()
@@ -349,14 +351,35 @@ def modify_user(
             raise
 
 
+def replace_password_from_reset(
+    user_id: str, password: str, *, expected_hash: str, version: int, email: str | None
+) -> bool:
+    """Consume a reset link with one conditional password update by user ID."""
+    new_hash = hash_password(password)
+    result = user_db.session.execute(  # pylint: disable=no-member
+        sa.update(User)
+        .where(
+            User.id == user_id,
+            User.pwhash == expected_hash,
+            User.token_version == version,
+            User.email == email,
+            User.role.is_not(None),
+        )
+        .values(pwhash=new_hash, token_version=User.token_version + 1),
+        execution_options={"synchronize_session": False},
+    )
+    user_db.session.commit()  # pylint: disable=no-member
+    return result.rowcount == 1
+
+
 def authorized(username: str, password: str) -> bool:
     """Return true if the user can be authenticated."""
     query = user_db.session.query(User)  # pylint: disable=no-member
     user = query.filter_by(name=username).scalar()
     if user is None:
         return False
-    if user.role < 0:
-        # users with negative roles cannot login!
+    if user.role is None or user.role < 0:
+        # Only active users can authenticate.
         return False
     return verify_password(password=password, salt_hash=user.pwhash)
 
@@ -366,21 +389,66 @@ def authorized(username: str, password: str) -> bool:
 # discloses whether an account exists or is unconfirmed/disabled.
 AUTH_STATUS_OK = "ok"
 AUTH_STATUS_INVALID_CREDENTIALS = "invalid_credentials"
+AUTH_STATUS_AMBIGUOUS_CREDENTIALS = "ambiguous_credentials"
 AUTH_STATUS_ACCOUNT_UNCONFIRMED = "account_unconfirmed"
 AUTH_STATUS_ACCOUNT_DISABLED = "account_disabled"
 
 
+def resolve_login_users(identifier: str, *, allow_email: bool = True) -> list["User"]:
+    """Find the exact username or a bounded set of normalized mailbox matches."""
+    query = user_db.session.query(User).populate_existing()  # pylint: disable=no-member
+    exact_name = query.filter_by(name=identifier)
+    if not allow_email or "@" not in identifier:
+        return exact_name.all()
+
+    # Check both namespaces in one statement so they see the same account state.
+    candidates = exact_name.union_all(
+        query.filter(User.email.is_not(None), ~exact_name.exists())
+    )
+    email = identifier.strip().casefold()
+    matches = []
+    # Normalize in Python so whitespace and Unicode case match on every backend.
+    for user in candidates.yield_per(100):
+        if user.name == identifier:
+            return [user]
+        if user.email and user.email.strip().casefold() == email:
+            matches.append(user)
+            if len(matches) > MAX_EMAIL_ACCOUNTS:
+                return []
+    return matches
+
+
 def authenticate_user(username: str, password: str) -> tuple[str, Optional["User"]]:
     """Return the status and the same account snapshot that verified the password."""
-    query = user_db.session.query(User).populate_existing()  # pylint: disable=no-member
-    user = query.filter_by(name=username).scalar()
-    if user is None or not verify_password(password=password, salt_hash=user.pwhash):
-        return AUTH_STATUS_INVALID_CREDENTIALS, None
-    if user.role == ROLE_UNCONFIRMED:
-        return AUTH_STATUS_ACCOUNT_UNCONFIRMED, None
-    if user.role < 0:
-        return AUTH_STATUS_ACCOUNT_DISABLED, None
-    return AUTH_STATUS_OK, user
+    active_matches = []
+    inactive_statuses = set()
+    hashes = 0
+    for user in resolve_login_users(username):
+        if user.role is None:
+            continue
+        verified = verify_password(password=password, salt_hash=user.pwhash)
+        hashes += 1
+        if not verified:
+            continue
+        if user.role >= 0:
+            active_matches.append(user)
+        elif user.role == ROLE_UNCONFIRMED:
+            inactive_statuses.add(AUTH_STATUS_ACCOUNT_UNCONFIRMED)
+        else:
+            inactive_statuses.add(AUTH_STATUS_ACCOUNT_DISABLED)
+
+    if "@" in username:
+        # Use the same KDF budget even when lookup misses or exceeds the cap.
+        for _ in range(MAX_EMAIL_ACCOUNTS - hashes):
+            hash_password(password)
+
+    if len(active_matches) == 1:
+        return AUTH_STATUS_OK, active_matches[0]
+    if len(active_matches) > 1:
+        return AUTH_STATUS_AMBIGUOUS_CREDENTIALS, None
+    if len(inactive_statuses) == 1:
+        return inactive_statuses.pop(), None
+    return AUTH_STATUS_INVALID_CREDENTIALS, None
 
 
 def get_pwhash(username: str) -> str:

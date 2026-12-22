@@ -32,7 +32,9 @@ import sqlalchemy as sa
 from celery import Task, shared_task
 from celery.result import AsyncResult
 from flask import current_app, has_request_context, jsonify
-from flask_jwt_extended import get_jwt, get_jwt_identity
+from flask_jwt_extended import decode_token, get_jwt, get_jwt_identity
+from flask_jwt_extended.exceptions import JWTExtendedException
+from jwt.exceptions import PyJWTError
 from gramps.gen.db import DbTxn
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.errors import HandleError
@@ -42,7 +44,14 @@ from werkzeug.exceptions import HTTPException
 
 from gramps_webapi.api.search.indexer import SearchIndexer
 
-from ..auth import TaskTree, get_owner_emails, user_db
+from ..auth import (
+    TaskTree,
+    get_owner_emails,
+    get_token_user,
+    resolve_login_users,
+    user_db,
+)
+from ..auth.oidc_helpers import is_local_auth_disabled
 from ..auth.const import (
     CLAIM_LIMITED_SCOPE,
     CLAIM_TOKEN_VERSION,
@@ -69,7 +78,7 @@ from ..util.task_state import (
 )
 from ..verify_lib import run_verify
 from .artifacts import Audience, record_artifact
-from .auth import account_authorizes
+from .auth import account_authorizes, create_reset_password_token, get_reset_link_user
 from .backup import (
     extract_data,
     find_missing_media,
@@ -280,11 +289,59 @@ def clip_progress(x: float) -> float:
     return x
 
 
+@shared_task(ignore_result=True)
+def request_password_reset(identifier: str, locale: str | None = None) -> None:
+    """Resolve one anonymous request and deliver one message per active account."""
+    if is_local_auth_disabled():
+        return
+    candidates = [
+        (str(user.id), user.email)
+        for user in resolve_login_users(identifier)
+        if user.email and user.role is not None and user.role >= 0
+    ]
+    # End the lookup transaction before re-reading each intended recipient.
+    user_db.session.rollback()
+    for user_id, email in candidates:
+        try:
+            user = get_token_user(user_id)
+        except ValueError:
+            continue
+        try:
+            if user.email != email or user.role is None or user.role < 0:
+                continue
+            token = create_reset_password_token(
+                user, expires_delta=timedelta(hours=1), locale=locale
+            )
+            label = (user.fullname or "").strip() or user.name
+        finally:
+            user_db.session.rollback()
+        try:
+            _send_password_reset_email(email, label, token, locale)
+        except Exception:
+            current_app.logger.error("Password reset email delivery failed.")
+
+
 @shared_task()
 def send_email_reset_password(
-    email: str, user_name: str, token: str, locale: Optional[str] = None
+    email: str, user_name: str, token: str, locale: str | None = None
 ):
-    """Send an email for password reset."""
+    """Send a legacy exact-username reset if its intended address still matches."""
+    try:
+        claims = decode_token(token)
+    except (JWTExtendedException, PyJWTError):
+        return
+    user_id = claims[current_app.config["JWT_IDENTITY_CLAIM"]]
+    user = get_reset_link_user(user_id, claims)
+    current_email = user.email if user is not None else None
+    user_db.session.rollback()
+    if current_email == email:
+        _send_password_reset_email(email, user_name, token, locale)
+
+
+def _send_password_reset_email(
+    email: str, user_name: str, token: str, locale: str | None
+):
+    """Render and deliver a password reset email."""
     _ = get_translation(locale).gettext
     base_url = get_config("BASE_URL").rstrip("/")
     body, body_html = email_reset_pw(

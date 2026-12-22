@@ -21,14 +21,16 @@
 
 import unittest
 from unittest.mock import patch
+from unittest.mock import patch
 
 from flask_jwt_extended.utils import decode_token
 from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
 
 from gramps_webapi.app import create_app
-from gramps_webapi.auth import add_user, user_db
+from gramps_webapi.auth import User, add_user, get_guid, get_user_details, user_db
 from gramps_webapi.auth.const import ROLE_DISABLED, ROLE_OWNER, ROLE_UNCONFIRMED
+from gramps_webapi.auth.passwords import hash_password_salt
 from gramps_webapi.const import ENV_CONFIG_FILE, TEST_AUTH_CONFIG
 from gramps_webapi.dbmanager import WebDbManager
 
@@ -130,6 +132,190 @@ class TestToken(unittest.TestCase):
         self.assertEqual(rv.status_code, 200)
         self.assertIn("access_token", rv.json)
         self.assertIn("refresh_token", rv.json)
+
+    def test_login_email_resolves_one_account_with_exact_username_priority(self):
+        """An exact username wins even when another account owns that address."""
+        address = "login+tag@example.invalid"
+        with self.client.application.app_context():
+            tree = get_user_details(TEST_USERS[ROLE_OWNER]["name"])["tree"]
+            add_user(
+                "invite-0123abcd", "test-invite-password", email=address, tree=tree
+            )
+            invite_id = str(get_guid("invite-0123abcd"))
+            add_user(address, "test-exact-password", tree=tree)
+            exact_id = str(get_guid(address))
+
+        for identifier, password, expected_id in (
+            (address, "test-exact-password", exact_id),
+            (f"  {address.upper()}  ", "test-invite-password", invite_id),
+        ):
+            with self.subTest(identifier=identifier):
+                response = self.client.post(
+                    BASE_URL + "/token/",
+                    json={"username": identifier, "password": password},
+                )
+                self.assertEqual(response.status_code, 200)
+                with self.client.application.app_context():
+                    for key in ("access_token", "refresh_token"):
+                        self.assertEqual(
+                            decode_token(response.json[key])["sub"], expected_id
+                        )
+
+        response = self.client.post(
+            BASE_URL + "/token/",
+            json={"username": address, "password": "test-invite-password"},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json["error"]["type"], "invalid_credentials")
+
+    def test_login_email_shared_address(self):
+        address = "login-ä@example.invalid"
+        with self.client.application.app_context():
+            tree = get_user_details(TEST_USERS[ROLE_OWNER]["name"])["tree"]
+            add_user("email-first", "test-first", email=address, tree=tree)
+            add_user("email-second", "test-second", email=address.upper(), tree=tree)
+            add_user("email-disabled", "test-first", email=address, role=ROLE_DISABLED)
+            add_user(
+                "email-unconfirmed",
+                "test-pending",
+                email=address,
+                role=ROLE_UNCONFIRMED,
+            )
+            ids = {
+                name: str(get_guid(name)) for name in ("email-first", "email-second")
+            }
+
+        for name, password in (
+            ("email-first", "test-first"),
+            ("email-second", "test-second"),
+        ):
+            with self.subTest(name=name):
+                response = self.client.post(
+                    BASE_URL + "/token/",
+                    json={"username": f"  {address.upper()}  ", "password": password},
+                )
+                self.assertEqual(response.status_code, 200)
+                for key in ("access_token", "refresh_token"):
+                    with self.client.application.app_context():
+                        self.assertEqual(
+                            decode_token(response.json[key])["sub"], ids[name]
+                        )
+
+        response = self.client.post(
+            BASE_URL + "/token/", json={"username": address, "password": "test-pending"}
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json["error"]["type"], "account_unconfirmed")
+
+    def test_login_email_password_collision_and_bounded_hash_work(self):
+        address = "email-collision@example.invalid"
+        missing = "email-missing@example.invalid"
+
+        def login(identifier, password, expected_hashes=8):
+            with patch(
+                "gramps_webapi.auth.passwords.hash_password_salt",
+                wraps=hash_password_salt,
+            ) as hash_work:
+                response = self.client.post(
+                    BASE_URL + "/token/",
+                    json={"username": identifier, "password": password},
+                )
+                self.assertEqual(hash_work.call_count, expected_hashes)
+            return response
+
+        with self.client.application.app_context():
+            tree = get_user_details(TEST_USERS[ROLE_OWNER]["name"])["tree"]
+            add_user("email-collision-0", "test-password", email=address, tree=tree)
+        unknown = login(missing, "test-password")
+        self.assertEqual(unknown.status_code, 403)
+        self.assertEqual(login(address, "wrong-password").data, unknown.data)
+
+        with self.client.application.app_context():
+            for index in range(1, 8):
+                add_user(
+                    f"email-collision-{index}",
+                    "test-password",
+                    email=address,
+                    tree=tree,
+                )
+        self.assertEqual(login(address, "wrong-password").data, unknown.data)
+        ambiguous = login(address, "test-password")
+        self.assertEqual(ambiguous.status_code, 403)
+        self.assertEqual(
+            ambiguous.json["error"],
+            {
+                "type": "ambiguous_credentials",
+                "code": 403,
+                "message": (
+                    "More than one person uses this email and password. "
+                    "Use 'Lost password?' to set a different password for one of you."
+                ),
+            },
+        )
+        with self.client.application.app_context():
+            add_user(
+                "email-collision-over-cap", "test-password", email=address, tree=tree
+            )
+        self.assertEqual(login(address, "test-password").data, unknown.data)
+
+    def test_login_email_preserves_exact_whitespace_username(self):
+        username = "  whitespace@example.invalid  "
+        with self.client.application.app_context():
+            tree = get_user_details(TEST_USERS[ROLE_OWNER]["name"])["tree"]
+            add_user(username, "test-name", tree=tree)
+            add_user(
+                "whitespace-mailbox", "test-mail", email=username.strip(), tree=tree
+            )
+            expected_id = str(get_guid(username))
+        for password, status in (("test-name", 200), ("test-mail", 403)):
+            response = self.client.post(
+                BASE_URL + "/token/", json={"username": username, "password": password}
+            )
+            self.assertEqual(response.status_code, status)
+            if status == 200:
+                with self.client.application.app_context():
+                    self.assertEqual(
+                        decode_token(response.json["access_token"])["sub"], expected_id
+                    )
+
+    def test_login_email_null_role_is_ineligible(self):
+        username = "email-null-role"
+        address = f"{username}@example.invalid"
+        with self.client.application.app_context():
+            add_user(username, "test-password", email=address)
+            User.query.filter_by(name=username).update({"role": None})
+            user_db.session.commit()
+        for identifier in (username, address):
+            response = self.client.post(
+                BASE_URL + "/token/",
+                json={"username": identifier, "password": "test-password"},
+            )
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.json["error"]["type"], "invalid_credentials")
+
+    def test_login_email_preserves_inactive_account_checks(self):
+        """The correct password still cannot sign in to an inactive account."""
+        for role, error_type in (
+            (ROLE_DISABLED, "account_disabled"),
+            (ROLE_UNCONFIRMED, "account_unconfirmed"),
+        ):
+            with self.subTest(role=role):
+                username = f"login-inactive-{role}"
+                address = f"{username}@example.invalid"
+                with self.client.application.app_context():
+                    add_user(
+                        username, "test-inactive-password", email=address, role=role
+                    )
+                for password, expected_type in (
+                    ("test-inactive-password", error_type),
+                    ("test-wrong-password", "invalid_credentials"),
+                ):
+                    response = self.client.post(
+                        BASE_URL + "/token/",
+                        json={"username": address, "password": password},
+                    )
+                    self.assertEqual(response.status_code, 403)
+                    self.assertEqual(response.json["error"]["type"], expected_type)
 
     def test_create_owner_response(self):
         """Test response to create_owner."""

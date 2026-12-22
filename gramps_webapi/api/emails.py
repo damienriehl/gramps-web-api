@@ -208,7 +208,7 @@ def email_body_reset_pw(user_name: str, url: str, locale: str | None = None) -> 
 def email_htmlbody_reset_pw(user_name: str, url: str, locale: str | None = None) -> str:
     _ = get_translation(locale).gettext
     header = _("Reset Your Password")
-    greeting = _("Hi %s,") % user_name
+    greeting = _("Hi %s,") % escape(user_name)
     descMail = _(
         "You are receiving this e-mail because you (or someone else) have requested the reset of the password for your account."
     )

@@ -19,19 +19,23 @@
 
 """API resource endpoints."""
 
+from datetime import timedelta
 from functools import wraps
+from hmac import compare_digest, digest
+from json import dumps
 from typing import Iterable
 
 from flask import abort, current_app, request
-from flask_jwt_extended import get_jwt, verify_jwt_in_request
+from flask_jwt_extended import create_access_token, get_jwt, verify_jwt_in_request
 from flask_jwt_extended.exceptions import NoAuthorizationError, RevokedTokenError
 from sqlalchemy import select
 from sqlalchemy.exc import StatementError
 
-from ..auth import User, get_name_and_token_version, user_db
+from ..auth import User, get_name_and_token_version, get_token_user, user_db
 from ..auth.const import (
     CLAIM_LIMITED_SCOPE,
     CLAIM_TOKEN_VERSION,
+    CLAIM_WELCOME,
     PERMISSIONS,
     ROLE_GUEST,
     SCOPE_CONF_EMAIL,
@@ -40,6 +44,65 @@ from ..auth.const import (
     SCOPE_RESET_PW,
 )
 from ..single_tree import get_single_tree_id
+
+
+CLAIM_LOCALE = "locale"
+CLAIM_RESET_BINDING = "reset_binding"
+
+
+def locale_claims(locale: str | None) -> dict:
+    """Return the JWT claims that carry the language of an e-mail link."""
+    return {CLAIM_LOCALE: locale} if locale else {}
+
+
+def _reset_link_binding(user: User) -> str:
+    """Bind the address and password state without including either in the JWT."""
+    key = current_app.config["SECRET_KEY"]
+    if isinstance(key, str):
+        key = key.encode()
+    state = dumps([user.email, user.pwhash], separators=(",", ":")).encode()
+    return digest(key, b"gramps-webapi/password-reset\0" + state, "sha256").hex()
+
+
+def create_reset_password_token(
+    user: User,
+    expires_delta: timedelta,
+    *,
+    welcome: bool = False,
+    locale: str | None = None,
+) -> str:
+    """Create a one-time password link for the address in this account snapshot."""
+    claims = {
+        CLAIM_RESET_BINDING: _reset_link_binding(user),
+        CLAIM_LIMITED_SCOPE: SCOPE_RESET_PW,
+        CLAIM_TOKEN_VERSION: user.token_version,
+        **locale_claims(locale),
+    }
+    if welcome:
+        claims[CLAIM_WELCOME] = True
+    return create_access_token(
+        identity=str(user.id), additional_claims=claims, expires_delta=expires_delta
+    )
+
+
+def get_reset_link_user(user_id: str, claims: dict) -> User | None:
+    """Read a fresh snapshot and check that the password link is still valid."""
+    try:
+        user = get_token_user(user_id)
+    except ValueError:
+        return None
+    if user.role is None or user.token_version != claims.get(CLAIM_TOKEN_VERSION):
+        return None
+    binding = claims.get(CLAIM_RESET_BINDING)
+    if binding is None:
+        # Keep long-lived welcome links issued before mailbox binding valid.
+        if claims.get(CLAIM_WELCOME) is True and user.pwhash == claims.get("old_hash"):
+            return user
+    elif isinstance(binding, str) and compare_digest(
+        _reset_link_binding(user), binding
+    ):
+        return user
+    return None
 
 
 class EmailLinkVersionMismatch(RevokedTokenError):

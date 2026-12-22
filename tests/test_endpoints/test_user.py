@@ -26,10 +26,12 @@ import uuid
 from unittest.mock import ANY
 from unittest.mock import patch
 from unittest.mock import MagicMock
+from urllib.parse import quote
 
 import pytest
+from celery import Task
 from celery.result import AsyncResult
-from flask_jwt_extended import create_access_token
+from flask_jwt_extended import create_access_token, decode_token
 from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
 
@@ -51,6 +53,7 @@ from gramps_webapi.auth import (
 from gramps_webapi.auth.const import (
     CLAIM_LIMITED_SCOPE,
     CLAIM_TOKEN_VERSION,
+    CLAIM_WELCOME,
     PERMISSIONS,
     ROLE_ADMIN,
     ROLE_DISABLED,
@@ -297,6 +300,267 @@ class TestUser(unittest.TestCase):
             rv = self.client.post(BASE_URL + "/users/user/password/reset/trigger/")
             assert rv.status_code == 201
             mock_smtp_instance.send_message.assert_called_once()
+
+    def test_reset_by_email_names_each_active_account_and_uses_stored_addresses(self):
+        address = "Reset/Tag@example.invalid"
+        with self.app.app_context():
+            add_user(
+                "reset-first",
+                "test-password",
+                email=address,
+                tree=self.tree,
+                fullname="Fixture <First>",
+            )
+            add_user(
+                "reset-second", "test-password", email=address.lower(), tree=self.tree
+            )
+            add_user(
+                "reset-disabled", "test-password", email=address, role=ROLE_DISABLED
+            )
+            add_user(
+                "reset-unconfirmed",
+                "test-password",
+                email=address,
+                role=ROLE_UNCONFIRMED,
+            )
+            add_user("reset-null-role", "test-password", email=address)
+            User.query.filter_by(name="reset-null-role").update({"role": None})
+            user_db.session.commit()
+            accounts = {
+                str(get_guid("reset-first")): (address, "Fixture <First>"),
+                str(get_guid("reset-second")): (address.lower(), "reset-second"),
+            }
+
+        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+            rv = self.client.post(
+                f"{BASE_URL}/users/-/password/reset/request/",
+                json={"identifier": f"  {address.upper()}  ", "lang": "en"},
+            )
+            self.assertEqual((rv.status_code, rv.data), (201, b""))
+            messages = [
+                call.args[0] for call in smtp.return_value.send_message.call_args_list
+            ]
+        self.assertEqual(len(messages), 2)
+        for message in messages:
+            body = message.get_body(preferencelist=("plain",)).get_content()
+            token = re.search(r"jwt=([\w.-]+)", body).group(1)
+            with self.app.app_context():
+                claims = decode_token(token)
+            self.assertNotIn("old_hash", claims)
+            recipient, label = accounts.pop(claims["sub"])
+            self.assertEqual(message["To"], recipient)
+            self.assertIn(f"Hi {label},", body)
+            self.assertEqual(claims["locale"], "en")
+            if label == "Fixture <First>":
+                html = message.get_body(preferencelist=("html",)).get_content()
+                self.assertIn("Fixture &lt;First&gt;", html)
+            response = self.client.post(
+                f"{BASE_URL}/users/-/password/reset/",
+                query_string={"jwt": token},
+                json={"new_password": f"new-password-{label}"},
+            )
+            self.assertEqual(response.status_code, 201)
+            response = self.client.post(
+                f"{BASE_URL}/token/",
+                json={"username": address, "password": f"new-password-{label}"},
+            )
+            self.assertEqual(response.status_code, 200)
+
+    def test_reset_by_email_exact_username_priority_and_legacy_compatibility(self):
+        address = "reset-collision@example.invalid"
+        exact = f" {address} "
+        with self.app.app_context():
+            add_user("reset-mailbox", "test-password", email=address, tree=self.tree)
+            add_user(
+                exact, "test-password", email="exact@example.invalid", tree=self.tree
+            )
+            add_user(
+                "reset-legacy-inactive",
+                "test-password",
+                email=address,
+                role=ROLE_DISABLED,
+            )
+            exact_id = str(get_guid(exact))
+
+        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+            rv = self.client.post(
+                f"{BASE_URL}/users/-/password/reset/request/",
+                json={"identifier": exact},
+            )
+            self.assertEqual((rv.status_code, rv.data), (201, b""))
+            _, _, token = self._sent_email(smtp.return_value)
+            self.assertEqual(decode_token(token)["sub"], exact_id)
+
+        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+            rv = self.client.post(
+                f"{BASE_URL}/users/{quote(address, safe='')}/password/reset/trigger/"
+            )
+            self.assertEqual((rv.status_code, rv.data), (201, b""))
+            smtp.assert_not_called()
+
+        # The legacy username route permits a password change without activation.
+        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+            rv = self.client.post(
+                f"{BASE_URL}/users/reset-legacy-inactive/password/reset/trigger/"
+            )
+            self.assertEqual((rv.status_code, rv.data), (201, b""))
+            _, _, token = self._sent_email(smtp.return_value)
+        rv = self.client.post(
+            BASE_URL + "/users/-/password/reset/",
+            query_string={"jwt": token},
+            json={"new_password": "test-new-password"},
+        )
+        self.assertEqual(rv.status_code, 201)
+        rv = self.client.post(
+            BASE_URL + "/token/",
+            json={"username": "reset-legacy-inactive", "password": "test-new-password"},
+        )
+        self.assertEqual(rv.status_code, 403)
+        self.assertEqual(rv.json["error"]["type"], "account_disabled")
+
+    def test_reset_by_address_queues_one_unresolved_request_for_every_identifier(self):
+        address = "reset-queue@example.invalid"
+        with self.app.app_context():
+            add_user("reset-queue-a", "test-password", email=address)
+            add_user("reset-queue-b", "test-password", email=address)
+        for identifier in (address, "user", "unknown@example.invalid"):
+            with (
+                self.subTest(identifier=identifier),
+                patch.dict(
+                    self.app.config, {"CELERY_CONFIG": {"broker_url": "memory://"}}
+                ),
+                patch.object(
+                    Task, "apply_async", return_value=AsyncResult("fixture")
+                ) as queue,
+                patch(
+                    "gramps_webapi.auth.user_db.session.query",
+                    side_effect=AssertionError,
+                ),
+            ):
+                rv = self.client.post(
+                    f"{BASE_URL}/users/-/password/reset/request/",
+                    json={"identifier": identifier, "lang": "de"},
+                )
+                self.assertEqual((rv.status_code, rv.data), (201, b""))
+                queue.assert_called_once()
+                self.assertEqual(
+                    queue.call_args.kwargs["kwargs"],
+                    {"identifier": identifier, "locale": "de"},
+                )
+
+    def test_reset_by_address_does_not_send_for_over_cap_or_ineligible(self):
+        address = "reset-over-cap@example.invalid"
+        with self.app.app_context():
+            for index in range(9):
+                add_user(f"reset-over-cap-{index}", "test-password", email=address)
+            add_user(
+                "reset-ineligible",
+                "test-password",
+                email="inactive@example.invalid",
+                role=ROLE_DISABLED,
+            )
+
+        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+            for identifier in (
+                address,
+                "inactive@example.invalid",
+                "reset-ineligible",
+                "unknown",
+            ):
+                rv = self.client.post(
+                    f"{BASE_URL}/users/-/password/reset/request/",
+                    json={"identifier": identifier},
+                )
+                self.assertEqual((rv.status_code, rv.data), (201, b""))
+            smtp.assert_not_called()
+
+    def test_reset_by_address_rechecks_address_before_each_delivery(self):
+        address = "reset-race@example.invalid"
+        with self.app.app_context():
+            add_user("reset-race-a", "test-password", email=address)
+            add_user("reset-race-b", "test-password", email=address)
+
+        def move_other_recipient(message):
+            # The second candidate changes mailbox while the first email is sent.
+            body = message.get_body(preferencelist=("plain",)).get_content()
+            other = "reset-race-b" if "Hi reset-race-a," in body else "reset-race-a"
+            with self.app.app_context():
+                modify_user(other, email="new-address@example.invalid")
+
+        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+            smtp.return_value.send_message.side_effect = move_other_recipient
+            rv = self.client.post(
+                f"{BASE_URL}/users/-/password/reset/request/",
+                json={"identifier": address},
+            )
+            self.assertEqual((rv.status_code, rv.data), (201, b""))
+            smtp.return_value.send_message.assert_called_once()
+
+    def test_reset_link_revoked_after_address_change(self):
+        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+            self.client.post(f"{BASE_URL}/users/user/password/reset/trigger/")
+            _, _, token = self._sent_email(smtp.return_value)
+        with self.app.app_context():
+            modify_user("user", email="moved@example.invalid")
+        url = f"{BASE_URL}/users/-/password/reset/"
+        self.assertEqual(
+            self.client.get(url, query_string={"jwt": token}).status_code, 409
+        )
+        rv = self.client.post(
+            url, query_string={"jwt": token}, json={"new_password": "old-link-password"}
+        )
+        self.assertEqual(rv.status_code, 409)
+
+    def test_reset_rejects_legacy_link_without_address_binding(self):
+        with self.app.app_context():
+            token = create_access_token(
+                identity=str(get_guid("user")),
+                additional_claims={
+                    "old_hash": get_pwhash("user"),
+                    CLAIM_LIMITED_SCOPE: SCOPE_RESET_PW,
+                    CLAIM_TOKEN_VERSION: 0,
+                },
+            )
+        rv = self.client.post(
+            f"{BASE_URL}/users/-/password/reset/",
+            query_string={"jwt": token},
+            json={"new_password": "old-link-password"},
+        )
+        self.assertEqual(rv.status_code, 409)
+
+    def test_reset_accepts_existing_welcome_link_without_address_binding(self):
+        with self.app.app_context():
+            token = create_access_token(
+                identity=str(get_guid("user")),
+                additional_claims={
+                    "old_hash": get_pwhash("user"),
+                    CLAIM_LIMITED_SCOPE: SCOPE_RESET_PW,
+                    CLAIM_TOKEN_VERSION: 0,
+                    CLAIM_WELCOME: True,
+                },
+            )
+        response = self.client.post(
+            f"{BASE_URL}/users/-/password/reset/",
+            query_string={"jwt": token},
+            json={"new_password": "welcome-link-password"},
+        )
+        self.assertEqual(response.status_code, 201)
+
+    def test_user_details_still_require_an_exact_username(self):
+        with self.app.app_context():
+            add_user(
+                "details-test",
+                "test-details-password",
+                email="details@example.invalid",
+                tree=self.tree,
+            )
+        headers = fetch_header(self.client)
+        rv = self.client.get(BASE_URL + "/users/details-test/", headers=headers)
+        self.assertEqual(rv.status_code, 200)
+        rv = self.client.get(
+            BASE_URL + "/users/details%40example.invalid/", headers=headers
+        )
+        self.assertEqual(rv.status_code, 404)
 
     def test_reset_password(self):
         with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
@@ -1270,15 +1534,12 @@ class TestUser(unittest.TestCase):
         assert rv.status_code == 201
 
     def test_reset_password_local_auth_disabled(self):
-        with self.app.app_context():
-            token = create_access_token(
-                identity=str(get_guid(name="user")),
-                additional_claims={
-                    "old_hash": get_pwhash("user"),
-                    CLAIM_LIMITED_SCOPE: SCOPE_RESET_PW,
-                    CLAIM_TOKEN_VERSION: 0,
-                },
+        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+            response = self.client.post(
+                BASE_URL + "/users/user/password/reset/trigger/"
             )
+            self.assertEqual(response.status_code, 201)
+            _, _, token = self._sent_email(smtp.return_value)
         header = {"Authorization": f"Bearer {token}"}
         with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
             mock_smtp_instance = MagicMock()
@@ -1289,6 +1550,11 @@ class TestUser(unittest.TestCase):
             ):
                 rv = self.client.post(BASE_URL + "/users/user/password/reset/trigger/")
                 assert rv.status_code == 405
+                rv = self.client.post(
+                    BASE_URL + "/users/-/password/reset/request/",
+                    json={"identifier": "user"},
+                )
+                assert (rv.status_code, rv.data) == (201, b"")
                 rv = self.client.get(
                     BASE_URL + "/users/-/password/reset/", headers=header
                 )

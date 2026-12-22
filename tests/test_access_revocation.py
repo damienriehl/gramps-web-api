@@ -20,6 +20,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import patch
 
 import pytest
 from flask_jwt_extended import create_access_token, decode_token
@@ -32,6 +33,7 @@ from gramps_webapi.auth import (
     create_user_access_token,
     get_guid,
     get_name_and_token_version,
+    get_pwhash,
     get_user_details,
     hash_password,
     modify_user,
@@ -215,19 +217,32 @@ def test_concurrent_password_changes_increment_token_version_twice(
 
 
 @pytest.mark.parametrize("reuse_username", [False, True])
+@pytest.mark.parametrize("use_email", [False, True])
 def test_login_keeps_one_account_snapshot(
-    app, editor, tree, monkeypatch, reuse_username
+    app, editor, tree, monkeypatch, reuse_username, use_email
 ):
+    email = "snapshot-editor@example.invalid"
     with app.app_context():
         original_id = str(get_guid(editor))
+        if use_email:
+            modify_user(name=editor, email=email)
 
     def verify_during_account_change(**kwargs):
         verified = verify_password(**kwargs)
         with app.app_context():
             if reuse_username:
-                modify_user(name=editor, name_new="original-editor", role=ROLE_MEMBER)
+                modify_user(
+                    name=editor,
+                    name_new="original-editor",
+                    email="renamed-editor@example.invalid" if use_email else None,
+                    role=ROLE_MEMBER,
+                )
                 add_user(
-                    name=editor, password="replacement", role=ROLE_EDITOR, tree=tree
+                    name=editor,
+                    password="replacement",
+                    email=email if use_email else None,
+                    role=ROLE_EDITOR,
+                    tree=tree,
                 )
             else:
                 modify_user(name=editor, role=ROLE_MEMBER)
@@ -237,12 +252,106 @@ def test_login_keeps_one_account_snapshot(
         "gramps_webapi.auth.verify_password", verify_during_account_change
     )
     client = app.test_client()
-    token = login(client, editor)["access_token"]
+    token = login(client, email if use_email else editor)["access_token"]
     with app.app_context():
         claims = decode_token(token)
     assert claims["sub"] == original_id
     assert claims[CLAIM_TOKEN_VERSION] == 0
     assert_revoked(client.get(NOTES_URL, headers=auth_header(token)))
+
+
+@pytest.fixture
+def reset_link(app, editor):
+    with app.app_context():
+        modify_user(editor, email="editor@example.invalid")
+    with patch("gramps_webapi.api.resources.user.run_task") as dispatch:
+        response = app.test_client().post(
+            f"/api/users/{editor}/password/reset/trigger/"
+        )
+        assert response.status_code == 201
+    return dispatch.call_args.kwargs["token"]
+
+
+def redeem_reset(app, token, password):
+    return (
+        app.test_client()
+        .post(
+            "/api/users/-/password/reset/",
+            query_string={"jwt": token},
+            json={"new_password": password},
+        )
+        .status_code
+    )
+
+
+def test_reset_redemption_concurrent_requests_allow_one_write(
+    app, editor, reset_link, monkeypatch
+):
+    both_hashing = Barrier(2)
+
+    def synchronized_hash(password):
+        both_hashing.wait(timeout=10)
+        return hash_password(password)
+
+    monkeypatch.setattr("gramps_webapi.auth.hash_password", synchronized_hash)
+    passwords = ["reset-one", "reset-two"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(
+            pool.map(lambda pw: redeem_reset(app, reset_link, pw), passwords)
+        )
+
+    assert sorted(statuses) == [201, 409]
+    with app.app_context():
+        assert verify_password(passwords[statuses.index(201)], get_pwhash(editor))
+
+
+def test_reset_redemption_follows_id_across_username_reassignment(
+    app, editor, tree, reset_link, monkeypatch
+):
+    with app.app_context():
+        add_user("replacement", "replacement-password", tree=tree)
+
+    def rename_while_hashing(password):
+        with app.app_context():
+            modify_user(editor, name_new="renamed-editor")
+            modify_user("replacement", name_new=editor)
+        return hash_password(password)
+
+    monkeypatch.setattr("gramps_webapi.auth.hash_password", rename_while_hashing)
+    assert redeem_reset(app, reset_link, "new-password") == 201
+    with app.app_context():
+        assert verify_password("new-password", get_pwhash("renamed-editor"))
+        assert verify_password("replacement-password", get_pwhash(editor))
+
+
+def test_reset_redemption_compares_version_on_write(
+    app, editor, reset_link, monkeypatch
+):
+    def demote_while_hashing(password):
+        with app.app_context():
+            modify_user(editor, role=ROLE_MEMBER)
+        return hash_password(password)
+
+    monkeypatch.setattr("gramps_webapi.auth.hash_password", demote_while_hashing)
+    assert redeem_reset(app, reset_link, "new-password") == 409
+    with app.app_context():
+        assert verify_password("test-password", get_pwhash(editor))
+
+
+def test_reset_redemption_compares_address_on_write(
+    app, editor, reset_link, monkeypatch
+):
+    def change_address_while_hashing(password):
+        with app.app_context():
+            modify_user(editor, email="new-address@example.invalid")
+        return hash_password(password)
+
+    monkeypatch.setattr(
+        "gramps_webapi.auth.hash_password", change_address_while_hashing
+    )
+    assert redeem_reset(app, reset_link, "new-password") == 409
+    with app.app_context():
+        assert verify_password("test-password", get_pwhash(editor))
 
 
 @pytest.mark.parametrize("method", ["login", "refresh", "sync"])

@@ -2038,6 +2038,16 @@ class UserResetTriggerQueryArgs(Schema):
     )
 
 
+class UserResetRequestSchema(Schema):
+    """JSON body for requesting a password reset by username or e-mail address."""
+
+    identifier = fields.Str(
+        required=True,
+        metadata={"description": "Exact username or e-mail address of the account."},
+    )
+    lang = email_locale_field()
+
+
 class OIDCTokenExchangeSchema(_Base):
     """Body of a POST to the /oidc/tokens/ exchange endpoint."""
 

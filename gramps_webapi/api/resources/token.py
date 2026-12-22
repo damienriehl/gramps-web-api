@@ -34,6 +34,7 @@ from webargs import fields, validate
 from ...auth import (
     AUTH_STATUS_ACCOUNT_DISABLED,
     AUTH_STATUS_ACCOUNT_UNCONFIRMED,
+    AUTH_STATUS_AMBIGUOUS_CREDENTIALS,
     AUTH_STATUS_OK,
     User,
     authenticate_user,
@@ -224,6 +225,13 @@ class TokenResource(Resource):
             )
         if auth_status == AUTH_STATUS_ACCOUNT_DISABLED:
             abort_with_message(403, "Account disabled", error_type="account_disabled")
+        if auth_status == AUTH_STATUS_AMBIGUOUS_CREDENTIALS:
+            abort_with_message(
+                403,
+                "More than one person uses this email and password. "
+                "Use 'Lost password?' to set a different password for one of you.",
+                error_type=AUTH_STATUS_AMBIGUOUS_CREDENTIALS,
+            )
         if auth_status != AUTH_STATUS_OK or user is None:
             abort_with_message(
                 403, "Invalid username or password", error_type="invalid_credentials"
