@@ -23,6 +23,7 @@
 import datetime
 from functools import wraps
 from gettext import NullTranslations
+from io import BytesIO
 from typing import Callable, Optional
 from uuid import UUID
 
@@ -40,6 +41,7 @@ from marshmallow import EXCLUDE, Schema, validate
 from webargs import fields
 
 from ...auth import (
+    MAX_LOGIN_IDENTIFIER_LENGTH,
     UNCHANGED,
     add_user,
     add_users,
@@ -1085,14 +1087,40 @@ class UserTriggerResetPasswordResource(Resource):
         return "", 201
 
 
+MAX_RESET_REQUEST_BODY_BYTES = 4096
+
+
+def _limit_reset_request_body(func):
+    """Cap the body before the JSON parser reads it."""
+
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        if (request.content_length or 0) > MAX_RESET_REQUEST_BODY_BYTES:
+            abort_with_message(413, "Password reset request body is too large")
+        if "wsgi.input_terminated" in request.environ:
+            body = request.stream.read(MAX_RESET_REQUEST_BODY_BYTES + 1)
+            if len(body) > MAX_RESET_REQUEST_BODY_BYTES:
+                abort_with_message(413, "Password reset request body is too large")
+            request.stream = BytesIO(body)
+        return func(*args, **kwargs)
+
+    return wrapped
+
+
 class UserResetRequestResource(Resource):
     """Anonymous password reset request with the identifier in the JSON body."""
 
     @api_blueprint.response(201)
     @limiter.limit("1/second")
+    @_limit_reset_request_body
     @api_blueprint.arguments(UserResetRequestSchema, location="json")
     def post(self, args):
         """Queue a password reset request. An empty 201 acknowledges receipt."""
+        if len(args["identifier"]) > MAX_LOGIN_IDENTIFIER_LENGTH:
+            abort_with_message(
+                400,
+                f"Identifier must be at most {MAX_LOGIN_IDENTIFIER_LENGTH} characters",
+            )
         kwargs = {"identifier": args["identifier"], "locale": args["lang"]}
         try:
             if current_app.config["CELERY_CONFIG"]:

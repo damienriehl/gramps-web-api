@@ -174,7 +174,9 @@ class TestToken(unittest.TestCase):
             tree = get_user_details(TEST_USERS[ROLE_OWNER]["name"])["tree"]
             add_user("email-first", "test-first", email=address, tree=tree)
             add_user("email-second", "test-second", email=address.upper(), tree=tree)
-            add_user("email-disabled", "test-first", email=address, role=ROLE_DISABLED)
+            add_user(
+                "email-disabled", "test-disabled", email=address, role=ROLE_DISABLED
+            )
             add_user(
                 "email-unconfirmed",
                 "test-pending",
@@ -206,6 +208,62 @@ class TestToken(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json["error"]["type"], "account_unconfirmed")
+
+    def test_login_email_password_collision_counts_inactive_accounts(self):
+        password = "test-shared-password"
+        for index, (first_role, second_role) in enumerate(
+            (
+                (0, ROLE_DISABLED),
+                (0, ROLE_UNCONFIRMED),
+                (0, None),
+                (ROLE_DISABLED, ROLE_DISABLED),
+            )
+        ):
+            with self.subTest(roles=(first_role, second_role)):
+                address = f"inactive-collision-{index}@example.invalid"
+                with self.client.application.app_context():
+                    tree = get_user_details(TEST_USERS[ROLE_OWNER]["name"])["tree"]
+                    for candidate, role in enumerate((first_role, second_role)):
+                        username = f"inactive-collision-{index}-{candidate}"
+                        add_user(
+                            username, password, email=address, role=role, tree=tree
+                        )
+                        if role is None:
+                            User.query.filter_by(name=username).update({"role": None})
+                    user_db.session.commit()
+
+                response = self.client.post(
+                    BASE_URL + "/token/",
+                    json={"username": address, "password": password},
+                )
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(
+                    response.json["error"]["type"], "ambiguous_credentials"
+                )
+                self.assertNotIn("access_token", response.json)
+                self.assertNotIn("refresh_token", response.json)
+
+    def test_login_email_bounds_identifier_before_lookup(self):
+        domain = "@example.invalid"
+        address = "a" * (320 - len(domain)) + domain
+        password = "test-password"
+        with self.client.application.app_context():
+            tree = get_user_details(TEST_USERS[ROLE_OWNER]["name"])["tree"]
+            add_user("email-length-boundary", password, email=address, tree=tree)
+
+        response = self.client.post(
+            BASE_URL + "/token/", json={"username": address, "password": password}
+        )
+        self.assertEqual(response.status_code, 200)
+
+        with patch("gramps_webapi.auth.resolve_login_users") as lookup:
+            response = self.client.post(
+                BASE_URL + "/token/",
+                json={"username": f" {address}", "password": password},
+            )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json["error"]["type"], "invalid_credentials")
+        lookup.assert_not_called()
 
     def test_login_email_password_collision_and_bounded_hash_work(self):
         address = "email-collision@example.invalid"

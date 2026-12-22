@@ -19,6 +19,7 @@
 
 """Tests for the `gramps_webapi.api.resources.user` module."""
 
+import json
 import os
 import re
 import unittest
@@ -423,7 +424,12 @@ class TestUser(unittest.TestCase):
         with self.app.app_context():
             add_user("reset-queue-a", "test-password", email=address)
             add_user("reset-queue-b", "test-password", email=address)
-        for identifier in (address, "user", "unknown@example.invalid"):
+        for identifier in (
+            address,
+            "user",
+            "unknown@example.invalid",
+            "\U0001f642" * 320,
+        ):
             with (
                 self.subTest(identifier=identifier),
                 patch.dict(
@@ -447,6 +453,54 @@ class TestUser(unittest.TestCase):
                     queue.call_args.kwargs["kwargs"],
                     {"identifier": identifier, "locale": "de"},
                 )
+
+    def test_reset_by_address_rejects_long_identifier_before_queueing(self):
+        domain = "@example.invalid"
+        address = "a" * (321 - len(domain)) + domain
+        with self.app.app_context():
+            add_user("reset-long-identifier", "test-password", email=address)
+
+        for identifier in (address, "b" * (321 - len(domain)) + domain):
+            with (
+                self.subTest(known=identifier == address),
+                patch.dict(
+                    self.app.config, {"CELERY_CONFIG": {"broker_url": "memory://"}}
+                ),
+                patch.object(
+                    Task, "apply_async", return_value=AsyncResult("fixture")
+                ) as queue,
+            ):
+                response = self.client.post(
+                    f"{BASE_URL}/users/-/password/reset/request/",
+                    json={"identifier": identifier},
+                )
+                self.assertIn(response.status_code, (400, 413))
+                queue.assert_not_called()
+
+    def test_reset_by_address_rejects_oversized_json_before_queueing(self):
+        for identifier in ("user", "unknown@example.invalid"):
+            for streamed in (False, True):
+                with (
+                    self.subTest(identifier=identifier, streamed=streamed),
+                    patch.dict(
+                        self.app.config, {"CELERY_CONFIG": {"broker_url": "memory://"}}
+                    ),
+                    patch.object(
+                        Task, "apply_async", return_value=AsyncResult("fixture")
+                    ) as queue,
+                ):
+                    response = self.client.post(
+                        f"{BASE_URL}/users/-/password/reset/request/",
+                        data=json.dumps({"identifier": identifier}).ljust(4097),
+                        content_type="application/json",
+                        environ_overrides=(
+                            {"CONTENT_LENGTH": "", "wsgi.input_terminated": True}
+                            if streamed
+                            else {}
+                        ),
+                    )
+                    self.assertIn(response.status_code, (400, 413))
+                    queue.assert_not_called()
 
     def test_reset_by_address_does_not_send_for_over_cap_or_ineligible(self):
         address = "reset-over-cap@example.invalid"

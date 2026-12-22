@@ -52,6 +52,7 @@ from .sql_guid import GUID
 user_db = SQLAlchemy()
 
 MAX_PUSH_SUBSCRIPTIONS_PER_USER = 20
+MAX_LOGIN_IDENTIFIER_LENGTH = 320
 # Cap mailbox fan-out and the total number of password hashes per email login.
 MAX_EMAIL_ACCOUNTS = 8
 
@@ -420,35 +421,32 @@ def resolve_login_users(identifier: str, *, allow_email: bool = True) -> list["U
 
 def authenticate_user(username: str, password: str) -> tuple[str, Optional["User"]]:
     """Return the status and the same account snapshot that verified the password."""
-    active_matches = []
-    inactive_statuses = set()
-    hashes = 0
-    for user in resolve_login_users(username):
-        if user.role is None:
-            continue
-        verified = verify_password(password=password, salt_hash=user.pwhash)
-        hashes += 1
-        if not verified:
-            continue
-        if user.role >= 0:
-            active_matches.append(user)
-        elif user.role == ROLE_UNCONFIRMED:
-            inactive_statuses.add(AUTH_STATUS_ACCOUNT_UNCONFIRMED)
-        else:
-            inactive_statuses.add(AUTH_STATUS_ACCOUNT_DISABLED)
+    users = (
+        resolve_login_users(username)
+        if len(username) <= MAX_LOGIN_IDENTIFIER_LENGTH
+        else []
+    )
+    verified_users = [
+        user
+        for user in users
+        if verify_password(password=password, salt_hash=user.pwhash)
+    ]
 
     if "@" in username:
         # Use the same KDF budget even when lookup misses or exceeds the cap.
-        for _ in range(MAX_EMAIL_ACCOUNTS - hashes):
+        for _ in range(MAX_EMAIL_ACCOUNTS - len(users)):
             hash_password(password)
 
-    if len(active_matches) == 1:
-        return AUTH_STATUS_OK, active_matches[0]
-    if len(active_matches) > 1:
+    if len(verified_users) > 1:
         return AUTH_STATUS_AMBIGUOUS_CREDENTIALS, None
-    if len(inactive_statuses) == 1:
-        return inactive_statuses.pop(), None
-    return AUTH_STATUS_INVALID_CREDENTIALS, None
+    if not verified_users or verified_users[0].role is None:
+        return AUTH_STATUS_INVALID_CREDENTIALS, None
+    user = verified_users[0]
+    if user.role >= 0:
+        return AUTH_STATUS_OK, user
+    if user.role == ROLE_UNCONFIRMED:
+        return AUTH_STATUS_ACCOUNT_UNCONFIRMED, None
+    return AUTH_STATUS_ACCOUNT_DISABLED, None
 
 
 def get_pwhash(username: str) -> str:
