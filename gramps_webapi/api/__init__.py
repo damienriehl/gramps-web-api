@@ -20,13 +20,15 @@
 
 """REST API blueprint."""
 
+import re
 from typing import List, Optional, Type
 
-from flask import current_app
+from flask import Response, current_app, request
 from webargs import fields, validate
 
+from ..auth.const import PERM_VIEW_PRIVATE
 from ..const import API_PREFIX
-from .auth import jwt_required
+from .auth import has_permissions, jwt_required
 from .blueprint import api_blueprint
 from .cache import thumbnail_cache_decorator, tile_cache_decorator
 from .media import get_media_handler
@@ -1060,11 +1062,7 @@ def get_media_map_tile(args, handle: str, z: int, x: int, y: int):
     handler = get_media_handler(db_handle, tree=tree).get_file_handler(
         handle, db_handle=db_handle
     )
-    response = handler.send_map_tile(z=z, x=x, y=y, max_zoom=args.get("max_zoom"))
-    if args.get("checksum"):
-        # URL is versioned by media checksum, so it's safe to cache long-term
-        response.headers["Cache-Control"] = "max-age=31536000, immutable"
-    return response
+    return handler.send_map_tile(z=z, x=x, y=y, max_zoom=args.get("max_zoom"))
 
 
 @api_blueprint.route("/media/<string:handle>/thumbnail/<int:size>")
@@ -1151,3 +1149,46 @@ def get_thumbnail_cropped(
     return handler.send_thumbnail_cropped(
         size=size, x1=x1, y1=y1, x2=x2, y2=y2, square=args["square"]
     )
+
+
+# Every route that sends a media file or something made from one
+MEDIA_CONTENT_RULE = re.compile(
+    re.escape(API_PREFIX) + r"/media/"
+    r"(archive/|<string:handle>/(file|thumbnail|cropped|tile|face_detection|ocr)\b)"
+)
+MEDIA_MAX_AGE = 24 * 60 * 60
+
+
+@api_blueprint.after_request
+def set_media_cache_control(response: Response) -> Response:
+    """Limit how long a browser keeps media, by the role in the verified token.
+
+    This runs after the server's own caches, which all roles share, so their
+    entries never decide the header.
+    """
+    rule = request.url_rule
+    if rule is None or not MEDIA_CONTENT_RULE.match(rule.rule):
+        return response
+    response.headers.pop("Expires", None)
+    response.vary.add("Authorization")
+    try:
+        is_member = has_permissions({PERM_VIEW_PRIVATE})
+    except RuntimeError:
+        # no verified token
+        is_member = False
+    if not is_member:
+        # The access of a guest can end at any time, and so must their pictures.
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+    if response.status_code == 200 and request.method in ("GET", "HEAD"):
+        if "ETag" not in response.headers:
+            # generated pictures, which are small and already in memory
+            response.direct_passthrough = False
+            response.add_etag()
+        response.make_conditional(request)
+    if response.status_code in (200, 206, 304) and request.args.get("checksum"):
+        # The checksum in the URL changes with the file.
+        response.headers["Cache-Control"] = f"private, max-age={MEDIA_MAX_AGE}"
+    else:
+        response.headers["Cache-Control"] = "private, no-cache"
+    return response
