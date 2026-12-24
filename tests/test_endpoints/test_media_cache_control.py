@@ -126,8 +126,9 @@ def test_ocr(client):
 
 def test_archives(client):
     config = client.application.config
-    with tempfile.TemporaryDirectory() as folder, patch.dict(
-        config, {"EXPORT_DIR": folder}
+    with (
+        tempfile.TemporaryDirectory() as folder,
+        patch.dict(config, {"EXPORT_DIR": folder}),
     ):
         for role, expected in ((ROLE_GUEST, NO_STORE), (ROLE_EDITOR, REVALIDATE)):
             headers = fetch_header(client, role=role)
