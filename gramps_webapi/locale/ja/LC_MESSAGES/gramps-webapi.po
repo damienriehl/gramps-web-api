@@ -3,7 +3,7 @@ msgstr ""
 "Project-Id-Version: Gramps Web API\n"
 "Report-Msgid-Bugs-To: https://github.com/gramps-project/gramps-web-api/"
 "issues\n"
-"POT-Creation-Date: 2026-12-19 20:14+0000\n"
+"POT-Creation-Date: 2026-12-24 18:47+0000\n"
 "PO-Revision-Date: 2026-12-09 00:00+0000\n"
 "Last-Translator: \n"
 "Language-Team: \n"
@@ -39,7 +39,7 @@ msgstr "Eメール"
 msgid "If the button does not work, copy this link into your browser:"
 msgstr ""
 
-#: gramps_webapi/api/emails.py
+#: gramps_webapi/api/emails.py gramps_webapi/api/tasks.py
 msgid "Reset Your Password"
 msgstr "パスワードのリセット"
 
@@ -85,8 +85,9 @@ msgid "Confirm your e-mail address"
 msgstr "メールアドレスの確認"
 
 #: gramps_webapi/api/emails.py gramps_webapi/api/tasks.py
-msgid "Welcome to Gramps Web"
-msgstr "Gramps Webへようこそ"
+#, python-format
+msgid "Welcome to %s"
+msgstr "%sへようこそ"
 
 #: gramps_webapi/api/emails.py
 msgid ""
@@ -118,8 +119,8 @@ msgstr "メールアドレスを確認"
 
 #: gramps_webapi/api/emails.py
 #, python-format
-msgid "%s has created an account for you on Gramps Web."
-msgstr "%s さんが Gramps Web にあなたのアカウントを作成しました。"
+msgid "%(inviter)s has created an account for you on %(site)s."
+msgstr "%(inviter)s さんが %(site)s にあなたのアカウントを作成しました。"
 
 #: gramps_webapi/api/emails.py
 #, python-format
@@ -177,6 +178,10 @@ msgstr ""
 "用してください。"
 
 #: gramps_webapi/api/resources/user.py
+msgid "This link has already been used"
+msgstr "このリンクは既に使用されています"
+
+#: gramps_webapi/api/resources/user.py
 msgid "This link has expired"
 msgstr "このリンクは有効期限が切れています"
 
@@ -187,10 +192,6 @@ msgstr "このリンクは無効です"
 #: gramps_webapi/api/resources/user.py
 msgid "Check that you opened the whole link from the e-mail."
 msgstr "メールのリンク全体を開いたか確認してください。"
-
-#: gramps_webapi/api/resources/user.py
-msgid "This link has already been used"
-msgstr "このリンクは既に使用されています"
 
 #: gramps_webapi/api/resources/user.py
 msgid "Reset password"
@@ -257,9 +258,8 @@ msgstr ""
 "クエストを確認します。"
 
 #: gramps_webapi/api/tasks.py
-msgid "Reset your Gramps password"
-msgstr "Gramps のパスワードをリセット"
-
-#: gramps_webapi/api/tasks.py
 msgid "New registered user"
 msgstr "新規登録ユーザー"
+
+#~ msgid "Reset your Gramps password"
+#~ msgstr "Gramps のパスワードをリセット"

@@ -3,7 +3,7 @@ msgstr ""
 "Project-Id-Version: Gramps Web API\n"
 "Report-Msgid-Bugs-To: https://github.com/gramps-project/gramps-web-api/"
 "issues\n"
-"POT-Creation-Date: 2026-12-19 20:14+0000\n"
+"POT-Creation-Date: 2026-12-24 18:47+0000\n"
 "PO-Revision-Date: 2026-12-09 00:00+0000\n"
 "Last-Translator: \n"
 "Language-Team: \n"
@@ -40,7 +40,7 @@ msgstr "Електронна поща"
 msgid "If the button does not work, copy this link into your browser:"
 msgstr ""
 
-#: gramps_webapi/api/emails.py
+#: gramps_webapi/api/emails.py gramps_webapi/api/tasks.py
 msgid "Reset Your Password"
 msgstr "Нулиране на паролата"
 
@@ -86,8 +86,9 @@ msgid "Confirm your e-mail address"
 msgstr "Потвърдете имейл адреса си"
 
 #: gramps_webapi/api/emails.py gramps_webapi/api/tasks.py
-msgid "Welcome to Gramps Web"
-msgstr "Добре дошли в Gramps Web"
+#, python-format
+msgid "Welcome to %s"
+msgstr "Добре дошли в %s"
 
 #: gramps_webapi/api/emails.py
 msgid ""
@@ -119,8 +120,8 @@ msgstr "Потвърждаване на имейла"
 
 #: gramps_webapi/api/emails.py
 #, python-format
-msgid "%s has created an account for you on Gramps Web."
-msgstr "%s създаде акаунт за вас в Gramps Web."
+msgid "%(inviter)s has created an account for you on %(site)s."
+msgstr "%(inviter)s създаде акаунт за вас в %(site)s."
 
 #: gramps_webapi/api/emails.py
 #, python-format
@@ -181,6 +182,10 @@ msgstr ""
 "връзка."
 
 #: gramps_webapi/api/resources/user.py
+msgid "This link has already been used"
+msgstr "Тази връзка вече е използвана"
+
+#: gramps_webapi/api/resources/user.py
 msgid "This link has expired"
 msgstr "Тази връзка е изтекла"
 
@@ -191,10 +196,6 @@ msgstr "Тази връзка е невалидна"
 #: gramps_webapi/api/resources/user.py
 msgid "Check that you opened the whole link from the e-mail."
 msgstr "Проверете дали сте отворили цялата връзка от имейла."
-
-#: gramps_webapi/api/resources/user.py
-msgid "This link has already been used"
-msgstr "Тази връзка вече е използвана"
 
 #: gramps_webapi/api/resources/user.py
 msgid "Reset password"
@@ -261,9 +262,8 @@ msgstr ""
 "заявката ви за акаунт."
 
 #: gramps_webapi/api/tasks.py
-msgid "Reset your Gramps password"
-msgstr "Нулиране на паролата ви за Gramps"
-
-#: gramps_webapi/api/tasks.py
 msgid "New registered user"
 msgstr "Нов регистриран потребител"
+
+#~ msgid "Reset your Gramps password"
+#~ msgstr "Нулиране на паролата ви за Gramps"

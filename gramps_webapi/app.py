@@ -26,7 +26,7 @@ from datetime import timedelta
 from typing import Any, Dict, Optional
 
 import flask_smorest
-from flask import Flask, abort, g, send_from_directory
+from flask import Flask, Response, abort, g, request, send_from_directory
 from flask_compress import Compress
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager, verify_jwt_in_request
@@ -64,7 +64,7 @@ from .api.telemetry import (
     should_send_telemetry,
     update_telemetry_timestamp,
 )
-from .api.util import close_db, get_tree_from_jwt
+from .api.util import close_db, get_site_name, get_tree_from_jwt
 from .auth import user_db
 from .auth.oidc import init_oidc
 from .config import DefaultConfig, JWTConfig
@@ -73,6 +73,7 @@ from .future_gramps import apply_patches as apply_future_gramps_patches
 from .sentry import init_sentry
 from .single_tree import init_single_tree
 from .util import pin_postgres_driver, set_gramps_resources_env
+from .site_pages import named_index, named_manifest
 from .util.celery import create_celery
 
 _LOG = logging.getLogger(__name__)
@@ -137,10 +138,9 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
             access_token_expires = timedelta(seconds=int(access_token_expires))
         except (ValueError, OverflowError) as exc:
             raise ValueError(lifetime_error) from exc
-    if (
-        not isinstance(access_token_expires, timedelta)
-        or access_token_expires < timedelta(seconds=120)
-    ):
+    if not isinstance(
+        access_token_expires, timedelta
+    ) or access_token_expires < timedelta(seconds=120):
         raise ValueError(lifetime_error)
     app.config["JWT_ACCESS_TOKEN_EXPIRES"] = access_token_expires
 
@@ -270,7 +270,7 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
 
     # Files that must never be served from a browser/CDN cache so that
     # app updates (including service-worker updates) are picked up immediately.
-    _NO_STORE_FILES = {"index.html", "sw.js"}
+    _NO_STORE_FILES = {"sw.js"}
 
     def _add_no_store(response):
         """Set Cache-Control: no-store on the response."""
@@ -278,15 +278,42 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
         return response
 
     # routes for static hosting (e.g. SPA frontend)
+    def _send_named(filename, name_file, mimetype):
+        """Send a file of the app with the name of this site in it."""
+        try:
+            with open(
+                os.path.join(static_path, filename), encoding="utf-8"
+            ) as static_file:
+                content = static_file.read()
+        except FileNotFoundError:
+            abort(404)
+        response = Response(name_file(content), mimetype=mimetype)
+        response.add_etag()
+        return response.make_conditional(request)
+
+    def _send_index():
+        def name_file(content):
+            return named_index(content, get_site_name(), app.config["BASE_URL"])
+
+        return _add_no_store(_send_named("index.html", name_file, "text/html"))
+
     @app.route("/", methods=["GET", "POST"])
     def send_index():
-        return _add_no_store(send_from_directory(static_path, "index.html"))
+        return _send_index()
 
     @app.route("/<path:path>", methods=["GET", "POST"])
     def send_static(path):
         if path.startswith(API_PREFIX[1:]):
             # we don't want any erroneous API calls to end up here!
             abort(404)
+        if path == "index.html":
+            return _send_index()
+        if path == "manifest.json":
+            return _send_named(
+                path,
+                lambda content: named_manifest(content, get_site_name()),
+                "application/json",
+            )
         if path and os.path.exists(os.path.join(static_path, path)):
             response = send_from_directory(static_path, path)
             if os.path.basename(path) in _NO_STORE_FILES:
@@ -297,7 +324,7 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
         # are SPA routes and still receive the index.html shell.
         if os.path.splitext(path)[1]:
             abort(404)
-        return _add_no_store(send_from_directory(static_path, "index.html"))
+        return _send_index()
 
     # register the API blueprint
     api = flask_smorest.Api(

@@ -24,6 +24,7 @@ from __future__ import annotations
 from html import escape
 
 from ..i18n import get_translation
+from .util import get_site_name
 
 EMAIL_CSS_STYLES = """
 body {
@@ -244,7 +245,7 @@ def email_body_confirm_email(
 ) -> str:
     _ = get_translation(locale).gettext
     header = _("Confirm your e-mail address")
-    welcome = _("Welcome to Gramps Web")
+    welcome = _("Welcome to %s") % get_site_name()
     greeting = _("Hi %s,") % user_name
     descLink = _(
         "Please click on the following link, or paste this into your browser "
@@ -271,7 +272,7 @@ def email_htmlbody_confirm_email(
 ) -> str:
     _ = get_translation(locale).gettext
     header = _("Confirm your e-mail address")
-    welcome = _("Welcome to Gramps Web")
+    welcome = _("Welcome to %s") % escape(get_site_name())
     greeting = _("Hi %s,") % user_name
     descAction = _(
         "Thank you for registering! Please confirm your email address by clicking the button below:"
@@ -300,14 +301,15 @@ def email_htmlbody_confirm_email(
 
 
 def _welcome_texts(
-    user_name: str, inviter: str, days: int, locale: str | None
+    user_name: str, inviter: str, days: int, locale: str | None, site: str
 ) -> dict[str, str]:
     """Return the texts shared by both versions of the welcome e-mail."""
     translation = get_translation(locale)
     _ = translation.gettext
     return {
-        "header": _("Welcome to Gramps Web"),
-        "intro": _("%s has created an account for you on Gramps Web.") % inviter,
+        "header": _("Welcome to %s") % site,
+        "intro": _("%(inviter)s has created an account for you on %(site)s.")
+        % {"inviter": inviter, "site": site},
         "username_line": _("Your user name: %s") % user_name,
         # the number of days needs a plural form in many languages
         "desc_expiry": translation.ngettext(
@@ -327,7 +329,11 @@ def email_body_welcome(
     """Plain-text body of the welcome e-mail."""
     _ = get_translation(locale).gettext
     texts = _welcome_texts(
-        user_name=user_name, inviter=inviter, days=days, locale=locale
+        user_name=user_name,
+        inviter=inviter,
+        days=days,
+        locale=locale,
+        site=get_site_name(),
     )
     desc_link = _(
         "Please click on the following link, or paste this into your browser, "
@@ -353,7 +359,11 @@ def email_htmlbody_welcome(
     _ = get_translation(locale).gettext
     # names are free text, unlike the rest of the e-mail
     texts = _welcome_texts(
-        user_name=escape(user_name), inviter=escape(inviter), days=days, locale=locale
+        user_name=escape(user_name),
+        inviter=escape(inviter),
+        days=days,
+        locale=locale,
+        site=escape(get_site_name()),
     )
     container_content = """
         <div class="header">%(header)s</div>

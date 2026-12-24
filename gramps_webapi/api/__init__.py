@@ -151,7 +151,11 @@ from .resources.reports import (
     ReportsResource,
 )
 from .resources.repositories import RepositoriesResource, RepositoryResource
-from .resources.search import SearchIndexResource, SearchResource
+from .resources.search import (
+    SearchIndexResource,
+    SearchResource,
+    SearchSuggestionsResource,
+)
 from .resources.sources import SourceResource, SourcesResource
 from .resources.tags import TagResource, TagsResource
 from .resources.tasks import TaskListResource, TaskResource
@@ -981,6 +985,12 @@ register_endpt(
 )
 # Search
 register_endpt(SearchResource, "/search/", "search", tags=["Search"])
+register_endpt(
+    SearchSuggestionsResource,
+    "/search/suggestions/",
+    "search_suggestions",
+    tags=["Search"],
+)
 register_endpt(SearchIndexResource, "/search/index/", "search_index", tags=["Search"])
 
 # Verify

@@ -98,6 +98,12 @@ class DefaultConfig(object):
     NEW_DB_BACKEND = "sqlite"
     RATE_LIMIT_MEDIA_ARCHIVE = "1 per hour"
     REGISTRATION_DISABLED = False
+    # The name of the site in e-mails, page titles and link previews. Anybody
+    # with a link to the site can see it.
+    SITE_NAME = "Family tree"
+    # Whether Members and Contributors may export the whole tree and download
+    # all its media files. Editors and above always can, Guests never.
+    MEMBERS_CAN_EXPORT = False
     WELCOME_LINK_EXPIRY_DAYS = 7  # validity of links in welcome e-mails
     LOG_LEVEL = "INFO"
     LLM_BASE_URL = None

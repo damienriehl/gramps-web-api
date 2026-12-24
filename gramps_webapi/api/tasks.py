@@ -135,6 +135,7 @@ from .util import (
     get_db_manager,
     get_db_outside_request,
     get_locale_for_language,
+    get_site_name,
     gramps_object_from_dict,
     send_email,
     update_usage_ai,
@@ -347,7 +348,7 @@ def _send_password_reset_email(
     body, body_html = email_reset_pw(
         base_url=base_url, user_name=user_name, token=token, locale=locale
     )
-    subject = _("Reset your Gramps password")
+    subject = f"{_('Reset Your Password')} · {get_site_name()}"
     send_email(subject=subject, body=body, to=[email], body_html=body_html)
 
 
@@ -371,7 +372,7 @@ def send_email_welcome(
         days=days,
         locale=locale,
     )
-    subject = _("Welcome to Gramps Web")
+    subject = _("Welcome to %s") % get_site_name()
     send_email(subject=subject, body=body, to=[email], body_html=body_html)
 
 

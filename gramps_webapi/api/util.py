@@ -65,6 +65,7 @@ from werkzeug.security import safe_join
 
 from ..auth import config_get, get_tree, get_tree_usage, set_tree_usage
 from ..auth.const import PERM_VIEW_PRIVATE
+from ..config import DefaultConfig
 from ..const import DB_CONFIG_ALLOWED_KEYS, LOCALE_MAP, PRIMARY_GRAMPS_OBJECTS
 from ..dbmanager import WebDbManager
 from ..single_tree import get_single_tree_id
@@ -496,6 +497,12 @@ def _resolve_smtp_config(
         return True, False
     else:
         return False, (port != 25)
+
+
+def get_site_name() -> str:
+    """Return the name of the site, on one line as in an e-mail's subject."""
+    name = " ".join(str(current_app.config["SITE_NAME"] or "").split())
+    return name or DefaultConfig.SITE_NAME
 
 
 def send_email(

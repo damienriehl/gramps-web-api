@@ -40,11 +40,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 GERMAN = {
     "Confirm your e-mail address": "Bestätige deine E-Mail-Adresse",
-    "Reset your Gramps password": "Setze dein Gramps-Passwort zurück",
+    "Reset Your Password": "Setze dein Passwort zurück",
     "Reset password": "Passwort zurücksetzen",
     "Something went wrong. Please try again.": "Etwas ist schiefgelaufen.",
     "E-mail address confirmation": "Bestätigung der E-Mail-Adresse",
-    "Welcome to Gramps Web": "Willkommen bei Gramps Web",
+    "Welcome to %s": "Willkommen bei %s",
     "Set your password": "Lege dein Passwort fest",
     "This link has expired": "Dieser Link ist abgelaufen",
 }
@@ -83,9 +83,7 @@ def write_mo(path: Path, messages: dict[str, str], language: str) -> None:
 def german_catalog_only():
     """Serve only the German catalog of GERMAN, in place of the shipped ones."""
     with tempfile.TemporaryDirectory() as locale_dir:
-        write_mo(
-            Path(locale_dir) / "de" / "LC_MESSAGES" / f"{DOMAIN}.mo", GERMAN, "de"
-        )
+        write_mo(Path(locale_dir) / "de" / "LC_MESSAGES" / f"{DOMAIN}.mo", GERMAN, "de")
         # loaded catalogs are cached by language, so start and end empty
         i18n._load_translation.cache_clear()
         try:

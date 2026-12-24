@@ -118,6 +118,7 @@ from ..util import (
     get_config,
     get_db_handle,
     get_db_outside_request,
+    get_site_name,
     get_tree_from_jwt,
     get_tree_id,
     get_tree_id_or_none,
@@ -293,9 +294,10 @@ def guard_named_user(user_name: str, user_id: str, query: dict) -> None:
 def guard_token_user(user_name: str, user_id: str, expected_id: UUID | None) -> None:
     """Apply the identity guard when the token supplies the user ID."""
     if expected_id is not None:
-        if str(expected_id) != user_id or lock_user_state(
-            user_name, expected_id=expected_id
-        ) is None:
+        if (
+            str(expected_id) != user_id
+            or lock_user_state(user_name, expected_id=expected_id) is None
+        ):
             abort_with_message(409, "expected_id mismatch")
 
 
@@ -651,11 +653,7 @@ class UserResource(UserChangeBase):
             current_tree = get_tree_id_or_none(user_id)
             if not args.get("tree") and not current_tree:
                 abort_with_message(422, "Tree is required")
-        if (
-            "role" in args
-            and args["role"] < ROLE_OWNER
-            and is_own_user(user_id)
-        ):
+        if "role" in args and args["role"] < ROLE_OWNER and is_own_user(user_id):
             # demoting oneself below owner: refuse if this would leave the
             # tree without anyone able to administer it
             abort_if_last_owner(
@@ -1343,7 +1341,9 @@ class UserResetPasswordResource(Resource):
         }
         return render_template(
             "reset_password.html",
-            username=user.name,
+            # what the user signs in with; the user name can be one they never saw
+            email=user.email or "",
+            site_name=get_site_name(),
             login_url=_login_url(),
             texts=texts,
             lang=html_lang(translation),

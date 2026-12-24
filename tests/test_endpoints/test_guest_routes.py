@@ -279,6 +279,7 @@ def test_allowed_routes_are_these():
             " media_objects note notes citation citations source repository"
             " place tag media_file get_thumbnail get_cropped"
             " get_thumbnail_cropped relation relations relation-paths search"
+            " search_suggestions"
         ).split()
     )
     writes = {name for name, route in GUEST_ROUTES.items() if "POST" in route.methods}
@@ -417,6 +418,19 @@ def test_search_finds_only_visible_people(site):
     assert last.json[-1]["rank"] == total - 1
     members = site("/search/?query=Hidden&pagesize=100", ROLE_MEMBER)
     assert len({hit["object_type"] for hit in members.json}) > 5
+
+
+def test_suggestions_name_only_visible_people(site):
+    """A misspelled name does not reveal who is hidden."""
+
+    def names(query, role=ROLE_GUEST):
+        answer = site(f"/search/suggestions/?query={query}", role=role)
+        assert answer.status_code == 200
+        return [entry["name"] for entry in answer.json]
+
+    assert any("Shownname" in name for name in names("Shwnname"))
+    assert not names("Hidenname") and not names("Hidenother")
+    assert any("Hiddenname" in name for name in names("Hidenname", ROLE_MEMBER))
 
 
 def test_stale_index_reveals_no_count(site):

@@ -4,7 +4,18 @@ import re
 
 import pytest
 
+from flask import Flask
+
 from gramps_webapi.api.emails import email_confirm_email, email_reset_pw, email_welcome
+
+
+@pytest.fixture(autouse=True)
+def site():
+    """The app whose setting names the site in the e-mails."""
+    app = Flask(__name__)
+    app.config["SITE_NAME"] = "Finch & Oak"
+    with app.app_context():
+        yield app
 
 
 @pytest.mark.parametrize(
@@ -44,3 +55,17 @@ def test_html_action_button(render_email, path, extra_args, label):
     )
     assert html_body[button.end() :].lstrip().startswith(fallback)
     assert html_body.count(url) == 2
+
+
+def test_emails_name_the_site():
+    options = {"base_url": "https://a.example", "user_name": "Ada", "token": "x.y.z"}
+    text, html_body = email_welcome(**options, inviter="Reed", days=7)
+    assert "Welcome to Finch & Oak" in text
+    assert "Reed has created an account for you on Finch & Oak." in text
+    assert "Reed has created an account for you on Finch &amp; Oak." in html_body
+    for text, html_body in (
+        (text, html_body),
+        email_confirm_email(**options),
+        email_reset_pw(**options),
+    ):
+        assert "Gramps" not in text + html_body
