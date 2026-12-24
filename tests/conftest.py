@@ -87,3 +87,24 @@ def behind_the_guest_routes(request):
         return
     with patch("gramps_webapi.api.guest.is_guest_request", return_value=False):
         yield
+
+
+# These modules check who may download an archive or export, for users of every
+# role. That must hold on its own, so they run without the check of who may
+# export at all, which tests/test_endpoints/test_export_permission.py covers.
+BEHIND_THE_EXPORT_PERMISSION = {
+    "test_artifact_authorization",
+    "test_limiter",
+    "test_media_archive",
+    "test_media_cache_control",
+}
+
+
+@pytest.fixture(autouse=True)
+def behind_the_export_permission(request):
+    """Let any role export in the modules listed above."""
+    if request.module.__name__.rpartition(".")[2] in BEHIND_THE_EXPORT_PERMISSION:
+        with patch("gramps_webapi.api.auth.can_export", return_value=True):
+            yield
+    else:
+        yield

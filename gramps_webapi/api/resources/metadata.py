@@ -43,7 +43,7 @@ from gramps_webapi.single_tree import is_single_tree
 from ...auth import config_get_all
 from ...auth.const import PERM_EDIT_TREE, PERM_VIEW_PRIVATE, PERM_VIEW_SETTINGS
 from ...dbmanager import WebDbManager
-from ..auth import has_permissions, require_permissions
+from ..auth import can_export, has_permissions, require_permissions
 from ..backup_store import backups_enabled
 from ..blueprint import api_blueprint
 from ..deprecations import check_deprecations
@@ -226,6 +226,7 @@ def _get_server_metadata() -> dict[str, Any]:
             "email": bool(get_config("DEFAULT_FROM_EMAIL")),
             "max_thumbnail_file_bytes": current_app.config["MAX_THUMBNAIL_FILE_BYTES"],
             "backups": backups_enabled(),
+            "export": can_export(),
         },
     }
     max_upload_bytes = current_app.config["MAX_MEDIA_ARCHIVE_UPLOAD_BYTES"]
@@ -282,6 +283,7 @@ def _get_guest_metadata(db_handle: DbReadBase) -> dict[str, Any]:
             "chat": False,
             "ocr": False,
             "backups": False,
+            "export": False,
         },
         "database": {"id": db_handle.get_dbid(), "name": db_handle.get_dbname()},
         "default_person": db_handle.get_default_handle(),

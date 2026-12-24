@@ -28,7 +28,7 @@ from flask_jwt_extended import get_jwt, get_jwt_identity
 from ...auth.const import CLAIM_TOKEN_VERSION, PERM_VIEW_PRIVATE
 from ...types import ResponseReturnValue
 from ..artifacts import require_artifact_access
-from ..auth import has_permissions
+from ..auth import has_permissions, require_export_permission
 from ..media import (
     MediaHandlerS3,
     get_archive_download_name,
@@ -63,6 +63,7 @@ class MediaArchiveResource(ProtectedResource):
         download it for a while, it is returned instead. Only creating a new
         archive counts towards the rate limit.
         """
+        require_export_permission()
         # like downloading it, which needs the tree
         tree = get_tree_from_jwt_or_fail()
         user_id = get_jwt_identity()
@@ -104,6 +105,7 @@ class MediaArchiveFileResource(ProtectedResource):
 
     def get(self, filename: str) -> ResponseReturnValue:
         """Download an archive of media files."""
+        require_export_permission()
         # assert the filename is legit
         # named after their contents, or by a UUID if created before that
         regex = re.compile(

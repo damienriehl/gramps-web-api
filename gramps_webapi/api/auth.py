@@ -36,6 +36,8 @@ from ..auth.const import (
     CLAIM_LIMITED_SCOPE,
     CLAIM_TOKEN_VERSION,
     CLAIM_WELCOME,
+    PERM_EDIT_OBJ,
+    PERM_VIEW_PRIVATE,
     PERMISSIONS,
     ROLE_GUEST,
     SCOPE_CONF_EMAIL,
@@ -44,7 +46,6 @@ from ..auth.const import (
     SCOPE_RESET_PW,
 )
 from ..single_tree import get_single_tree_id
-
 
 CLAIM_LOCALE = "locale"
 CLAIM_RESET_BINDING = "reset_binding"
@@ -223,6 +224,24 @@ def require_permissions(scope: Iterable[str]) -> None:
     """Require a set of permissions or fail with a 403."""
     if not has_permissions(scope):
         abort(403)
+
+
+def can_export() -> bool:
+    """Whether the user may export the whole tree and all its media files."""
+    if has_permissions({PERM_EDIT_OBJ}):
+        return True
+    return bool(current_app.config["MEMBERS_CAN_EXPORT"]) and has_permissions(
+        {PERM_VIEW_PRIVATE}
+    )
+
+
+def require_export_permission() -> None:
+    """Fail with a 403 unless the user may export the whole tree."""
+    if not can_export():
+        # imported here, as `util` imports this module
+        from .util import abort_with_message
+
+        abort_with_message(403, "Only an admin can export the tree")
 
 
 def account_authorizes(
