@@ -230,7 +230,7 @@ def can_export() -> bool:
     """Whether the user may export the whole tree and all its media files."""
     if has_permissions({PERM_EDIT_OBJ}):
         return True
-    return bool(current_app.config["MEMBERS_CAN_EXPORT"]) and has_permissions(
+    return current_app.config["MEMBERS_CAN_EXPORT"] is True and has_permissions(
         {PERM_VIEW_PRIVATE}
     )
 

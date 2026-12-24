@@ -31,6 +31,8 @@ from gramps_webapi.auth.const import (
     ROLE_OWNER,
 )
 
+from gramps_webapi.app import parse_switch
+
 from . import BASE_URL, get_test_client
 from .util import fetch_header
 
@@ -41,6 +43,9 @@ ROUTES = [
     ("GET", f"/exporters/gramps/file/processed/{FILE_ID}.gramps"),
     ("POST", "/media/archive/"),
     ("GET", f"/media/archive/{FILE_ID}.zip"),
+    ("GET", "/reports/indiv_complete/file"),
+    ("POST", "/reports/indiv_complete/file"),
+    ("GET", f"/reports/indiv_complete/file/processed/{FILE_ID}.txt"),
 ]
 
 
@@ -65,7 +70,7 @@ def test_export_is_refused_below_editor(role, method, path):
 def test_editors_and_above_can_export(role):
     assert _open(role, "POST", "/exporters/gramps/file").status_code == 201
     # past the permission check: there is no such file
-    for method, path in ROUTES[2], ROUTES[4]:
+    for method, path in ROUTES[2], ROUTES[4], ROUTES[7]:
         assert _open(role, method, path).status_code == 404
     assert _export_flag(role) is True
 
@@ -83,3 +88,22 @@ def test_setting_lets_members_export_but_never_guests():
 
 def test_members_still_see_the_list_of_formats():
     assert _open(ROLE_MEMBER, "GET", "/exporters/").status_code == 200
+
+
+def test_members_still_see_the_list_of_reports():
+    assert _open(ROLE_MEMBER, "GET", "/reports/").status_code == 200
+
+
+@pytest.mark.parametrize("value", [False, None, "", 0, "0", "False", "no", " Off "])
+def test_a_setting_that_says_no_is_off(value):
+    assert parse_switch("MEMBERS_CAN_EXPORT", value) is False
+
+
+@pytest.mark.parametrize("value", [True, 1, "1", "True", "yes", "ON"])
+def test_a_setting_that_says_yes_is_on(value):
+    assert parse_switch("MEMBERS_CAN_EXPORT", value) is True
+
+
+def test_an_unknown_setting_stops_the_start():
+    with pytest.raises(ValueError, match="MEMBERS_CAN_EXPORT"):
+        parse_switch("MEMBERS_CAN_EXPORT", "maybe")

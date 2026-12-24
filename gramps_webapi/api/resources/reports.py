@@ -38,7 +38,7 @@ from webargs import fields, validate
 from ...auth.const import CLAIM_TOKEN_VERSION, PERM_VIEW_PRIVATE
 from ...const import MIME_TYPES
 from ..artifacts import discard_artifact, require_artifact_access
-from ..auth import has_permissions
+from ..auth import has_permissions, require_export_permission
 from ..blueprint import api_blueprint
 from ..report import check_report_id_exists, get_reports, run_report
 from ..tasks import AsyncResult, generate_report, make_task_response, run_task
@@ -135,6 +135,8 @@ class ReportFileResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(ReportFileQueryArgs, location="query")
     def get(self, args: Dict, report_id: str) -> ResponseReturnValue:
         """Get specific report attributes."""
+        # a report can hold the whole tree
+        require_export_permission()
         report_options = {}
         if "options" in args:
             try:
@@ -161,6 +163,8 @@ class ReportFileResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(ReportFileQueryArgs, location="query")
     def post(self, args: Dict, report_id: str) -> ResponseReturnValue:
         """Create the report."""
+        # a report can hold the whole tree
+        require_export_permission()
         report_options = {}
         if "options" in args:
             try:
@@ -193,6 +197,8 @@ class ReportFileResultResource(ProtectedResource, GrampsJSONEncoder):
 
     def get(self, report_id: str, filename: str) -> ResponseReturnValue:
         """Get the processed file."""
+        # a report can hold the whole tree
+        require_export_permission()
         if not check_report_id_exists(report_id):
             # do not allow a non-existing report ID to be supplied by the user
             abort(404)

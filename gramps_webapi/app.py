@@ -92,6 +92,16 @@ def deprecated_config_from_env(app):
     return app
 
 
+def parse_switch(name: str, value: Any) -> bool:
+    """Read an on/off setting, and refuse a value that is neither."""
+    text = "" if value is None else str(value).strip().lower()
+    if text in ("true", "yes", "on", "1"):
+        return True
+    if text in ("", "false", "no", "off", "0"):
+        return False
+    raise ValueError(f"{name} must be true or false, not {value!r}")
+
+
 def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = True):
     """Flask application factory."""
     apply_future_gramps_patches()
@@ -118,6 +128,11 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
     # update config from dictionary if present
     if config:
         app.config.update(**config)
+
+    # a word such as "no" is true to Python, but must not open the export
+    app.config["MEMBERS_CAN_EXPORT"] = parse_switch(
+        "MEMBERS_CAN_EXPORT", app.config.get("MEMBERS_CAN_EXPORT")
+    )
 
     # fail if required config option is missing
     required_options = ["TREE", "SECRET_KEY", "USER_DB_URI"]

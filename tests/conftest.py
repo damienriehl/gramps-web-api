@@ -63,6 +63,7 @@ BEHIND_THE_GUEST_ROUTES = {
     "test_list_paging",
     "test_media_archive",
     "test_media_cache_control",
+    "test_reports",
     "test_paging_sort",
     "test_people_query",
     "test_place_coordinates",
@@ -97,6 +98,7 @@ BEHIND_THE_EXPORT_PERMISSION = {
     "test_limiter",
     "test_media_archive",
     "test_media_cache_control",
+    "test_reports",
 }
 
 
