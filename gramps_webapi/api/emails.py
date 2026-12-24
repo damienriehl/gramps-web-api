@@ -53,7 +53,7 @@ body {
 }
 a.button, a.button:link, a.button:visited, a.button:hover, a.button:active {
     display: inline-block;
-    background-color: #6D4C41;
+    background-color: #1D4ED8;
     color: #ffffff !important;
     padding: 12px 24px;
     font-size: 16px;
@@ -170,7 +170,7 @@ def _email_action_button(url: str, label: str, locale: str | None) -> str:
     _ = get_translation(locale).gettext
     fallback = _("If the button does not work, copy this link into your browser:")
     button_style = (
-        "display:inline-block; background-color:#6D4C41; color:#ffffff !important; "
+        "display:inline-block; background-color:#1D4ED8; color:#ffffff !important; "
         "padding:12px 24px; font-size:16px; font-weight:bold; line-height:20px; "
         "text-decoration:none; border-radius:4px"
     )

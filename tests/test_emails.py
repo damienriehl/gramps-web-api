@@ -46,7 +46,7 @@ def test_html_action_button(render_email, path, extra_args, label):
     style = re.search(r' style="([^"]+)"', button[0])
     assert style is not None
     assert "color:#ffffff !important" in style[1].split("; ")
-    assert "background-color:#6D4C41" in style[1].split("; ")
+    assert "background-color:#1D4ED8" in style[1].split("; ")
     assert f'<span style="color:#ffffff">{label}</span>' in button[0]
 
     fallback = (
