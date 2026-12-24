@@ -198,22 +198,22 @@ def _plant(db):
     return handles
 
 
-@pytest.fixture(scope="module")
-def site():
-    ExampleDbSQLite(name=TREE)
-    db = open_database(TREE, force_unlock=True)
+def build_site(name):
+    """Yield a function that asks the app of a synthetic tree as a role."""
+    ExampleDbSQLite(name=name)
+    db = open_database(name, force_unlock=True)
     handles = _plant(db)
     db.close()
     with patch.dict("os.environ", {ENV_CONFIG_FILE: TEST_EXAMPLE_GRAMPS_AUTH_CONFIG}):
         app = create_app(
-            {"TESTING": True, "RATELIMIT_ENABLED": False, "TREE": TREE},
+            {"TESTING": True, "RATELIMIT_ENABLED": False, "TREE": name},
             config_from_env=False,
         )
     tokens = {}
     client = app.test_client()
     with app.app_context():
         user_db.create_all()
-        manager = WebDbManager(name=TREE)
+        manager = WebDbManager(name=name)
         for role in (ROLE_GUEST, ROLE_MEMBER, ROLE_OWNER):
             add_user(f"routes{role}", "synthetic-pw", role=role, tree=manager.dirname)
         state = manager.get_db()
@@ -235,6 +235,11 @@ def site():
     yield get
     with app.app_context():
         user_db.drop_all()
+
+
+@pytest.fixture(scope="module")
+def site():
+    yield from build_site(TREE)
 
 
 def _path(rule):

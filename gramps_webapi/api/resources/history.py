@@ -58,6 +58,25 @@ from . import ProtectedResource
 from .schemas import HistoryUserSchema, ObjectChangeSchema, UndoTransactionSchema
 from .util import etag_unchanged, reverse_transaction
 
+# The history keeps values that somebody removed on purpose, such as an address or a
+# phone number. Only the people who look after the tree may read it.
+HISTORY_PERMISSIONS = [PERM_VIEW_PRIVATE, PERM_EDIT_OBJ]
+
+# The records that the news name. A change to anything else is not news.
+NEWS_CLASSES = frozenset(
+    {
+        "Person",
+        "Family",
+        "Event",
+        "Media",
+        "Place",
+        "Note",
+        "Source",
+        "Citation",
+        "Repository",
+    }
+)
+
 trans_code = {"delete": TXNDEL, "add": TXNADD, "update": TXNUPD}
 OBJECT_CLASSES = sorted(set(KEY_TO_CLASS_MAP.values()))
 
@@ -137,7 +156,7 @@ class TransactionsHistoryResource(ProtectedResource):
     @api_blueprint.arguments(TransactionsHistoryQueryArgs, location="query")
     def get(self, args: Dict) -> Response:
         """Return a list of transactions."""
-        require_permissions([PERM_VIEW_PRIVATE])
+        require_permissions(HISTORY_PERMISSIONS)
         db_handle = get_db_handle()
         undodb = db_handle.undodb
 
@@ -176,6 +195,70 @@ class TransactionsHistoryResource(ProtectedResource):
             fix_transaction_user(transaction, user_dict) for transaction in transactions
         ]
         return transactions_response(json.dumps(transactions), count=count, etag=etag)
+
+
+class NewsQueryArgs(Schema):
+    """Query arguments for GET /news/."""
+
+    page = fields.Integer(load_default=1, validate=validate.Range(min=1))
+    pagesize = fields.Integer(
+        load_default=20, validate=validate.Range(min=1, max=100)
+    )
+
+
+class NewsResource(ProtectedResource):
+    """Who changed which kind of record, and nothing of what the records say."""
+
+    @api_blueprint.arguments(NewsQueryArgs, location="query")
+    def get(self, args: Dict) -> Response:
+        """Return the newest transactions, without messages and contents."""
+        require_permissions([PERM_VIEW_PRIVATE])
+        undodb = get_db_handle().undodb
+        max_id, count = undodb.get_transactions_state()
+        own_id = get_jwt_identity()
+        etag = transactions_etag({**args, "news": own_id}, max_id, count)
+        if etag_unchanged(etag):
+            return transactions_response(None, count=count, etag=etag)
+        transactions, count = undodb.get_transactions(
+            page=args["page"],
+            pagesize=args["pagesize"],
+            old_data=False,
+            new_data=False,
+            ascending=False,
+            known_count=count,
+        )
+        user_dict = get_user_dict(transaction_user_ids(transactions))
+        news = [
+            news_transaction(transaction, user_dict, own_id)
+            for transaction in transactions
+        ]
+        return transactions_response(json.dumps(news), count=count, etag=etag)
+
+
+def news_transaction(transaction: Dict, user_dict: Dict, own_id: str) -> Dict:
+    """Name the author and the changed records. Leave out every other value."""
+    user_id = transaction["connection"]["user_id"]
+    user = user_dict.get(user_id) or {}
+    name = user.get("name") or ""
+    return {
+        "timestamp": transaction["timestamp"],
+        "undo": bool(transaction.get("undo")),
+        # The service that applies a relative's suggestion marks its transactions so.
+        "applied": (transaction.get("description") or "").startswith("ft-"),
+        "own": user_id is not None and str(user_id) == str(own_id),
+        # Somebody may sign in with an address, and that is not for other readers.
+        "user": user
+        and {
+            "name": None if "@" in name else name,
+            "full_name": user.get("full_name"),
+        }
+        or None,
+        "changes": [
+            {key: change[key] for key in ("obj_class", "obj_handle", "trans_type")}
+            for change in transaction["changes"]
+            if change["obj_class"] in NEWS_CLASSES
+        ],
+    }
 
 
 class ObjectHistoryQueryArgs(Schema):
@@ -246,7 +329,7 @@ class ObjectHistoryResource(ProtectedResource):
     @api_blueprint.arguments(ObjectHistoryQueryArgs, location="query")
     def get(self, args: Dict, obj_class: str, obj_handle: str) -> Response:
         """Return the change history of a single object as a flat list of changes."""
-        require_permissions([PERM_VIEW_PRIVATE])
+        require_permissions(HISTORY_PERMISSIONS)
         if obj_class not in OBJECT_CLASSES:
             abort_with_message(422, f"Unknown object class: {obj_class}")
         db_handle = get_db_handle()
@@ -307,7 +390,7 @@ class TransactionHistoryUsersResource(ProtectedResource):
         Only the names already shown in the history are returned, so this is
         available to everyone who may view the history, unlike /users/.
         """
-        require_permissions([PERM_VIEW_PRIVATE])
+        require_permissions(HISTORY_PERMISSIONS)
         undodb = get_db_handle().undodb
         user_ids = undodb.get_user_ids()
         user_dict = get_user_dict(user_ids)
@@ -340,7 +423,7 @@ class TransactionHistoryResource(ProtectedResource):
     @api_blueprint.arguments(TransactionHistoryQueryArgs, location="query")
     def get(self, args: Dict, transaction_id: int) -> Response:
         """Return a single transaction."""
-        require_permissions([PERM_VIEW_PRIVATE])
+        require_permissions(HISTORY_PERMISSIONS)
         db_handle = get_db_handle()
         undodb = db_handle.undodb
         transaction = undodb.get_transaction(
@@ -380,7 +463,7 @@ class TransactionUndoResource(ProtectedResource):
 
     def get(self, transaction_id: int) -> ResponseReturnValue:
         """Check if a transaction can be undone without conflicts."""
-        require_permissions([PERM_VIEW_PRIVATE])
+        require_permissions(HISTORY_PERMISSIONS)
 
         # Get the transaction to check
         db_handle = get_db_handle()

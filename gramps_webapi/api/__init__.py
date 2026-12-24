@@ -70,6 +70,7 @@ from .resources.file import MediaFileResource
 from .resources.filters import FilterResource, FiltersResource, FiltersResources
 from .resources.guest_reading import GuestReadingResource
 from .resources.history import (
+    NewsResource,
     ObjectHistoryResource,
     TransactionHistoryResource,
     TransactionHistoryUsersResource,
@@ -307,6 +308,7 @@ register_endpt(
     "transactions_history",
     tags=["Transactions"],
 )
+register_endpt(NewsResource, "/news/", "news", tags=["Transactions"])
 register_endpt(
     TransactionHistoryUsersResource,
     "/transactions/history/users/",

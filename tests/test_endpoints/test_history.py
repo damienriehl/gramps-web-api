@@ -417,7 +417,7 @@ class TestTransactionHistoryResource(unittest.TestCase):
     def test_member(self):
         headers = get_headers(self.client, "member", "123")
         rv = self.client.get("/api/transactions/history/", headers=headers)
-        assert rv.status_code == 200
+        assert rv.status_code == 403
 
     def test_undo_transaction_add(self):
         """Test undoing a transaction that added a person."""
@@ -1128,20 +1128,18 @@ class TestTransactionHistoryResource(unittest.TestCase):
     def test_history_users(self):
         editor = get_headers(self.client, "editor", "123")
         admin = get_headers(self.client, "admin", "123")
+        reader = get_headers(self.client, "editor", "123")
         member = get_headers(self.client, "member", "123")
         url = "/api/transactions/history/users/"
-        rv = self.client.get(url, headers=member)
+        assert self.client.get(url, headers=member).status_code == 403
+        rv = self.client.get(url, headers=reader)
         assert rv.status_code == 200
         assert rv.json == []
 
         for headers in (editor, admin, editor):
             rv = self.client.post("/api/people/", json={}, headers=headers)
             assert rv.status_code == 201
-        # reading the history doesn't make the member appear
-        rv = self.client.get("/api/transactions/history/", headers=member)
-        assert rv.status_code == 200
-
-        rv = self.client.get(url, headers=member)
+        rv = self.client.get(url, headers=reader)
         assert rv.status_code == 200
         assert [user["name"] for user in rv.json] == ["admin", "editor"]
         assert set(rv.json[0]) == {"name", "full_name"}
