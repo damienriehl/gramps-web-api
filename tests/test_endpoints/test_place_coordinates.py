@@ -156,10 +156,6 @@ class TestPlaceCoordinatesPrivacy(unittest.TestCase):
         )
 
     def test_guest_does_not_see_private_place(self):
-        """Test that a guest does not get private places."""
+        """Test that a guest gets no private place, and none that no person uses."""
         places = self.get_places("guest")
-        self.assertNotIn(self.handles["private"], places)
-        self.assertEqual(
-            set(places),
-            {self.handles[key] for key in ["public", "missing", "invalid"]},
-        )
+        self.assertEqual(places, {})

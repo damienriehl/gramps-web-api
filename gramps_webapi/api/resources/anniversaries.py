@@ -607,6 +607,9 @@ class AnniversariesIcsResource(Resource):
 
         permissions = get_permissions(username=user.name, tree=tree_id)
         view_private = PERM_VIEW_PRIVATE in permissions
+        if not view_private:
+            # a calendar lists everyone, which a Guest may not do
+            abort_with_message(403, "Not authorized to use this calendar")
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]
         )

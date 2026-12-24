@@ -35,14 +35,20 @@ class AccessPolicy:
     An object is visible if it isn't private, or if the user may view private
     objects. Private secondary objects (names, attributes, references, ...)
     are removed for users who may not view private objects.
+
+    With `referenced_only`, an object other than a person is also hidden unless
+    a visible person leads to it. A place, source or tag that only private
+    records use says something about them, even if nobody marked it private.
     """
 
     view_private: bool
+    referenced_only: bool = False
 
     @classmethod
     def from_permissions(cls, permissions: Collection[str]) -> AccessPolicy:
         """Return the policy for a user with these permissions."""
-        return cls(view_private=PERM_VIEW_PRIVATE in permissions)
+        view_private = PERM_VIEW_PRIVATE in permissions
+        return cls(view_private=view_private, referenced_only=not view_private)
 
     @property
     def sees_everything(self) -> bool:
@@ -65,4 +71,4 @@ class AccessPolicy:
 
     def cache_key(self) -> str:
         """Part of cache keys for responses that depend on the policy."""
-        return str(int(self.view_private))
+        return f"{int(self.view_private)}{'r' if self.referenced_only else ''}"

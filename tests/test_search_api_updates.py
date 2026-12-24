@@ -113,8 +113,9 @@ def test_edits_update_search(api):
     ]
     rv = client.post("/api/objects/", json=objects, headers=owner)
     assert rv.status_code == 201, rv.json
+    # a guest finds people only
     everything = {PERSON, EVENT, FAMILY}
-    assert search("zqupdated", guest) == everything
+    assert search("zqupdated", guest) == {PERSON}
 
     edit_person(private=True)
     assert search("zqupdated", guest) == set()
@@ -123,10 +124,10 @@ def test_edits_update_search(api):
     # the family and event are found by the new name, the old one is gone
     edit_person(private=False, first_name="Zqrenamed")
     assert search("zqupdated", owner) == set()
-    assert search("zqrenamed", guest) == everything
+    assert search("zqrenamed", guest) == {PERSON}
 
     edit_person(ref_private=True)
-    assert search("zqrenamed", guest) == {PERSON, FAMILY}
+    assert search("zqrenamed", guest) == {PERSON}
     assert search("zqrenamed", owner) == everything
 
     rv = client.delete(f"/api/people/{PERSON}", headers=owner)

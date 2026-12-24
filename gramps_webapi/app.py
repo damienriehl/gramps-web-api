@@ -43,6 +43,7 @@ from .api import api_blueprint
 from .api.auth import is_access_token_revoked
 from .api.cache import persistent_cache, request_cache, thumbnail_cache
 from .api.deprecations import DEPRECATED_ENV_OPTIONS, check_deprecations
+from .api.guest import init_guest_routes
 from .api.ratelimiter import limiter, limiter_per_tree, limiter_per_user
 from .api.resources.schemas import (
     CitationSchema,
@@ -380,6 +381,8 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
 
     # instantiate celery
     create_celery(app)
+
+    init_guest_routes(app)
 
     @app.before_request
     def maybe_send_telemetry() -> None:

@@ -263,6 +263,33 @@ def _get_server_metadata() -> dict[str, Any]:
     return result
 
 
+# what the app needs to know about the server to show a Guest their pages
+GUEST_SERVER_KEYS = ("multi_tree", "thumbnails", "max_thumbnail_file_bytes")
+
+
+def _get_guest_metadata(db_handle: DbReadBase) -> dict[str, Any]:
+    """Return the metadata that the app needs to start for a Guest.
+
+    Leaves out the system information, the researcher's contact details and
+    the counts of records that a Guest cannot list.
+    """
+    server = _get_server_metadata()
+    return {
+        **{key: server[key] for key in ("gramps", "gramps_webapi", "locale")},
+        "server": {
+            **{key: server["server"][key] for key in GUEST_SERVER_KEYS},
+            # features that a Guest cannot use
+            "chat": False,
+            "ocr": False,
+            "backups": False,
+        },
+        "database": {"id": db_handle.get_dbid(), "name": db_handle.get_dbname()},
+        "default_person": db_handle.get_default_handle(),
+        # only people the Guest can open, so the app knows the tree isn't empty
+        "object_counts": {"people": db_handle.get_number_of_people()},
+    }
+
+
 class MetadataQueryArgs(Schema):
     """Query arguments for GET /metadata/."""
 
@@ -287,6 +314,8 @@ class MetadataResource(ProtectedResource, GrampsJSONEncoder):
     def get(self, args) -> Response:
         """Get active database and application related metadata information."""
         db_handle = self.db_handle
+        if not has_permissions({PERM_VIEW_PRIVATE}):
+            return self.response(200, _get_guest_metadata(db_handle))
         db_name = db_handle.get_dbname()
         tree_id = get_tree_from_jwt_or_fail()
         db_type = _get_dbid_from_tree_id(tree_id)

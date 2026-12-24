@@ -20,6 +20,7 @@
 """Pytest configuration."""
 
 import os
+from unittest.mock import patch
 
 import pytest
 
@@ -40,3 +41,49 @@ def clear_dbmanager_caches():
     from gramps_webapi.dbmanager import clear_caches
 
     clear_caches()
+
+
+# These modules check what a user without ViewPrivate gets from routes that are
+# refused to a Guest before they run, or use a Guest as any signed-in user. The
+# checks behind the route list must hold on their own, so they run without it.
+# tests/test_endpoints/test_guest_routes.py checks the list itself.
+BEHIND_THE_GUEST_ROUTES = {
+    "test_access_tokens",
+    "test_artifact_authorization",
+    "test_date_formats",
+    "test_db_handle",
+    "test_delete",
+    "test_dna",
+    "test_edit_by_handle",
+    "test_etag",
+    "test_facts",
+    "test_filters",
+    "test_jwt",
+    "test_limiter",
+    "test_list_paging",
+    "test_media_archive",
+    "test_media_cache_control",
+    "test_paging_sort",
+    "test_people_query",
+    "test_place_coordinates",
+    "test_privacy_canary",
+    "test_private_lookups",
+    "test_push_subscriptions",
+    "test_put",
+    "test_reports",
+    "test_tasks",
+    "test_telemetry",
+    "test_timelines",
+    "test_token_sync",
+    "test_ydna",
+}
+
+
+@pytest.fixture(autouse=True, scope="module")
+def behind_the_guest_routes(request):
+    """Let a Guest reach every route in the modules listed above."""
+    if request.module.__name__.rsplit(".", 1)[-1] not in BEHIND_THE_GUEST_ROUTES:
+        yield
+        return
+    with patch("gramps_webapi.api.guest.is_guest_request", return_value=False):
+        yield

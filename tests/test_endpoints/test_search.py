@@ -377,11 +377,17 @@ class TestSearch(unittest.TestCase):
         """Search for a an explicit type as guest."""
         header = fetch_header(self.client, role=ROLE_GUEST)
         rv = self.client.get(
-            TEST_URL + f"?query={quote('lib*')}&type=repository&sort=change&pagesize=1",
+            TEST_URL + "?query=Anderson&type=person&sort=change&pagesize=1",
             headers=header,
         )
         self.assertEqual(len(rv.json), 1)
-        self.assertEqual(rv.json[0]["object"]["gramps_id"], "R0003")
+        self.assertEqual(rv.json[0]["object_type"], "person")
+        # a guest searches for people only
+        rv = self.client.get(
+            TEST_URL + f"?query={quote('lib*')}&type=repository",
+            headers=header,
+        )
+        self.assertEqual(rv.json, [])
 
     def test_get_search_sort_by_change(self):
         """Search results sorted by last change, in both directions."""

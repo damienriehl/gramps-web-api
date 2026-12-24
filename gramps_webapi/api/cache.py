@@ -102,8 +102,9 @@ def make_cache_key_request(*args, **kwargs):
     arg_hash = _hash_request_args()
 
     # the request result will depend on whether the user can view private records
-    # this will be "1" if the user can view private records, "0" otherwise
-    permission_hash = str(int(has_permissions({PERM_VIEW_PRIVATE})))
+    # this will be "1" if the user can view private records. The other key names
+    # the access rules, so that answers made under older rules are never used
+    permission_hash = "1" if has_permissions({PERM_VIEW_PRIVATE}) else "guest-2"
 
     tree_id = get_tree_from_jwt_or_fail()
     db_timestamp = get_db_last_change_timestamp(tree_id)

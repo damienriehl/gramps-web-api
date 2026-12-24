@@ -34,6 +34,8 @@ from gramps_webapi.auth import add_user, user_db
 from gramps_webapi.auth.const import ROLE_CONTRIBUTOR, ROLE_EDITOR, ROLE_GUEST
 from gramps_webapi.const import ENV_CONFIG_FILE, TEST_AUTH_CONFIG
 
+from .util import count_public_hits
+
 URL = "/api/objects/edit-by-handle/"
 
 
@@ -224,7 +226,7 @@ class TestEditObjectsByHandle(unittest.TestCase):
         handle = self.make_note(gramps_id=gramps_id)
         headers_guest = get_headers(self.client, "guest_ebh", "123")
         search = f"/api/search/?query={gramps_id}"
-        assert len(self.client.get(search, headers=headers_guest).json) == 1
+        assert count_public_hits(self.client, headers_guest, gramps_id) == 1
         rv = self.client.post(
             URL,
             json={
@@ -235,7 +237,7 @@ class TestEditObjectsByHandle(unittest.TestCase):
             headers=self.headers,
         )
         assert rv.status_code == 200
-        assert len(self.client.get(search, headers=headers_guest).json) == 0
+        assert count_public_hits(self.client, headers_guest, gramps_id) == 0
         assert len(self.client.get(search, headers=self.headers).json) == 1
         rv = self.client.post(
             URL,
@@ -247,7 +249,7 @@ class TestEditObjectsByHandle(unittest.TestCase):
             headers=self.headers,
         )
         assert rv.status_code == 200
-        assert len(self.client.get(search, headers=headers_guest).json) == 1
+        assert count_public_hits(self.client, headers_guest, gramps_id) == 1
 
     def test_args(self):
         handle = self.make_note()

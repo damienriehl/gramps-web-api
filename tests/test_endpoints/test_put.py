@@ -41,6 +41,8 @@ from gramps_webapi.auth.const import (
 )
 from gramps_webapi.const import ENV_CONFIG_FILE, TEST_AUTH_CONFIG
 
+from .util import count_public_hits
+
 _ = glocale.translation.gettext
 
 
@@ -106,7 +108,7 @@ class TestObjectUpdate(unittest.TestCase):
         )
         self.assertEqual(rv.status_code, 403)
         # check it's still unchanged
-        rv = self.client.get(f"/api/notes/{handle}", headers=headers_guest)
+        rv = self.client.get(f"/api/notes/{handle}", headers=headers_member)
         self.assertEqual(rv.json["text"]["string"], "My first note.")
         # try updating as member
         rv = self.client.put(
@@ -114,7 +116,7 @@ class TestObjectUpdate(unittest.TestCase):
         )
         self.assertEqual(rv.status_code, 403)
         # check it's still unchanged
-        rv = self.client.get(f"/api/notes/{handle}", headers=headers_guest)
+        rv = self.client.get(f"/api/notes/{handle}", headers=headers_member)
         self.assertEqual(rv.json["text"]["string"], "My first note.")
         # try updating as contributor
         rv = self.client.put(
@@ -122,7 +124,7 @@ class TestObjectUpdate(unittest.TestCase):
         )
         self.assertEqual(rv.status_code, 403)
         # check it's still unchanged
-        rv = self.client.get(f"/api/notes/{handle}", headers=headers_guest)
+        rv = self.client.get(f"/api/notes/{handle}", headers=headers_member)
         etag = rv.headers["ETag"]
         self.assertEqual(rv.status_code, 200)
         # try updating as admin
@@ -133,7 +135,7 @@ class TestObjectUpdate(unittest.TestCase):
         )
         self.assertEqual(rv.status_code, 200)
         # check it has changed
-        rv = self.client.get(f"/api/notes/{handle}", headers=headers_guest)
+        rv = self.client.get(f"/api/notes/{handle}", headers=headers_member)
         self.assertEqual(rv.json["text"]["string"], "My second note.")
         # try again with old ETag
         rv = self.client.put(
@@ -337,22 +339,14 @@ class TestObjectUpdate(unittest.TestCase):
         self.assertEqual(len(rv.json), 1)
         self.assertEqual(rv.headers["X-Total-Count"], "1")
         # the guest doesn't, and it doesn't count either
-        rv = self.client.get(
-            f"/api/search/?query={text_private}", headers=headers_guest
-        )
-        self.assertEqual(len(rv.json), 0)
-        self.assertEqual(rv.headers["X-Total-Count"], "0")
+        self.assertEqual(count_public_hits(self.client, headers_guest, text_private), 0)
         # the guest finds the public note ...
-        rv = self.client.get(f"/api/search/?query={text}", headers=headers_guest)
-        self.assertEqual(len(rv.json), 1)
-        self.assertEqual(rv.headers["X-Total-Count"], "1")
+        self.assertEqual(count_public_hits(self.client, headers_guest, text), 1)
         # ... until it is made private
         obj["private"] = True
         rv = self.client.put(f"/api/notes/{handle}", json=obj, headers=headers)
         self.assertEqual(rv.status_code, 200)
-        rv = self.client.get(f"/api/search/?query={text}", headers=headers_guest)
-        self.assertEqual(len(rv.json), 0)
-        self.assertEqual(rv.headers["X-Total-Count"], "0")
+        self.assertEqual(count_public_hits(self.client, headers_guest, text), 0)
 
     def test_get_put(self):
         """Test putting an object obtained via get."""

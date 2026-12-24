@@ -710,16 +710,20 @@ class TestAnniversariesIcs(unittest.TestCase):
         self.assertEqual(rv.status_code, 200)
         self.assertNotIn(b"BEGIN:VEVENT", rv.data)
 
-    def test_public_feed_anchor_scope_for_owner_and_guest(self):
-        """Anchor scope query works for both owner and guest roles."""
+    def test_public_feed_anchor_scope_for_owner_not_guest(self):
+        """Anchor scope query works for the owner. A guest gets no calendar."""
         # Use a known person ID from example_gramps.
         _, owner_token = self._create_token(role=ROLE_OWNER)
         rv = self.client.get(f"{ICS_URL}?token={owner_token}&anchor_gramps_id=I0044")
         self.assertEqual(rv.status_code, 200)
 
-        _, guest_token = self._create_token(role=ROLE_GUEST)
+        # e.g. from an account that had a higher role when it made the token
+        with self.client.application.app_context():
+            guest_token = rotate_user_access_token(
+                "guest", ACCESS_TOKEN_SCOPE_ANNIVERSARIES_ICS
+            )
         rv = self.client.get(f"{ICS_URL}?token={guest_token}&anchor_gramps_id=I0044")
-        self.assertEqual(rv.status_code, 200)
+        self.assertEqual(rv.status_code, 403)
 
     def test_public_feed_invalid_anchor(self):
         """Unknown anchor Gramps ID returns a valid empty calendar."""

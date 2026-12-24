@@ -103,14 +103,8 @@ PLURAL = {
 FULL_PARAMS = ["?extend=all&profile=all&backlinks=true", "?extend=all", ""]
 # handles of objects that don't exist, by class
 MISSING = {class_name: f"missing{class_name.lower()}" for class_name in PLURAL}
-# Leaks that are known and will be fixed when search and permissions are
-# redesigned, as prefixes of the reported leaks.
-KNOWN_LEAKS = (
-    # custom type lists are collected from all objects, private or not
-    "custom type of a private attribute: GET /api/types/",
-    "custom type of a private citation attribute: GET /api/types/",
-    "private event's custom type: GET /api/types/",
-)
+# Leaks that are known, as prefixes of the reported leaks.
+KNOWN_LEAKS: tuple[str, ...] = ()
 AGGREGATE_URLS = [
     "/api/metadata/?surnames=true",
     "/api/types/",
@@ -700,7 +694,9 @@ def test_aggregate_urls_reachable(crawl):
         f"{who}: GET {url} returned {results[url][0]}"
         for who, results in (("owner", owner), ("guest", guest))
         for url in AGGREGATE_URLS
-        if results[url][0] != 200
+        # a guest gets no calendar
+        if results[url][0]
+        != (403 if who == "guest" and url.endswith("/anniversaries.ics") else 200)
     ]
     assert not failing, "\n".join(failing)
 

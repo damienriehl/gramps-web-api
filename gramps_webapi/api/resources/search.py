@@ -37,7 +37,7 @@ from ...auth.const import PERM_TRIGGER_REINDEX, PERM_VIEW_PRIVATE
 from ...const import PRIMARY_GRAMPS_OBJECTS
 from ..auth import has_permissions, require_permissions
 from ..blueprint import api_blueprint
-from ..search import get_search_indexer
+from ..search import SearchIndexer, get_search_indexer
 from ..tasks import (
     AsyncResult,
     make_task_response,
@@ -63,6 +63,9 @@ from .util import (
     get_place_profile_for_object,
     get_repository_profile_for_object,
 )
+
+# The most matches of a search that a Guest can page through
+GUEST_MAX_MATCHES = 10_000
 
 
 class SearchQueryArgs(DateFormatQueryArgs):
@@ -210,6 +213,30 @@ class SearchResource(GrampsJSONEncoder, ProtectedResource):
 
         return obj
 
+    def search_visible_people(
+        self, searcher: SearchIndexer, args: Dict, options: Dict
+    ) -> tuple[int, list[dict]]:
+        """Search for a Guest: only people, and only those they can open.
+
+        The index can be older than the tree, so the total counts the people
+        who are visible now, not the matches.
+        """
+        if "person" not in (args.get("type") or ["person"]):
+            return 0, []
+        _, hits = searcher.search(
+            page=1,
+            pagesize=GUEST_MAX_MATCHES,
+            include_private=False,
+            object_types=["person"],
+            **options,
+        )
+        hits = [hit for hit in hits if self.db_handle.has_person_handle(hit["handle"])]
+        start = (args["page"] - 1) * args["pagesize"]
+        page = hits[start : start + args["pagesize"]]
+        for rank, hit in enumerate(page, start):
+            hit["rank"] = rank
+        return len(hits), page
+
     @api_blueprint.response(200, SearchResultSchema(many=True))
     @api_blueprint.arguments(SearchQueryArgs, location="query")
     def get(self, args: Dict):
@@ -233,18 +260,23 @@ class SearchResource(GrampsJSONEncoder, ProtectedResource):
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]
         )
-        total, hits = searcher.search(
-            query=args["query"],
-            page=args["page"],
-            pagesize=args["pagesize"],
-            # search in private records if allowed to
-            include_private=has_permissions([PERM_VIEW_PRIVATE]),
-            sort=args.get("sort"),
-            object_types=args.get("type") or None,
-            change_op=change_op,
-            change_value=change_value,
-            locale=locale,
-        )
+        options = {
+            "query": args["query"],
+            "sort": args.get("sort"),
+            "change_op": change_op,
+            "change_value": change_value,
+            "locale": locale,
+        }
+        if has_permissions([PERM_VIEW_PRIVATE]):
+            total, hits = searcher.search(
+                page=args["page"],
+                pagesize=args["pagesize"],
+                include_private=True,
+                object_types=args.get("type") or None,
+                **options,
+            )
+        else:
+            total, hits = self.search_visible_people(searcher, args, options)
         if hits:
             for hit in hits:
                 try:

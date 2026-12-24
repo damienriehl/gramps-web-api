@@ -311,7 +311,9 @@ def get_db_outside_request(
             )
         # if we're not authorized to view private records,
         # return a restricted DB instead of the real one
-        return RestrictedDb(dbstate.db, AccessPolicy(view_private=False))
+        return RestrictedDb(
+            dbstate.db, AccessPolicy(view_private=False, referenced_only=True)
+        )
     return dbstate.db
 
 

@@ -610,9 +610,12 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
             for handle in args["handles"]:
                 try:
                     obj = self.get_object_from_handle(handle)
-                    objects.append(self.full_object(obj, args, locale=locale))
                 except HandleError:
-                    pass
+                    continue
+                if obj is None:
+                    # hidden by the access policy, so as if it didn't exist
+                    continue
+                objects.append(self.full_object(obj, args, locale=locale))
             return self.response(200, objects, args, total_items=len(objects))
 
         query_method = self.db_handle.method("get_%s_handles", self.gramps_class_name)

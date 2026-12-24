@@ -22,6 +22,9 @@
 import time
 from weakref import WeakKeyDictionary
 
+from flask_jwt_extended import decode_token
+
+from gramps_webapi.api.search import get_search_indexer
 from gramps_webapi.auth.const import ROLE_OWNER
 
 from . import TEST_USERS
@@ -55,6 +58,21 @@ def fetch_header(test, role=ROLE_OWNER, empty_db: bool = False):
         token = rv.json["access_token"]
         tokens[username] = (token, time.monotonic())
     return {"Authorization": "Bearer {}".format(token)}
+
+
+def count_public_hits(client, headers, query: str) -> int:
+    """Count what the search index holds for users who see public records only.
+
+    A Guest's own search is limited to people, so it can't tell for other objects.
+    """
+    token = headers["Authorization"].split()[1]
+    with client.application.app_context():
+        tree = decode_token(token)["tree"]
+        total, hits = get_search_indexer(tree).search(
+            query, page=1, pagesize=20, include_private=False
+        )
+    assert total == len(hits)
+    return total
 
 
 def check_keys_stripped(test, object1, object2):

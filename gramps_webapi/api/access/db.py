@@ -66,6 +66,7 @@ from ..resources.db_backend import (
 from .policy import AccessPolicy
 from .sanitize import (
     LINK_PREFIX,
+    JsonValue,
     RawData,
     as_handle,
     as_list,
@@ -159,6 +160,9 @@ class RestrictedDb(DbReadBase):
         self.__single_child_refs: dict[str, frozenset[str]] = {}
         # number of single families read for their child references
         self.__child_ref_lookups = 0
+        # (class name, handle) -> whether a visible record leads to the object,
+        # for a policy that asks for that
+        self.__referenced: dict[tuple[str, str], bool] = {}
         self.name_formats = db.name_formats
         # the tree's title, set by Gramps when opening it
         self.db_name = getattr(db, "db_name", "")
@@ -178,8 +182,10 @@ class RestrictedDb(DbReadBase):
             self.__add_methods(class_name)
         # Custom types are collected from all objects, private or not, as by
         # the private proxy before (see KNOWN_LEAKS in the privacy canary).
+        # They tell what hidden objects contain, so a policy limited to
+        # referenced objects gets none.
         for name in CUSTOM_TYPE_METHODS:
-            setattr(self, name, getattr(db, name))
+            setattr(self, name, list if policy.referenced_only else getattr(db, name))
 
     @property
     def policy(self) -> AccessPolicy:
@@ -190,6 +196,14 @@ class RestrictedDb(DbReadBase):
 
     def is_visible(self, class_name: str, handle: Optional[str]) -> bool:
         """Whether the object with this handle exists and is visible."""
+        if not self.__policy.referenced_only:
+            return self.__visible_alone(class_name, handle)
+        return self.__visible_alone(class_name, handle) and self.__is_referenced(
+            class_name, handle or ""
+        )
+
+    def __visible_alone(self, class_name: str, handle: Optional[str]) -> bool:
+        """Whether the object is visible, whatever refers to it."""
         if class_name == "Tag":
             # tags have no privacy
             return True
@@ -205,7 +219,7 @@ class RestrictedDb(DbReadBase):
             return cache[handle]
         lookups = self.__lookups.get(class_name, 0)
         if lookups >= SINGLE_LOOKUPS:
-            return handle in self.__visible_handles(class_name)
+            return handle in self.__handles_visible_alone(class_name)
         self.__lookups[class_name] = lookups + 1
         rows = self.__select_visible(
             class_name, EXTRA_COLUMNS.get(class_name), [handle]
@@ -234,6 +248,122 @@ class RestrictedDb(DbReadBase):
                 cache[handle] = visible.get(handle, False)
 
     def __visible_handles(self, class_name: str) -> frozenset[str]:
+        handles = self.__handles_visible_alone(class_name)
+        if class_name == "Person" or not self.__policy.referenced_only:
+            return handles
+        return frozenset(
+            handle for handle in handles if self.__is_referenced(class_name, handle)
+        )
+
+    def __is_referenced(self, class_name: str, handle: str) -> bool:
+        """Whether a visible person leads to an object that is visible alone.
+
+        Follows references backwards, only through visible objects and only
+        through references that aren't private. A family counts if one of its
+        members is visible, and people always count.
+        """
+        if class_name == "Person":
+            return True
+        known = self.__referenced
+        start = (class_name, handle)
+        if start in known:
+            return known[start]
+        # object -> the object it was reached from
+        came_from: dict[tuple[str, str], Optional[tuple[str, str]]] = {start: None}
+        todo = [start]
+        while todo:
+            current = todo.pop()
+            referrers: list[tuple[str, str]] = []
+            if current[0] == "Family":
+                found = self.__has_visible_member(current[1])
+            else:
+                referrers = self.__visible_referrers(*current)
+                found = any(
+                    referrer[0] == "Person" or known.get(referrer, False)
+                    for referrer in referrers
+                )
+            if found:
+                step: Optional[tuple[str, str]] = current
+                while step is not None:
+                    known[step] = True
+                    step = came_from[step]
+                return True
+            for referrer in referrers:
+                if referrer not in came_from and referrer not in known:
+                    came_from[referrer] = current
+                    todo.append(referrer)
+        # nothing visible leads to any of them
+        known.update((item, False) for item in came_from)
+        return False
+
+    def __has_visible_member(self, family_handle: str) -> bool:
+        family = self.__db._get_raw_data(CLASS_TO_KEY_MAP["Family"], family_handle)
+        if family is None:
+            return False
+        members = [
+            as_handle(family["father_handle"]),
+            as_handle(family["mother_handle"]),
+            *_public_children(family),
+        ]
+        return any(self.__visible_alone("Person", member) for member in members)
+
+    def __visible_referrers(
+        self, class_name: str, handle: str
+    ) -> list[tuple[str, str]]:
+        """Return the objects visible alone that refer to a handle in public.
+
+        Stops at the first person, who settles that the object is visible.
+        """
+        classes = ("Person", "Family") if class_name == "Event" else CLASS_NAMES
+        found: dict[str, list[str]] = {}
+        for ref_class, ref_handle in self.__db.find_backlink_handles(handle):
+            if ref_class in classes:
+                found.setdefault(ref_class, []).append(ref_handle)
+        result = []
+        for ref_class in CLASS_NAMES:  # people come first
+            handles = found.get(ref_class, [])
+            for start in range(0, len(handles), RAW_DATA_BATCH_SIZE):
+                batch = handles[start : start + RAW_DATA_BATCH_SIZE]
+                if len(batch) > 1:
+                    self.__check_visible_many(ref_class, batch)
+                for ref_handle in batch:
+                    if not self.__visible_alone(ref_class, ref_handle):
+                        continue
+                    data = self.__db._get_raw_data(
+                        CLASS_TO_KEY_MAP[ref_class], ref_handle
+                    )
+                    if data is None or not _refers_publicly(data, handle):
+                        continue
+                    result.append((ref_class, ref_handle))
+                    if ref_class == "Person":
+                        return result
+        return result
+
+    def __note_references(self, data: RawData) -> Callable[[str, Optional[str]], bool]:
+        """Return the visibility check for the references of a visible object.
+
+        A visible object leads to everything it refers to in public, so no
+        lookup is needed for that.
+        """
+        name = data.get("primary_name")
+        if not self.__policy.referenced_only or (
+            # a private name is removed only after its references were checked
+            isinstance(name, dict)
+            and name.get("private")
+        ):
+            return self.is_visible
+
+        def is_visible(class_name: str, handle: Optional[str]) -> bool:
+            if class_name in ("Person", "Family"):
+                return self.is_visible(class_name, handle)
+            if not handle or not self.__visible_alone(class_name, handle):
+                return False
+            self.__referenced[class_name, handle] = True
+            return True
+
+        return is_visible
+
+    def __handles_visible_alone(self, class_name: str) -> frozenset[str]:
         if class_name not in self.__visible:
             self.__visible[class_name] = frozenset(
                 row[0]
@@ -253,7 +383,7 @@ class RestrictedDb(DbReadBase):
             # a citation of a source that isn't visible is hidden, since
             # Gramps' private proxy hides references to it
             source_handle = row[1]
-            return not source_handle or self.is_visible("Source", source_handle)
+            return not source_handle or self.__visible_alone("Source", source_handle)
         if class_name == "Note":
             # a note linking to an object that isn't visible is hidden
             json_data = row[1]
@@ -329,7 +459,7 @@ class RestrictedDb(DbReadBase):
                     self.__select_visible("Note", handles=[value or ""])
                 )
             else:
-                visible = self.is_visible(class_name, value)
+                visible = self.__visible_alone(class_name, value)
             if not visible:
                 return False
         return True
@@ -357,7 +487,12 @@ class RestrictedDb(DbReadBase):
             table, condition = TABLES[class_name], self.__policy.sql_condition()
         else:
             return None
-        if class_name in EXTRA_COLUMNS and not self.__policy.sees_everything:
+        if class_name == "Tag" and self.__policy.referenced_only:
+            return None
+        if not self.__policy.sees_everything and (
+            class_name in EXTRA_COLUMNS
+            or (self.__policy.referenced_only and class_name != "Person")
+        ):
             # visibility isn't decided by the private column alone, so page
             # after filtering
             handles = sql_sorted_handles(self.__db, table, order, condition, locale)
@@ -382,7 +517,7 @@ class RestrictedDb(DbReadBase):
         if self.__policy.sees_everything:
             # nothing to hide
             return DataDict(data)
-        clean = sanitize(data, self.is_visible)
+        clean = sanitize(data, self.__note_references(data))
         if class_name == "Person":
             person_handle = as_handle(data["handle"]) or ""
             clean["parent_family_list"] = [
@@ -579,14 +714,18 @@ class RestrictedDb(DbReadBase):
         """Return the sanitized raw data of a visible object, else None."""
         class_name = KEY_TO_CLASS_MAP.get(obj_key)
         if class_name == "Tag":
-            return self.__db._get_raw_data(obj_key, handle)
+            return self.get_raw_tag_data(handle)
         return self.__get_raw(class_name, handle)
 
     def _iter_raw_data(self, obj_key: int) -> Iterator[tuple[str, RawData]]:
         """Iterate over the sanitized raw data of visible objects."""
         class_name = KEY_TO_CLASS_MAP.get(obj_key)
         if class_name == "Tag":
-            return self.__db._iter_raw_data(obj_key)
+            return (
+                (handle, data)
+                for handle, data in self.__db._iter_raw_data(obj_key)
+                if self.is_visible("Tag", handle)
+            )
         return self.__iter_raw(class_name)
 
     def _get_raw_from_id_data(self, obj_key: int, gramps_id: str) -> Optional[RawData]:
@@ -689,41 +828,49 @@ class RestrictedDb(DbReadBase):
         """Return the surnames that have a group."""
         return self.__db.get_name_group_keys()
 
-    # tags have no privacy
+    # tags have no privacy, but may only be used by hidden objects
 
     def get_tag_from_handle(self, handle: str) -> Tag:
         """Return a tag."""
+        if not self.is_visible("Tag", handle):
+            raise HandleError(f"Handle {handle} not found")
         return self.__db.get_tag_from_handle(handle)
 
     def get_tag_from_name(self, name: str) -> Optional[Tag]:
         """Return a tag by name."""
-        return self.__db.get_tag_from_name(name)
+        tag = self.__db.get_tag_from_name(name)
+        return tag if tag and self.is_visible("Tag", tag.handle) else None
 
     def get_tag_handles(
         self, *args: Union[bool, GrampsLocale], **kwargs: Union[bool, GrampsLocale]
     ) -> list[str]:
-        """Return all tag handles."""
-        return self.__db.get_tag_handles(*args, **kwargs)
+        """Return all visible tag handles."""
+        handles = self.__db.get_tag_handles(*args, **kwargs)
+        return [handle for handle in handles if self.is_visible("Tag", handle)]
 
     def iter_tag_handles(self) -> Iterator[str]:
-        """Iterate over all tag handles."""
-        return self.__db.iter_tag_handles()
+        """Iterate over all visible tag handles."""
+        return (h for h in self.__db.iter_tag_handles() if self.is_visible("Tag", h))
 
     def iter_tags(self) -> Iterator[Tag]:
-        """Iterate over all tags."""
-        return self.__db.iter_tags()
+        """Iterate over all visible tags."""
+        return (t for t in self.__db.iter_tags() if self.is_visible("Tag", t.handle))
 
     def get_number_of_tags(self) -> int:
-        """Return the number of tags."""
-        return self.__db.get_number_of_tags()
+        """Return the number of visible tags."""
+        if not self.__policy.referenced_only:
+            return self.__db.get_number_of_tags()
+        return len(self.get_tag_handles())
 
     def get_raw_tag_data(self, handle: str) -> Optional[RawData]:
-        """Return the raw data of a tag."""
+        """Return the raw data of a visible tag."""
+        if not self.is_visible("Tag", handle):
+            return None
         return self.__db.get_raw_tag_data(handle)
 
     def has_tag_handle(self, handle: str) -> bool:
-        """Whether a tag with this handle exists."""
-        return self.__db.has_tag_handle(handle)
+        """Whether a visible tag with this handle exists."""
+        return self.is_visible("Tag", handle) and self.__db.has_tag_handle(handle)
 
     # bookmarks
 
@@ -819,6 +966,25 @@ def _raw_data_many(
         data = db._get_raw_data(obj_key, handle)
         if data is not None:
             yield handle, data
+
+
+def _refers_publicly(data: JsonValue, handle: str, top: bool = True) -> bool:
+    """Whether an object's raw data refers to a handle outside private parts."""
+    if isinstance(data, str):
+        return data == handle or (
+            data.startswith(LINK_PREFIX) and data.endswith(f"/handle/{handle}")
+        )
+    if isinstance(data, list):
+        return any(_refers_publicly(item, handle, False) for item in data)
+    if isinstance(data, dict):
+        if not top and data.get("private"):
+            return False
+        return any(
+            _refers_publicly(value, handle, False)
+            for key, value in data.items()
+            if key not in ("_object", "handle", "gramps_id")
+        )
+    return False
 
 
 def _public_children(family: RawData) -> frozenset[str]:

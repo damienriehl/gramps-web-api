@@ -101,25 +101,25 @@ class TestObjectDeletion(unittest.TestCase):
         rv = self.client.delete(f"/api/notes/{handle}", headers=headers_guest)
         self.assertEqual(rv.status_code, 403)
         # check it's still there
-        rv = self.client.get(f"/api/notes/{handle}", headers=headers_guest)
+        rv = self.client.get(f"/api/notes/{handle}", headers=headers_member)
         self.assertEqual(rv.status_code, 200)
         # try deleting as member
         rv = self.client.delete(f"/api/notes/{handle}", headers=headers_member)
         self.assertEqual(rv.status_code, 403)
         # check it's still there
-        rv = self.client.get(f"/api/notes/{handle}", headers=headers_guest)
+        rv = self.client.get(f"/api/notes/{handle}", headers=headers_member)
         self.assertEqual(rv.status_code, 200)
         # try deleting as contributor
         rv = self.client.delete(f"/api/notes/{handle}", headers=headers_contributor)
         self.assertEqual(rv.status_code, 403)
         # check it's still there
-        rv = self.client.get(f"/api/notes/{handle}", headers=headers_guest)
+        rv = self.client.get(f"/api/notes/{handle}", headers=headers_member)
         self.assertEqual(rv.status_code, 200)
         # try deleting as editor
         rv = self.client.delete(f"/api/notes/{handle}", headers=headers_editor)
         self.assertEqual(rv.status_code, 200)
         # check it's gone
-        rv = self.client.get(f"/api/notes/{handle}", headers=headers_guest)
+        rv = self.client.get(f"/api/notes/{handle}", headers=headers_member)
         self.assertEqual(rv.status_code, 404)
         # create again
         rv = self.client.post("/api/objects/", json=obj, headers=headers_contributor)
@@ -128,7 +128,7 @@ class TestObjectDeletion(unittest.TestCase):
         self.assertEqual(rv.status_code, 200)
         out = rv.json
         # check it's gone
-        rv = self.client.get(f"/api/notes/{handle}", headers=headers_guest)
+        rv = self.client.get(f"/api/notes/{handle}", headers=headers_member)
         self.assertEqual(rv.status_code, 404)
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["_class"], "Note")
