@@ -38,6 +38,7 @@ from ...const import PRIMARY_GRAMPS_OBJECTS
 from ..auth import has_permissions, require_permissions
 from ..blueprint import api_blueprint
 from ..search import SearchIndexer, get_search_indexer
+from ..search.suggest import suggest_names
 from ..tasks import (
     AsyncResult,
     make_task_response,
@@ -52,7 +53,11 @@ from ..util import (
 )
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
-from .schemas import DateFormatQueryArgs, SearchResultSchema
+from .schemas import (
+    DateFormatQueryArgs,
+    SearchResultSchema,
+    SearchSuggestionSchema,
+)
 from .util import (
     abort_with_message,
     get_citation_profile_for_object,
@@ -291,6 +296,27 @@ class SearchResource(GrampsJSONEncoder, ProtectedResource):
             # filter out hits without object (i.e. if handle failed)
             hits = [hit for hit in hits if "object" in hit]
         return self.response(200, payload=hits or [], args=args, total_items=total)
+
+
+class SearchSuggestionQueryArgs(Schema):
+    """Query arguments for GET /search/suggestions/."""
+
+    query = fields.Str(
+        required=True,
+        validate=validate.Length(min=1, max=200),
+        metadata={"description": "The search string that found nothing."},
+    )
+
+
+class SearchSuggestionsResource(ProtectedResource, GrampsJSONEncoder):
+    """Names close to a misspelled one."""
+
+    @api_blueprint.response(200, SearchSuggestionSchema(many=True))
+    @api_blueprint.arguments(SearchSuggestionQueryArgs, location="query")
+    def get(self, args: Dict):
+        """Get the names of visible people closest to a search string."""
+        names = suggest_names(get_db_handle(), args["query"])
+        return self.response(200, [{"name": name} for name in names])
 
 
 class SearchIndexQueryArgs(Schema):

@@ -2701,6 +2701,12 @@ class ServerSchema(_Base):
             " backups can't be created or stored, only restored from an upload."
         },
     )
+    export = fields.Boolean(
+        metadata={
+            "description": "Whether the user may export the whole tree and download"
+            " all its media files. Members may if MEMBERS_CAN_EXPORT is set."
+        },
+    )
     rate_limit_media_archive = fields.List(
         fields.Nested(RateLimitSchema),
         metadata={
@@ -3120,6 +3126,14 @@ class SearchResultSchema(_Base):
     )
     score = fields.Float(
         metadata={"description": "Relevance score."},
+    )
+
+
+class SearchSuggestionSchema(_Base):
+    """A name close to a search string that found nothing."""
+
+    name = fields.Str(
+        metadata={"description": "The given name and surname of a visible person."},
     )
 
 

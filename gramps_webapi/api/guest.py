@@ -129,6 +129,8 @@ GUEST_ROUTES: dict[str, Allowed] = {
     "api.relation-paths": Allowed(GET),
     # searches people only, see `resources.search`
     "api.search": Allowed(GET),
+    # names only people whom the Guest can open
+    "api.search_suggestions": Allowed(GET),
 }
 
 # Routes outside the API: the app's own files and the health check
