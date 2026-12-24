@@ -126,6 +126,9 @@ class EventSpanResource(ProtectedResource, GrampsJSONEncoder):
             event2 = self.db_handle.get_event_from_handle(handle2)
         except HandleError:
             abort(404)
+        if event1 is None or event2 is None:
+            # a private record reads as None
+            abort(404)
 
         locale = get_locale_for_language(args["locale"], default=True)
         span = (
