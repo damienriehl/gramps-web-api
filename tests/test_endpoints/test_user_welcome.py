@@ -213,7 +213,8 @@ class TestUserWelcome(unittest.TestCase):
                 self._welcome(("owner", "o"), "newbie", locale="de").status_code, 201
             )
             self.assertEqual(
-                self.send_email.call_args.kwargs["subject"], "Willkommen bei Gramps Web"
+                self.send_email.call_args.kwargs["subject"],
+                "Willkommen bei Family tree",
             )
             # the page the link opens is in the language of the e-mail
             rv = self._page(self._link())

@@ -693,7 +693,7 @@ class TestUser(unittest.TestCase):
                 )
                 assert rv.status_code == 201
                 subject, _, token = self._sent_email(mock_smtp_instance)
-            assert subject == "Setze dein Gramps-Passwort zurück"
+            assert subject == "Setze dein Passwort zurück · Family tree"
             # the page the link opens is in the language of the e-mail
             rv = self.client.get(BASE_URL + f"/users/-/password/reset/?jwt={token}")
             assert rv.status_code == 200
@@ -708,7 +708,7 @@ class TestUser(unittest.TestCase):
                 rv = self.client.post(BASE_URL + "/users/user/password/reset/trigger/")
                 assert rv.status_code == 201
                 subject, _, token = self._sent_email(mock_smtp_instance)
-            assert subject == "Reset your Gramps password"
+            assert subject == "Reset Your Password · Family tree"
             rv = self.client.get(BASE_URL + f"/users/-/password/reset/?jwt={token}")
             page = rv.get_data(as_text=True)
             assert "<h1>Reset password</h1>" in page

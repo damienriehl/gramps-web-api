@@ -29,6 +29,9 @@ from gramps_webapi.app import create_app
 from gramps_webapi.const import ENV_CONFIG_FILE, TEST_AUTH_CONFIG
 
 # larger than COMPRESS_MIN_SIZE (500 bytes), so that it gets compressed
+INDEX = """<!doctype html><title>Family tree</title>
+<meta property="og:title" content="Family tree">
+<meta property="og:image" content="/images/link-preview.png">"""
 BUNDLE = "const answer = 42;\n" * 1000
 
 
@@ -37,7 +40,11 @@ class TestStaticFiles(unittest.TestCase):
     def setUpClass(cls):
         cls.static_dir = tempfile.TemporaryDirectory()
         with open(os.path.join(cls.static_dir.name, "index.html"), "w") as f:
-            f.write("<!doctype html><title>Gramps Web</title>")
+            f.write(INDEX)
+        with open(os.path.join(cls.static_dir.name, "manifest.json"), "w") as f:
+            f.write(
+                '{"name": "Family tree", "short_name": "Family tree", "lang": "en"}'
+            )
         with open(os.path.join(cls.static_dir.name, "bundle.js"), "w") as f:
             f.write(BUNDLE)
         with patch.dict("os.environ", {ENV_CONFIG_FILE: TEST_AUTH_CONFIG}):
@@ -87,3 +94,24 @@ class TestStaticFiles(unittest.TestCase):
         rv = self.client.get("/", headers={"Accept-Encoding": "deflate"})
         assert rv.status_code == 200
         assert "no-store" in rv.headers["Cache-Control"]
+
+    def test_site_name(self):
+        """The public files carry the site's name from the setting."""
+        page = self.client.get("/").get_data(as_text=True)
+        assert "<title>Family tree</title>" in page
+        assert "Gramps" not in page
+        config = {"SITE_NAME": 'The "Finch" <Tree>', "BASE_URL": "https://a.example/"}
+        with patch.dict(self.app.config, config):
+            for path in ("/", "/index.html", "/person/I1"):
+                rv = self.client.get(path)
+                assert rv.headers["Cache-Control"] == "no-store"
+                assert rv.mimetype == "text/html"
+                page = rv.get_data(as_text=True)
+                name = "The &quot;Finch&quot; &lt;Tree&gt;"
+                assert f"<title>{name}</title>" in page
+                assert f'"og:title" content="{name}"' in page
+                assert '"https://a.example/images/link-preview.png"' in page
+            rv = self.client.get("/manifest.json")
+            assert rv.json["name"] == rv.json["short_name"] == config["SITE_NAME"]
+            assert rv.json["lang"] == "en"
+        assert self.client.get("/missing.json").status_code == 404

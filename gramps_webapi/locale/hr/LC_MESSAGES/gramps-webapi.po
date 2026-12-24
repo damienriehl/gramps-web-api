@@ -3,7 +3,7 @@ msgstr ""
 "Project-Id-Version: Gramps Web API\n"
 "Report-Msgid-Bugs-To: https://github.com/gramps-project/gramps-web-api/"
 "issues\n"
-"POT-Creation-Date: 2026-12-19 20:14+0000\n"
+"POT-Creation-Date: 2026-12-24 18:47+0000\n"
 "PO-Revision-Date: 2026-12-09 00:00+0000\n"
 "Last-Translator: \n"
 "Language-Team: \n"
@@ -41,7 +41,7 @@ msgstr "E-mail"
 msgid "If the button does not work, copy this link into your browser:"
 msgstr ""
 
-#: gramps_webapi/api/emails.py
+#: gramps_webapi/api/emails.py gramps_webapi/api/tasks.py
 msgid "Reset Your Password"
 msgstr "Resetiraj svoju lozinku"
 
@@ -87,8 +87,9 @@ msgid "Confirm your e-mail address"
 msgstr "Potvrdi svoju e-mail adresu"
 
 #: gramps_webapi/api/emails.py gramps_webapi/api/tasks.py
-msgid "Welcome to Gramps Web"
-msgstr "Dobro došli u Gramps web"
+#, python-format
+msgid "Welcome to %s"
+msgstr "Dobro došli u %s"
 
 #: gramps_webapi/api/emails.py
 msgid ""
@@ -117,8 +118,8 @@ msgstr "Potvrdi e-mail"
 
 #: gramps_webapi/api/emails.py
 #, python-format
-msgid "%s has created an account for you on Gramps Web."
-msgstr "%s je za tebe stvorio račun na Gramps Webu."
+msgid "%(inviter)s has created an account for you on %(site)s."
+msgstr "%(inviter)s je za tebe stvorio račun na %(site)s."
 
 #: gramps_webapi/api/emails.py
 #, python-format
@@ -182,6 +183,10 @@ msgstr ""
 "poveznicu."
 
 #: gramps_webapi/api/resources/user.py
+msgid "This link has already been used"
+msgstr "Ova je poveznica već upotrijebljena"
+
+#: gramps_webapi/api/resources/user.py
 msgid "This link has expired"
 msgstr "Ova je poveznica istekla"
 
@@ -192,10 +197,6 @@ msgstr "Ova poveznica nije valjana"
 #: gramps_webapi/api/resources/user.py
 msgid "Check that you opened the whole link from the e-mail."
 msgstr "Provjeri jesi li otvorio cijelu poveznicu iz e-maila."
-
-#: gramps_webapi/api/resources/user.py
-msgid "This link has already been used"
-msgstr "Ova je poveznica već upotrijebljena"
 
 #: gramps_webapi/api/resources/user.py
 msgid "Reset password"
@@ -262,9 +263,8 @@ msgstr ""
 "zahtjev za račun."
 
 #: gramps_webapi/api/tasks.py
-msgid "Reset your Gramps password"
-msgstr "Resetiraj svoju Gramps lozinku"
-
-#: gramps_webapi/api/tasks.py
 msgid "New registered user"
 msgstr "Novi registrirani korisnik"
+
+#~ msgid "Reset your Gramps password"
+#~ msgstr "Resetiraj svoju Gramps lozinku"
