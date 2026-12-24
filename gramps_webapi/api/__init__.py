@@ -68,6 +68,7 @@ from .resources.facts import FactsResource
 from .resources.families import FamiliesResource, FamilyResource
 from .resources.file import MediaFileResource
 from .resources.filters import FilterResource, FiltersResource, FiltersResources
+from .resources.guest_reading import GuestReadingResource
 from .resources.history import (
     ObjectHistoryResource,
     TransactionHistoryResource,
@@ -890,6 +891,7 @@ register_endpt(
 # User
 register_endpt(UsersResource, "/users/", "users", tags=["Users"])
 register_endpt(UserResource, "/users/<string:user_name>/", "user", tags=["Users"])
+register_endpt(GuestReadingResource, "/guest-reading/", "guest_reading", tags=["Users"])
 register_endpt(
     UserPushSubscriptionsResource,
     "/users/-/push-subscriptions/",
