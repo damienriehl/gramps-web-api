@@ -3831,9 +3831,31 @@ class MemberReadingArgs(Schema):
     )
 
 
+class MemberReadingRevision(Schema):
+    """The state observed before an administrator made a decision."""
+
+    state = fields.Str(
+        required=True, metadata={"description": "Observed reading state."}
+    )
+    since = fields.Int(
+        required=True,
+        allow_none=True,
+        metadata={"description": "Start in epoch seconds."},
+    )
+    decided = fields.Int(
+        required=True,
+        allow_none=True,
+        metadata={"description": "Last decision in epoch seconds."},
+    )
+
+
 class MemberReadingDecision(Schema):
     """An administrator's decision about one account."""
 
+    expected = fields.Nested(
+        MemberReadingRevision,
+        metadata={"description": "Apply only if this reading state still matches."},
+    )
     state = fields.Str(
         required=True,
         validate=validate.OneOf(["open", "paused", "closed", "free"]),
@@ -3857,6 +3879,9 @@ class MemberReadingSelfSchema(_Base):
 
     mode = fields.Str(metadata={"description": "Current mode, off, extreme or full."})
     state = fields.Str(metadata={"description": "Open, break, paused, closed or free."})
+    until = fields.Int(
+        allow_none=True, metadata={"description": "End of a break in UTC epoch seconds."}
+    )
 
 
 class MemberReadingStateSchema(_Base):

@@ -40,7 +40,7 @@ from ...single_tree import get_single_tree_id
 from .. import member_limits, reading_state
 from ..auth import require_permissions
 from ..blueprint import api_blueprint
-from ..util import get_tree_from_jwt
+from ..util import abort_with_message, get_tree_from_jwt
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
 from .schemas import (
@@ -139,10 +139,16 @@ class MemberReadingDecisionResource(ProtectedResource, GrampsJSONEncoder):
         if until is not None and until <= time.time():
             abort(422)
         try:
-            member_limits.decide(account, args["state"], until)
+            applied = member_limits.decide(
+                account, args["state"], until, args.get("expected")
+            )
         except Exception:  # pylint: disable=broad-except
             _LOG.warning("Reading decision unavailable", exc_info=True)
             abort(503)
+        if not applied:
+            abort_with_message(
+                412, "Reading state changed. Refresh and try again.", "reading_changed"
+            )
         return self.response(
             200,
             {"mode": member_limits.mode(), "state": args["state"]},
@@ -158,15 +164,21 @@ class MemberReadingSelfResource(ProtectedResource, GrampsJSONEncoder):
         """Get the caller's own reading state and current mode."""
         account = get_jwt_identity()
         state = "open"
+        until = None
         mode = member_limits.mode()
         if mode != "off" and member_limits.relative(
             account, set(get_jwt().get("permissions", []))
         ):
             try:
                 with reading_state.connection() as db:
-                    state = member_limits.snapshots(db, [account])[account]["state"]
+                    row = member_limits.snapshots(db, [account])[account]
+                    state = row["state"]
+                    if state == "break":
+                        until = row["until"]
             except Exception:  # pylint: disable=broad-except
                 _LOG.warning("Reading state unavailable", exc_info=True)
         return self.response(
-            200, {"mode": mode, "state": state}, cache_control="no-store"
+            200,
+            {"mode": mode, "state": state, "until": until},
+            cache_control="no-store",
         )

@@ -189,9 +189,15 @@ def test_breaks(site, monkeypatch):
         assert answer.json["error"]["type"] == "member_break"
         assert answer.headers["Retry-After"] == "600"
         assert answer.headers["Cache-Control"] == "no-store"
+        assert site("/users/-/reading/").json == {
+            "mode": "full",
+            "state": "break",
+            "until": int(now) + 600,
+        }
         now += 300
         assert site(path).headers["Retry-After"] == "300"
         now += 301
+        assert site("/users/-/reading/").json["until"] is None
     assert site(path).status_code == 200
     assert site(path).status_code == 200
     assert site(path).json["error"]["type"] == "member_paused"
@@ -356,13 +362,62 @@ def test_decisions(site):
     assert first["states"][0]["state"] == "paused"
     assert decision(site, "paused").status_code == 200
     assert states(site) == first
-    assert site("/users/-/reading/").json == {"mode": "extreme", "state": "paused"}
+    assert site("/users/-/reading/").json == {
+        "mode": "extreme",
+        "state": "paused",
+        "until": None,
+    }
     assert site(path).status_code == 403
     assert decision(site, "closed").status_code == 200
     assert site(path).status_code == 403
     assert decision(site, "open").status_code == 200
     assert site(path).status_code == 200
-    assert site("/users/-/reading/").json == {"mode": "extreme", "state": "open"}
+    assert site("/users/-/reading/").json == {
+        "mode": "extreme",
+        "state": "open",
+        "until": None,
+    }
+
+
+def test_expected_decision(site, monkeypatch):
+    from gramps_webapi.api import member_limits
+
+    def revision():
+        row = states(site)["states"][0]
+        return {key: row[key] for key in ("state", "since", "decided")}
+
+    assert decision(site, "paused", expected=revision()).status_code == 200
+    expected = revision()
+    original = member_limits.decide
+
+    def interpose(*args, **kwargs):
+        original(site.ids["member"], "closed", None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(member_limits, "decide", interpose)
+    answer = decision(site, "open", expected=expected)
+    assert answer.status_code == 412
+    assert answer.json["error"]["type"] == "reading_changed"
+    assert answer.json["error"]["message"]
+    assert revision()["state"] == "closed"
+    monkeypatch.setattr(member_limits, "decide", original)
+    for field in ("since", "decided"):
+        stale = {**revision(), field: None}
+        assert decision(site, "open", expected=stale).status_code == 412
+    assert decision(site, "open", expected=revision()).status_code == 200
+    site.app = site.start(MEMBER_LIMIT_MODE="off")
+    assert decision(site, "open", expected=revision()).status_code == 409
+
+
+def test_expected_break(site):
+    site.app = site.start(MEMBER_LIMIT_MODE="full", MEMBER_BREAK_RECORDS="1,20,200")
+    row = states(site)["states"][0]
+    expected = {key: row[key] for key in ("state", "since", "decided")}
+    assert site(f"/people/{site.handles[0]}").status_code == 200
+    assert decision(site, "open", expected=expected).status_code == 412
+    assert site("/users/-/reading/").json["state"] == "break"
+    expected["state"] = "break"
+    assert decision(site, "open", expected=expected).status_code == 200
 
 
 def test_free_expires(site, monkeypatch):
@@ -374,6 +429,7 @@ def test_free_expires(site, monkeypatch):
     site.app = site.start(MEMBER_EXTREME_RECORDS="2,4,8")
     until = datetime.fromtimestamp(now + 7 * 86400, timezone.utc).isoformat()
     assert decision(site, "free", until=until).status_code == 200
+    assert site("/users/-/reading/").json["until"] is None
     now += 3 * 86400
     limiter.storage.reset()
     site.app = site.start(MEMBER_EXTREME_RECORDS="2,4,8")
@@ -410,10 +466,15 @@ def test_pause_amount_and_reset(site):
     row = states(site)["states"][0]
     assert row["state"] == "open"
     assert row["decided"] == decided
-    assert site("/users/-/reading/").json == {"state": "open", "mode": "off"}
+    assert site("/users/-/reading/").json == {
+        "state": "open",
+        "mode": "off",
+        "until": None,
+    }
 
 
 def test_decision_validation(site):
+    assert decision(site, "open", expected={"state": "open"}).status_code == 422
     ids = ",".join([site.ids["member"]] * 51)
     assert site(f"/users/reading/states/?ids={ids}", "owner").status_code == 422
     assert site("/users/reading/states/?ids=invalid", "owner").status_code == 422
@@ -605,6 +666,45 @@ def test_aggregate_prices(site, monkeypatch):
     assert limiter.storage.get(key) == 5 + (len(answer.json["surnames"]) + 49) // 50
 
 
+@pytest.mark.parametrize("sizes", [[10001], [5000, 5001]])
+def test_oversized_news(site, monkeypatch, sizes):
+    from types import SimpleNamespace
+    from gramps_webapi.api.resources import history
+
+    change = {"obj_class": "Person", "obj_handle": site.handles[0], "trans_type": 1}
+    transactions = [
+        {"connection": {"user_id": None}, "timestamp": 1, "changes": [change] * size}
+        for size in sizes
+    ]
+    undo = SimpleNamespace(
+        get_transactions_state=lambda: (1, len(sizes)),
+        get_transactions=lambda **kwargs: (transactions, len(sizes)),
+    )
+    monkeypatch.setattr(history, "get_db_handle", lambda: SimpleNamespace(undodb=undo))
+    monkeypatch.setattr(history, "get_user_dict", lambda ids: {})
+    path = f"/news/?page=1&pagesize={len(sizes)}"
+    answer = site(path)
+    assert answer.status_code == 200
+    assert answer.headers["X-Total-Count"] == str(len(sizes))
+    assert len(answer.json) == len(sizes)
+    assert any(item.get("partial") for item in answer.json)
+    assert sum(len(item["changes"]) for item in answer.json) == 5000
+    key = f"member-reading:{site.ids['member']}:records:day"
+    assert limiter.storage.get(key) == 100
+    assert states(site)["states"][0]["state"] == "open"
+    site.app = site.start(MEMBER_LIMIT_MODE="full", MEMBER_BREAK_RECORDS="2,20,200")
+    limiter.storage.reset()
+    answer = site(path)
+    assert answer.status_code == 200
+    assert sum(len(item["changes"]) for item in answer.json) == 50
+    assert limiter.storage.get(key) == 1
+    assert states(site)["states"][0]["state"] == "open"
+    site.app = site.start(MEMBER_LIMIT_MODE="off")
+    full = site(path, headers={"If-None-Match": answer.headers["ETag"]})
+    assert [len(item["changes"]) for item in full.json] == sizes
+    assert not any("partial" in item for item in full.json)
+
+
 def test_history_paging(site, monkeypatch):
     from gramps_webapi.api.resources import history
 
@@ -729,6 +829,17 @@ def test_fresh_get_routes(site):
     assert not failures
 
 
+def test_decision_clears_delivered(site):
+    site.app = site.start(MEMBER_EXTREME_RECORDS="2,4,8")
+    path = f"/people/{site.handles[0]}"
+    assert [site(path).status_code for _ in range(3)] == [200, 200, 403]
+    key = f"member-reading:{site.ids['member']}:delivered:records"
+    assert limiter.storage.get(key) == 2
+    assert decision(site, "open").status_code == 200
+    assert key not in limiter.storage.storage
+    assert not limiter.storage.get(f"member-reading:{site.ids['member']}:crossed:records")
+
+
 def test_delivered_steps(site, monkeypatch):
     import time
 
@@ -742,12 +853,20 @@ def test_delivered_steps(site, monkeypatch):
     assert after["200"] == before["200"]
     assert after["50"] == before["50"] + 1
     assert after["100"] == before["100"] + 1
+    now += 300
+    assert decision(site, "open").status_code == 200
+    assert not any(":delivered:" in key for key in limiter.storage.storage)
+    marker = f"member-reading:{site.ids['member']}:crossed:records"
+    assert limiter.storage.get(marker) == 100
     assert decision(site, "open").status_code == 200
     assert site(path).status_code == 200
     reopened = site(url, "owner").json["records"]
     assert reopened["50"] == after["50"]
     assert reopened["200"] == after["200"] + 1
-    now += 86401
+    assert decision(site, "open").status_code == 200
+    assert limiter.storage.get(marker) == 200
+    now += 86401 - 300
+    assert not limiter.storage.get(marker)
     assert site(path).status_code == 200
     assert site(url, "owner").json["records"]["50"] == after["50"] + 1
 

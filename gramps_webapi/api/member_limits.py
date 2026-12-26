@@ -262,6 +262,17 @@ def limit_page(args: dict) -> None:
         args["page"] = args["page"] or 1
 
 
+def news_change_cap() -> int | None:
+    """Keep the whole page below the first active reading limit."""
+    cap = list_cap()
+    if cap is None:
+        return None
+    if mode() == "full":
+        breaks = current_app.config["MEMBER_READING_LIMITS"]["records"][1]
+        cap = min(cap, breaks[0] - 1)
+    return cap * 50
+
+
 def limit_query(args: dict) -> None:
     cap = list_cap()
     if cap:
@@ -299,7 +310,29 @@ def mode() -> str:
     return current_app.config["MEMBER_LIMIT_MODE"]
 
 
+def _clear_delivered(account: str, kind: str) -> None:
+    """Keep only the last crossed threshold for the rest of its original day."""
+    cache = storage()
+    key = _key(account, f"delivered:{kind}")
+    total = cache.get(key)
+    if not total:
+        return
+    marker = _key(account, f"crossed:{kind}")
+    previous = cache.get(marker)
+    if previous:
+        total += previous + 1
+    highest = max((step for step in STEPS[kind] if step < total), default=0)
+    if highest > previous:
+        remaining = math.ceil(cache.get_expiry(key) - time.time())
+        cache.clear(marker)
+        if remaining > 0:
+            cache.incr(marker, remaining, amount=highest)
+    cache.clear(key)
+
+
 def _clear(account: str) -> None:
+    for kind in DEFAULTS:
+        _clear_delivered(account, kind)
     for window, _ in WINDOWS:
         for kind in DEFAULTS:
             storage().clear(_key(account, f"{kind}:{window}"))
@@ -308,22 +341,31 @@ def _clear(account: str) -> None:
         storage().clear(_key(account, suffix))
 
 
-def decide(account: str, choice: str, until: int | None) -> None:
+def decide(
+    account: str, choice: str, until: int | None, expected: dict | None = None
+) -> bool:
     """Clear the old totals under the same lock as the final response check."""
     with reading_state.connection(write=True) as db:
         if db is None:
             raise RuntimeError("No durable reading state")
+        if expected is not None:
+            current = snapshots(db, [account], require_cache=True)[account]
+            if any(current[key] != value for key, value in expected.items()):
+                return False
         old = reading_state.read(db, account)
         if old.state == choice and choice != "open" and old.until == until:
-            return
+            return True
         _clear(account)
         now = int(time.time())
         reading_state.save(
             db, account, reading_state.State(choice, None, now, until, now)
         )
+        return True
 
 
-def snapshots(db, accounts: list[str]) -> dict[str, dict]:
+def snapshots(
+    db, accounts: list[str], *, require_cache: bool = False
+) -> dict[str, dict]:
     """Read each durable decision once, even when the cache is unavailable."""
     states = reading_state.read_many(db, accounts)
     result = {}
@@ -366,6 +408,8 @@ def snapshots(db, accounts: list[str]) -> dict[str, dict]:
             counts = {key: cache.get(key) for key in keys}
             ends = {key: int(cache.get_expiry(key)) for key in breaks if cache.get(key)}
     except Exception:  # pylint: disable=broad-except
+        if require_cache:
+            raise
         _LOG.warning("Member reading cache unavailable", exc_info=True)
         return result
     for account, row in result.items():
@@ -470,6 +514,8 @@ def _amount(response: Response, kind: str) -> int:
         if request.endpoint == "api.relation-paths":
             return sum(len(item["steps"]) for item in data)
         if request.endpoint == "api.news":
+            if news_change_cap() == 0:
+                return 0
             changes = sum(max(1, len(item["changes"])) for item in data)
             return max(1, list_units(changes, 50))
         if request.endpoint == "api.transactions_history":
@@ -573,10 +619,18 @@ def charge_response(response: Response) -> Response:
                 and state.state != "free"
                 and (blocked is None or writing)
             ):
-                # Decisions reset enforcement, but leave the delivered day intact.
-                total = storage().incr(
-                    _key(account, f"delivered:{kind}"), DAY, amount=amount
+                cache = storage()
+                marker = _key(account, f"crossed:{kind}")
+                previous = cache.get(marker)
+                expiry = DAY
+                if previous:
+                    expiry = max(1, math.ceil(cache.get_expiry(marker) - time.time()))
+                total = cache.incr(
+                    _key(account, f"delivered:{kind}"), expiry, amount=amount
                 )
+                # A crossed step proves at least one delivery beyond it.
+                if previous:
+                    total += previous + 1
                 crossed = [
                     step for step in STEPS[kind] if total - amount <= step < total
                 ]
