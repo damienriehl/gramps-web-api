@@ -36,6 +36,7 @@ from ...auth import (
     is_tree_disabled,
 )
 from ...auth.const import ACCESS_TOKEN_SCOPE_ANNIVERSARIES_ICS, PERM_VIEW_PRIVATE
+from ..member_limits import check_reader
 from ...const import GRAMPS_NAMESPACES
 from ...types import Handle
 from ..blueprint import api_blueprint
@@ -606,6 +607,9 @@ class AnniversariesIcsResource(Resource):
             abort_with_message(503, "This tree is temporarily disabled")
 
         permissions = get_permissions(username=user.name, tree=tree_id)
+        blocked = check_reader(str(user.id), permissions)
+        if blocked is not None:
+            return blocked
         view_private = PERM_VIEW_PRIVATE in permissions
         if not view_private:
             # a calendar lists everyone, which a Guest may not do

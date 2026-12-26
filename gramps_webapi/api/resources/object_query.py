@@ -82,6 +82,7 @@ from ...auth.const import PERM_VIEW_PRIVATE
 from ..access import RestrictedDb
 from ..auth import require_permissions
 from ..blueprint import api_blueprint
+from ..member_limits import limit_query
 from ..util import abort_with_message, get_db_handle, get_locale_for_language
 from . import ProtectedResource
 from .db_backend import (
@@ -604,6 +605,7 @@ class ObjectQueryResource(ProtectedResource):
     @api_blueprint.arguments(QueryBodyArgs, location="json")
     def post(self, args: dict) -> Any:
         """Run a structured query."""
+        limit_query(args)
         db = get_db_handle(readonly=True)
         if isinstance(db, (ProxyDbBase, RestrictedDb)):
             # Privacy (and any future proxy-applied rule) comes from `db`

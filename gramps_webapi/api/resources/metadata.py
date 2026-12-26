@@ -27,7 +27,7 @@ from importlib.util import find_spec
 from typing import Any
 
 import limits
-from flask import Response, current_app
+from flask import Response, current_app, g
 from flask_jwt_extended import get_jwt_identity
 from gramps.gen.const import ENV, GRAMPS_LOCALE
 from gramps.gen.db.base import DbReadBase
@@ -315,6 +315,8 @@ class MetadataResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(MetadataQueryArgs, location="query")
     def get(self, args) -> Response:
         """Get active database and application related metadata information."""
+        if g.get("member_startup"):
+            return self.response(200, _get_server_metadata(), cache_control="no-store")
         db_handle = self.db_handle
         if not has_permissions({PERM_VIEW_PRIVATE}):
             return self.response(200, _get_guest_metadata(db_handle))

@@ -8,7 +8,7 @@ import os
 from functools import wraps
 from typing import Callable, Collection
 
-from flask import Response, g, request
+from flask import Response, current_app, g, request
 from flask_caching import Cache
 from gramps.gen.errors import HandleError
 
@@ -112,6 +112,9 @@ def make_cache_key_request(*args, **kwargs):
         raise ValueError("Database last change timestamp is None")
 
     cache_key = tree_id + str(db_timestamp) + request.path + arg_hash + permission_hash
+    if g.get("member_reader"):
+        # A cached editor list must never bypass a relative's cap.
+        cache_key += f":member:{current_app.config['MEMBER_LIST_CAP']}"
     # reused for the ETag by request_cache_decorator
     g.request_cache_key = cache_key
 

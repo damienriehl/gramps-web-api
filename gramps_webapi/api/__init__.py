@@ -87,6 +87,12 @@ from .resources.importers import (
 )
 from .resources.living import LivingDatesResource, LivingResource
 from .resources.media import MediaObjectResource, MediaObjectsResource
+from .resources.member_reading import (
+    MemberReadingDecisionResource,
+    MemberReadingResource,
+    MemberReadingSelfResource,
+    MemberReadingStepsResource,
+)
 from .resources.merge import (
     MergeCitationResource,
     MergeEventResource,
@@ -894,6 +900,27 @@ register_endpt(
 register_endpt(UsersResource, "/users/", "users", tags=["Users"])
 register_endpt(UserResource, "/users/<string:user_name>/", "user", tags=["Users"])
 register_endpt(GuestReadingResource, "/guest-reading/", "guest_reading", tags=["Users"])
+register_endpt(
+    MemberReadingResource, "/users/reading/states/", "member_reading", tags=["Users"]
+)
+register_endpt(
+    MemberReadingStepsResource,
+    "/users/reading/steps/",
+    "member_reading_steps",
+    tags=["Users"],
+)
+register_endpt(
+    MemberReadingSelfResource,
+    "/users/-/reading/",
+    "member_reading_self",
+    tags=["Users"],
+)
+register_endpt(
+    MemberReadingDecisionResource,
+    "/users/<string:user_id>/reading/",
+    "member_reading_decision",
+    tags=["Users"],
+)
 register_endpt(
     UserPushSubscriptionsResource,
     "/users/-/push-subscriptions/",
