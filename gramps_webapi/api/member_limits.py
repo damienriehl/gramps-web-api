@@ -45,13 +45,13 @@ PAUSED = (
     "If you need the site sooner, please contact a family admin."
 )
 DEFAULTS = {
-    "records": "200,600,2000",
+    "records": "240,1250,2000",
     "chart": "3000,9000,30000",
     "images": "6000,20000,60000",
     "originals": "400,1500,5000",
 }
 STEPS = {
-    "records": (50, 100, 200, 400, 600, 1000, 2000),
+    "records": (50, 100, 180, 240, 600, 1000, 1250, 2000),
     "chart": (500, 1000, 3000, 9000, 15000, 30000),
     "images": (500, 1000, 3000, 6000, 20000, 30000, 60000),
     "originals": (50, 100, 200, 400, 1500, 2500, 5000),
@@ -68,6 +68,59 @@ LIGHT_FIELDS = {
     "api.events": ("date,handle,place,type", "gramps_id,handle,date,type,place"),
     "api.sources": ("handle,title",),
     "api.tags": ("handle,name",),
+}
+LIST_PARAMS = {
+    "keys",
+    "jwt",
+    "sort",
+    "page",
+    "pagesize",
+    "handles",
+    "rules",
+    "filter",
+    "dates",
+    "gramps_id",
+    "locale",
+    "strip",
+}
+SUMMARY_PARAMS = LIST_PARAMS | {"extend", "profile", "precision"}
+# The site's list pages request these fields, extensions and profiles.
+SUMMARY_FIELDS = {
+    "api.people": (
+        "gramps_id,profile,change,handle,private,extended",
+        "tag_list",
+        "self,age",
+    ),
+    "api.families": (
+        "gramps_id,profile,change,handle,private,extended",
+        "tag_list",
+        "self",
+    ),
+    "api.events": (
+        "gramps_id,profile,description,change,handle,private,extended",
+        "tag_list",
+        "participants",
+    ),
+    "api.places": (
+        "gramps_id,name,place_type,change,handle,private,extended",
+        "tag_list",
+        None,
+    ),
+    "api.sources": (
+        "gramps_id,title,author,pubinfo,change,handle,private,extended",
+        "tag_list",
+        None,
+    ),
+    "api.repositories": (
+        "gramps_id,name,type,change,handle,private,extended",
+        "tag_list",
+        None,
+    ),
+    "api.citations": (
+        "gramps_id,extended,page,change,handle,private",
+        "source_handle,tag_list",
+        None,
+    ),
 }
 LISTS = {
     "api.people",
@@ -122,12 +175,13 @@ for kind, names in {
         exporter-file-result report-file report-file-result backup
     """,
     "chart": "relation-paths",
+    "overview": "person-timeline family-timeline",
     "records": """
         person people people-query family families families-query event events
         events-query place places places-query places-coordinates source sources
         sources-query citation citations citations-query repository repositories
         repositories-query note notes notes-query tag tags tags-query
-        search search_suggestions search_index person-timeline family-timeline
+        search search_suggestions search_index
         timeline-people timeline-families relation relations event-span living
         living-dates person-dna-matches person-ydna dna-match-parser facts
         anniversaries_ics chat tasks task transactions transactions_history
@@ -203,37 +257,44 @@ def relative(account: str, permissions: set[str]) -> bool:
     )
 
 
+def _projection(params: set[str]) -> set[str]:
+    """Only accept known parameters supplied once each."""
+    args = request.args
+    if args.keys() - params or any(len(values) != 1 for _, values in args.lists()):
+        return set()
+    return set(args.get("keys", "").split(","))
+
+
 def _light() -> bool:
     if request.endpoint == "api.places-coordinates":
         return True
-    if request.endpoint not in LISTS or len(request.args.getlist("keys")) != 1:
+    if request.endpoint not in LISTS:
         return False
-    if request.args.keys() - {
-        "keys",
-        "jwt",
-        "sort",
-        "page",
-        "pagesize",
-        "handles",
-        "rules",
-        "filter",
-        "dates",
-        "gramps_id",
-        "locale",
-        "strip",
-    }:
-        return False
-    fields = set(request.args["keys"].split(","))
+    fields = _projection(LIST_PARAMS)
     return fields == {"handle"} or any(
         fields == set(projection.split(","))
         for projection in LIGHT_FIELDS.get(request.endpoint, ())
     )
 
 
+def _summary() -> bool:
+    if request.endpoint not in SUMMARY_FIELDS:
+        return False
+    keys, extend, profile = SUMMARY_FIELDS[request.endpoint]
+    return (
+        request.args.get("extend") == extend
+        and request.args.get("profile") == profile
+        and _projection(SUMMARY_PARAMS) == set(keys.split(","))
+    )
+
+
 def _kind() -> str:
+    """Distinguish capped overviews from uncapped charts before charging."""
     kind = ROUTES.get(request.endpoint, "records")
     if _light():
         return "light"
+    if _summary():
+        return "overview"
     if (
         request.endpoint == "api.people"
         and not {"handles", "gramps_id"} & request.args.keys()
@@ -249,7 +310,7 @@ def _kind() -> str:
 
 
 def list_cap() -> int | None:
-    """The page size for a full list, including a request with no page."""
+    """Cap full lists and overviews even when the request omits a page."""
     if g.get("member_reader") and _kind() not in ("light", "chart"):
         return current_app.config["MEMBER_LIST_CAP"]
     return None
@@ -509,6 +570,8 @@ def _amount(response: Response, kind: str) -> int:
     if isinstance(data, list):
         if kind == "light":
             return list_units(len(data), 50)
+        if request.endpoint == "api.search":
+            return list_units(len(data), 4)
         if request.endpoint == "api.facts":
             return sum(len(item["objects"]) for item in data)
         if request.endpoint == "api.relation-paths":
@@ -585,10 +648,7 @@ def _measure(response: Response) -> Response:
         try:
             kind = _kind()
             amount = _amount(response, kind)
-            g.member_charge = (
-                ROUTES[request.endpoint] if kind == "light" else kind,
-                amount,
-            )
+            g.member_charge = ("chart" if kind in ("light", "overview") else kind, amount)
         except Exception:  # pylint: disable=broad-except
             _LOG.warning("Member reading measurement unavailable", exc_info=True)
     return response

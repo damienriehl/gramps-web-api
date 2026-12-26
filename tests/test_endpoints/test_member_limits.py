@@ -101,6 +101,13 @@ def fresh(site):
     limiter.storage.reset()
 
 
+def test_record_defaults(site):
+    limits = site.app.config["MEMBER_READING_LIMITS"]["records"]
+    assert limits == ((240, 1250, 2000), (120, 625, 1000))
+    steps = site("/users/reading/steps/", "owner").json["records"]
+    assert sorted(map(int, steps)) == [50, 100, 180, 240, 600, 1000, 1250, 2000]
+
+
 def test_walker(site):
     received = 0
     for handle in site.handles[: SIZE // 10]:
@@ -108,7 +115,7 @@ def test_walker(site):
         if answer.status_code != 200:
             break
         received += 1
-    assert received == 200
+    assert received == 240
     assert answer.status_code == 403
     assert answer.json["error"]["type"] == "member_paused"
     assert answer.headers["Cache-Control"] == "no-store"
@@ -250,6 +257,7 @@ def test_cap(site):
     assert len(other.json) == 100
     assert other.json[0]["handle"] != answer.json[0]["handle"]
     assert int(other.headers["X-Total-Count"]) == SIZE
+    assert len(site("/people/?page=3&pagesize=40").json) == 40
     assert site("/people/").status_code == 403
     assert len(site("/people/", "editor").json) == SIZE
 
@@ -282,7 +290,131 @@ def test_light(site, keys):
     assert len(site(path).json) == SIZE
     assert len(site(path + "&profile=self").json) == 100
     assert len(site(path + "&extend=all&pagesize=50&page=1").json) == 50
-    assert site(path).status_code == 403
+    assert len(site(path).json) == SIZE
+    assert limiter.storage.get(f"member-reading:{site.ids['member']}:chart:day") == 100
+    records = f"member-reading:{site.ids['member']}:records:day"
+    assert limiter.storage.get(records) == 150
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/families/?keys=handle,father_handle,mother_handle,child_ref_list,event_ref_list",
+        "/families/?keys=handle,father_handle,mother_handle,child_ref_list",
+        "/events/?keys=date,handle,place,type",
+        "/events/?keys=gramps_id,handle,date,type,place",
+        "/tags/?keys=handle,name",
+        "/media/?keys=handle",
+        "/places/coordinates/",
+    ],
+)
+def test_light_helpers(site, path):
+    from flask import g
+    from gramps_webapi.api import member_limits
+
+    with site.app.test_request_context("/api" + path):
+        g.member_reader = site.ids["member"]
+        assert member_limits.list_cap() is None
+        member_limits._measure(site.app.json.response([{}] * 51))
+        assert g.member_charge == ("chart", 2)
+
+
+# GrampsjsViewObjectsBase adds the initial page, size and sort to each _fetchUrl.
+SUMMARIES = [
+    "/people/?locale=en&profile=self,age&precision=1&keys=gramps_id,profile,change,handle,private,extended&extend=tag_list",
+    "/families/?locale=en&profile=self&keys=gramps_id,profile,change,handle,private,extended&extend=tag_list",
+    "/events/?locale=en&profile=participants&keys=gramps_id,profile,description,change,handle,private,extended&extend=tag_list",
+    "/places/?keys=gramps_id,name,place_type,change,handle,private,extended&extend=tag_list",
+    "/sources/?keys=gramps_id,title,author,pubinfo,change,handle,private,extended&extend=tag_list",
+    "/repositories/?keys=gramps_id,name,type,change,handle,private,extended&extend=tag_list",
+    "/citations/?extend=source_handle,tag_list&keys=gramps_id,extended,page,change,handle,private",
+]
+
+
+@pytest.mark.parametrize("path", SUMMARIES)
+def test_summary(site, path):
+    answer = site(path + "&page=1&pagesize=24&sort=-change")
+    assert answer.status_code == 200
+    assert 0 < len(answer.json) <= 24
+    chart = f"member-reading:{site.ids['member']}:chart:day"
+    assert limiter.storage.get(chart) == len(answer.json)
+    assert not limiter.storage.get(f"member-reading:{site.ids['member']}:records:day")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        SUMMARIES[0] + "&keys=handle",
+        SUMMARIES[0] + "&page=1&page=2",
+        SUMMARIES[0] + "&profile=all",
+        SUMMARIES[0] + "&extend=all",
+        SUMMARIES[0] + "&precision=2",
+        SUMMARIES[0] + "&backlinks=true",
+        SUMMARIES[0] + "&soundex=true",
+        SUMMARIES[0] + "&formats=all",
+        SUMMARIES[0] + "&format_options=all",
+        SUMMARIES[0] + "&Keys=handle",
+        SUMMARIES[0].replace("handle", "Handle"),
+        SUMMARIES[0].replace("self,age", "age,self"),
+        SUMMARIES[0].replace("self,age", "all"),
+        SUMMARIES[0].replace("self,age", "Self,age"),
+        SUMMARIES[0].replace("tag_list", "all"),
+        SUMMARIES[0].replace("tag_list", "TAG_LIST"),
+        SUMMARIES[0].replace("extended", "extended,note_list"),
+        SUMMARIES[0].replace(",private", ""),
+        SUMMARIES[0].replace("&profile=self,age", ""),
+        SUMMARIES[0].replace("&extend=tag_list", ""),
+        SUMMARIES[3] + "&profile=self",
+        SUMMARIES[6].replace("source_handle,tag_list", "tag_list,source_handle"),
+        "/people/?keys=handle&keys=handle,note_list",
+        "/people/?keys=handle&profile=all",
+        "/people/?keys=handle&backlinks=true",
+        "/people/?keys=handle&soundex=true",
+        "/people/?keys=handle&formats=all",
+        "/people/?keys=handle&sort=name&sort=change",
+        "/notes/?keys=gramps_id,type,text,change,handle,private,extended&extend=tag_list",
+        "/media/?locale=en&profile=self&keys=gramps_id,mime,desc,change,handle,private,checksum,profile,extended&extend=tag_list",
+    ],
+)
+def test_full_projections(site, path):
+    from flask import g
+    from gramps_webapi.api import member_limits
+
+    with site.app.test_request_context("/api" + path):
+        g.member_reader = site.ids["member"]
+        assert member_limits.list_cap() == 100
+        member_limits._measure(site.app.json.response([{}, {}]))
+        kind = "images" if path.startswith("/media/") else "records"
+        assert g.member_charge == (kind, 2)
+
+
+def test_filtered_summary_and_light(site, monkeypatch):
+    from gramps_webapi.api.resources import base
+
+    monkeypatch.setattr(base, "apply_filter", lambda *args: args[3][:1001])
+    rules = '&rules={"rules":[{"name":"DegreesOfSeparation","values":["I0001",3]}]}'
+    path = SUMMARIES[0].replace("gramps_id,profile", "profile,gramps_id") + rules
+    assert len(site(path).json) == 100
+    assert len(site(path + "&page=2&pagesize=900").json) == 100
+    assert len(site("/people/?keys=handle" + rules).json) == 1001
+    assert limiter.storage.get(f"member-reading:{site.ids['member']}:chart:day") == 221
+
+
+@pytest.mark.parametrize(
+    "path,kind",
+    [
+        ("/people/GNUJQCL9MD64AM56OH/timeline", "chart"),
+        ("/families/9OUJQCBOHW9UEK9CNV/timeline", "chart"),
+        ("/timelines/people/", "records"),
+        ("/timelines/families/", "records"),
+    ],
+)
+def test_timeline_price(site, path, kind):
+    site.app = site.start(MEMBER_EXTREME_IMAGES="2,100,1000")
+    answer = site(path + "?page=1&pagesize=900")
+    assert answer.status_code == 200
+    assert len(answer.json) == 1
+    assert limiter.storage.get(f"member-reading:{site.ids['member']}:{kind}:day") == 1
 
 
 def test_query(site):
@@ -313,7 +445,8 @@ def test_chart(site, monkeypatch):
     assert len(site(path, "editor").json) == 1001
 
 
-def test_search(site, monkeypatch):
+@pytest.fixture
+def search_index(site, monkeypatch):
     from gramps_webapi.api.resources import search
 
     class Index:
@@ -327,9 +460,32 @@ def test_search(site, monkeypatch):
             ]
 
     monkeypatch.setattr(search, "get_search_indexer", lambda tree: Index())
-    answer = site("/search/?query=Sample&pagesize=900")
-    assert len(answer.json) == 100
+
+
+@pytest.mark.parametrize(
+    "size,hits,units", [(1, 1, 1), (4, 4, 1), (5, 5, 2), (900, 100, 25)]
+)
+def test_search(site, search_index, size, hits, units):
+    answer = site(f"/search/?query=Sample&pagesize={size}")
+    assert len(answer.json) == hits
     assert int(answer.headers["X-Total-Count"]) == SIZE
+    records = f"member-reading:{site.ids['member']}:records:day"
+    assert limiter.storage.get(records) == units
+
+
+def test_eager_reader(site, search_index):
+    site.app = site.start(MEMBER_LIMIT_MODE="full")
+    for page in range(1, 5):
+        path = SUMMARIES[0] + f"&page={page}&pagesize=24&sort=-change"
+        assert len(site(path).json) == 24
+    for handle in site.handles[:40]:
+        assert site(f"/people/{handle}").status_code == 200
+    for number in range(15):
+        assert len(site(f"/search/?query=Sample{number}&page=1&pagesize=20").json) == 20
+    prefix = f"member-reading:{site.ids['member']}"
+    assert limiter.storage.get(f"{prefix}:records:day") == 115
+    assert limiter.storage.get(f"{prefix}:chart:day") == 96
+    assert site("/users/-/reading/").json["state"] == "open"
 
 
 def decision(site, state, name="member", by="owner", **kwargs):
@@ -443,9 +599,10 @@ def test_pause_amount_and_reset(site):
     path = "/people/?page=1&pagesize=100"
     assert site(path).status_code == 200
     assert site(path).status_code == 200
+    assert site("/people/?page=1&pagesize=40").status_code == 200
     assert site(f"/people/{site.handles[0]}").status_code == 403
     row = states(site)["states"][0]
-    assert row["amount"] == 200
+    assert row["amount"] == 240
     assert row["kind"] == "records"
     assert row["breaks"] == 0
     assert site.handles[0] not in str(row)
@@ -554,6 +711,7 @@ def test_filtered_list_and_chart_disguise(site, monkeypatch):
     assert len(answer.json) == 100
     assert int(answer.headers["X-Total-Count"]) == 120
     assert len(site(path + "&page=2&pagesize=100").json) == 20
+    assert len(site(path).json) == 100
     handles = ",".join(site.handles[:110])
     url = (
         '/people/?rules={"rules":[{"name":"DegreesOfSeparation","values":["I0001",3]}]}'
@@ -613,6 +771,7 @@ def test_page_starts_break(site, monkeypatch):
     for page in range(1, 4):
         path = f"/people/?page={page}&pagesize=100"
         assert len(site(path).json) == 100
+        assert len(site("/people/?page=1&pagesize=20").json) == 20
         blocked = site(path)
         assert blocked.status_code == 429
         now += int(blocked.headers["Retry-After"]) + 1
@@ -633,7 +792,7 @@ def test_source_titles(site):
     answer = site(path)
     assert len(answer.json) > 100
     assert (
-        limiter.storage.get(f"member-reading:{site.ids['member']}:records:day")
+        limiter.storage.get(f"member-reading:{site.ids['member']}:chart:day")
         == (len(answer.json) + 49) // 50
     )
     assert len(site(path + "&extend=all").json) == 100
@@ -848,23 +1007,26 @@ def test_delivered_steps(site, monkeypatch):
     path = "/people/?page=1&pagesize=100"
     url = "/users/reading/steps/"
     before = site(url, "owner").json["records"]
-    assert [site(path).status_code for _ in range(3)] == [200, 200, 403]
+    assert [site(path).status_code for _ in range(2)] == [200, 200]
+    assert site("/people/?page=1&pagesize=40").status_code == 200
+    assert site(path).status_code == 403
     after = site(url, "owner").json["records"]
-    assert after["200"] == before["200"]
+    assert after["240"] == before["240"]
+    assert after["180"] == before["180"] + 1
     assert after["50"] == before["50"] + 1
     assert after["100"] == before["100"] + 1
     now += 300
     assert decision(site, "open").status_code == 200
     assert not any(":delivered:" in key for key in limiter.storage.storage)
     marker = f"member-reading:{site.ids['member']}:crossed:records"
-    assert limiter.storage.get(marker) == 100
+    assert limiter.storage.get(marker) == 180
     assert decision(site, "open").status_code == 200
     assert site(path).status_code == 200
     reopened = site(url, "owner").json["records"]
     assert reopened["50"] == after["50"]
-    assert reopened["200"] == after["200"] + 1
+    assert reopened["240"] == after["240"] + 1
     assert decision(site, "open").status_code == 200
-    assert limiter.storage.get(marker) == 200
+    assert limiter.storage.get(marker) == 240
     now += 86401 - 300
     assert not limiter.storage.get(marker)
     assert site(path).status_code == 200

@@ -3930,7 +3930,15 @@ class MemberReadingStepsSchema(_Base):
         allow_none=True,
         metadata={"description": "First UTC day of measurement, if started."},
     )
-    records = fields.Dict(metadata={"description": "Full record thresholds."})
-    chart = fields.Dict(metadata={"description": "Chart record thresholds."})
+    records = fields.Dict(
+        metadata={
+            "description": "Record thresholds, including one unit per four search hits, rounded up."
+        }
+    )
+    chart = fields.Dict(
+        metadata={
+            "description": "Thresholds for charts, light lists, summary lists and individual person or family timelines."
+        }
+    )
     images = fields.Dict(metadata={"description": "Picture thresholds."})
     originals = fields.Dict(metadata={"description": "Original file thresholds."})
