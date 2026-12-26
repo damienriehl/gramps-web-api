@@ -17,7 +17,11 @@
 #
 
 
-"""Durable reading decisions, separate from the user database and the totals."""
+"""Store reading decisions by account, anonymous step totals and the first day.
+
+The state file never stores pages, record identifiers, addresses, reading
+amounts, or the account or date of a step crossing.
+"""
 
 from __future__ import annotations
 
@@ -26,6 +30,7 @@ import os
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Callable, Iterator, NamedTuple
@@ -34,7 +39,7 @@ from flask import Flask, current_app
 from sqlalchemy.engine import make_url
 
 _LOG = logging.getLogger(__name__)
-_VERSION = 1
+_VERSION = 2
 _LOCAL_LOCK = Lock()
 
 
@@ -83,22 +88,44 @@ def init_state(app: Flask, clear: Callable[[str], None] | None = None) -> None:
         app.extensions["member_reading_path"] = None
         return
     try:
-        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
-        path.chmod(0o600)
+        if not path.exists():
+            os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
         with closing(_connect(path)) as db, db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1, _VERSION):
+                raise sqlite3.DatabaseError("Unsupported reading state version")
+            # A version number alone does not identify our schema. Check it
+            # before changing permissions or switching an existing WAL file.
+            if version:
+                db.execute(
+                    "SELECT account, state, kind, since, until, decided FROM reading LIMIT 0"
+                )
+            if version == _VERSION:
+                db.execute("SELECT kind, step, total FROM steps LIMIT 0")
+                db.execute("SELECT first_day FROM measuring LIMIT 0")
+            path.chmod(0o600)
             db.execute("PRAGMA journal_mode=DELETE")
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
-                db.execute(
-                    """CREATE TABLE reading (
+                db.execute("""CREATE TABLE reading (
                         account TEXT PRIMARY KEY, state TEXT NOT NULL,
                         kind TEXT, since INTEGER, until INTEGER, decided INTEGER
-                    )"""
-                )
+                    )""")
+            if version in (0, 1):
+                db.execute("""CREATE TABLE steps (
+                        kind TEXT NOT NULL, step INTEGER NOT NULL, total INTEGER NOT NULL,
+                        PRIMARY KEY (kind, step)
+                    )""")
+                db.execute("CREATE TABLE measuring (first_day TEXT NOT NULL)")
                 db.execute(f"PRAGMA user_version={_VERSION}")
             elif version != _VERSION:
                 raise sqlite3.DatabaseError("Unsupported reading state version")
+            if not off:
+                db.execute(
+                    "INSERT INTO measuring SELECT ? WHERE NOT EXISTS (SELECT 1 FROM measuring)",
+                    (datetime.now(timezone.utc).date().isoformat(),),
+                )
             if off:
                 if clear is not None:
                     for (account,) in db.execute(
@@ -110,10 +137,8 @@ def init_state(app: Flask, clear: Callable[[str], None] | None = None) -> None:
                             _LOG.warning(
                                 "Unable to clear reading totals", exc_info=True
                             )
-                db.execute(
-                    """UPDATE reading SET state='open', kind=NULL, since=NULL,
-                    until=NULL WHERE state != 'open'"""
-                )
+                db.execute("""UPDATE reading SET state='open', kind=NULL, since=NULL,
+                    until=NULL WHERE state != 'open'""")
     except (OSError, sqlite3.Error):
         _LOG.warning("Member reading state is unavailable", exc_info=True)
         app.extensions["member_reading_failed"] = True
@@ -146,6 +171,21 @@ def read(db: sqlite3.Connection | None, account: str) -> State:
         "SELECT state, kind, since, until, decided FROM reading WHERE account=?",
         (account,),
     ).fetchone()
+    return _state(row)
+
+
+def read_many(db: sqlite3.Connection | None, accounts: list[str]) -> dict[str, State]:
+    if db is None or not accounts:
+        return {}
+    placeholders = ",".join("?" for _ in accounts)
+    rows = db.execute(
+        f"SELECT account, state, kind, since, until, decided FROM reading WHERE account IN ({placeholders})",
+        accounts,
+    )
+    return {account: _state(row) for account, *row in rows}
+
+
+def _state(row) -> State:
     if not row:
         return State()
     state = State(*row)
@@ -165,3 +205,24 @@ def save(db: sqlite3.Connection | None, account: str, state: State) -> None:
             (account, *state),
         )
 
+
+def raise_steps(db: sqlite3.Connection, kind: str, crossed: list[int]) -> None:
+    db.executemany(
+        """INSERT INTO steps(kind, step, total) VALUES (?, ?, 1)
+        ON CONFLICT(kind, step) DO UPDATE SET total=total+1""",
+        ((kind, step) for step in crossed),
+    )
+
+
+def steps(db: sqlite3.Connection | None, thresholds: dict) -> dict:
+    result: dict = {
+        kind: dict.fromkeys(values, 0) for kind, values in thresholds.items()
+    }
+    result["first_day"] = None
+    if db is not None:
+        row = db.execute("SELECT first_day FROM measuring").fetchone()
+        if row:
+            result["first_day"] = row[0]
+        for kind, step, total in db.execute("SELECT kind, step, total FROM steps"):
+            result[kind][step] = total
+    return result

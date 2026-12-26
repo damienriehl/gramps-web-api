@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 from gramps.gen.db import DbTxn
 from gramps.gen.db.utils import open_database
-from gramps.gen.lib import Person, Surname
+from gramps.gen.lib import Person, Source, Surname
 
 from gramps_webapi.api.ratelimiter import limiter, limiter_per_tree, limiter_per_user
 from gramps_webapi.app import create_app
@@ -34,6 +34,10 @@ def site(tmp_path_factory):
             person.get_primary_name().add_surname(surname)
             db.add_person(person, trans)
             handles.append(person.handle)
+        for number in range(101):
+            source = Source()
+            source.set_title(f"Source {number}")
+            db.add_source(source, trans)
     db.close()
     root = tmp_path_factory.mktemp("reading")
     config = {
@@ -70,10 +74,12 @@ def site(tmp_path_factory):
         tokens[name] = answer.json["access_token"]
 
     def call(path, name="member", method="GET", **kwargs):
+        headers = {"Authorization": f"Bearer {tokens[name]}"}
+        headers.update(kwargs.pop("headers", {}))
         return call.app.test_client().open(
             f"/api{path}",
             method=method,
-            headers={"Authorization": f"Bearer {tokens[name]}"},
+            headers=headers,
             **kwargs,
         )
 
@@ -112,9 +118,16 @@ def test_walker(site):
     assert site("/metadata/").status_code == 200
     assert "researcher" not in site("/metadata/").json
     assert site("/metadata/?surnames=true").status_code == 403
-    assert site.app.test_client().post(
-        "/api/token/", json={"username": "member", "password": PASSWORD}
-    ).status_code == 200
+    assert answer.json["error"]["message"].endswith(
+        "Nothing is lost. If you need the site sooner, please contact a family admin."
+    )
+    assert site("/metadata/?surnames=false").json == site("/metadata/").json
+    assert (
+        site.app.test_client()
+        .post("/api/token/", json={"username": "member", "password": PASSWORD})
+        .status_code
+        == 200
+    )
     limiter.storage.reset()
     site.app = site.start()
     assert site("/people/").status_code == 403
@@ -149,9 +162,12 @@ def test_unknown_mode(site):
 
 
 def test_routes_have_a_decision(site):
-    from gramps_webapi.api.member_limits import ROUTES
+    from gramps_webapi.api.member_limits import ROUTES, WRITES
 
     assert {r.endpoint for r in site.app.url_map.iter_rules()} == set(ROUTES)
+    assert WRITES <= ROUTES.keys()
+    assert "api.chat" not in WRITES
+    assert not any(endpoint.endswith("-query") for endpoint in WRITES)
 
 
 def test_breaks(site, monkeypatch):
@@ -167,6 +183,7 @@ def test_breaks(site, monkeypatch):
     path = f"/people/{site.handles[0]}"
     for _ in range(3):
         assert site(path).status_code == 200
+        assert site(path).status_code == 200
         answer = site(path)
         assert answer.status_code == 429
         assert answer.json["error"]["type"] == "member_break"
@@ -175,6 +192,7 @@ def test_breaks(site, monkeypatch):
         now += 300
         assert site(path).headers["Retry-After"] == "300"
         now += 301
+    assert site(path).status_code == 200
     assert site(path).status_code == 200
     assert site(path).json["error"]["type"] == "member_paused"
 
@@ -204,11 +222,12 @@ def test_steps_and_privacy(site):
     assert site(path).status_code == 200
     assert site(f"/people/{site.handles[0]}").status_code == 200
     with site.app.app_context():
-        assert steps()["records"][100] == 1
+        assert steps()["records"][100] >= 1
+    assert site("/people/?gramps_id=I0000").status_code in (200, 404)
     keys = [key for key in limiter.storage.storage if "member-reading" in key]
+    assert all("I0000" not in key for key in keys)
     assert all(site.handles[0] not in key and "127.0.0.1" not in key for key in keys)
     assert all(site.ids["member"] not in k for k in keys if "step" in k)
-    assert site("/people/?gramps_id=I0000").status_code in (200, 404)
 
 
 def test_off(site):
@@ -236,9 +255,12 @@ def test_handles_and_small_limit(site):
     answer = site(path)
     assert len(answer.json) == 6
     assert int(answer.headers["X-Total-Count"]) == 103
-    assert site(path + "&page=2&pagesize=1000").json == site(
-        f"/people/?handles={','.join(site.handles[6:12])}&keys=handle,note_list"
-    ).json
+    assert (
+        site(path + "&page=2&pagesize=1000").json
+        == site(
+            f"/people/?handles={','.join(site.handles[6:12])}&keys=handle,note_list"
+        ).json
+    )
 
 
 @pytest.mark.parametrize(
@@ -371,8 +393,15 @@ def test_pause_amount_and_reset(site):
     assert row["kind"] == "records"
     assert row["breaks"] == 0
     assert site.handles[0] not in str(row)
-    assert site("/users/reading/steps/", "owner").json["records"]["100"] == 1
+    assert site("/users/reading/steps/", "owner").json["records"]["100"] >= 1
+    amounts = [
+        key
+        for key in limiter.storage.storage
+        if "member-reading" in key and ":amount:" in key
+    ]
+    assert len(amounts) == 1
     assert decision(site, "open").status_code == 200
+    assert amounts[0] not in limiter.storage.storage
     assert states(site)["states"][0]["amount"] is None
     assert site(path).status_code == 200
     assert decision(site, "closed").status_code == 200
@@ -427,9 +456,21 @@ def test_picture_revalidation(site, monkeypatch):
     path = "/media/example/thumbnail/20"
     answer = site(path)
     assert answer.status_code == 200
+    from gramps_webapi.api import reading_state
+
+    connect = reading_state._connect
+    statements = []
+
+    def trace(path):
+        db = connect(path)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(reading_state, "_connect", trace)
     for _ in range(3):
         headers = {"HTTP_IF_NONE_MATCH": answer.headers["ETag"]}
         assert site(path, environ_base=headers).status_code == 304
+    assert not any(sql.startswith("BEGIN") for sql in statements)
     assert site(path).status_code == 200
     assert site(path).status_code == 403
 
@@ -469,3 +510,430 @@ def test_two_apps_share_decisions(site):
     assert decision(site, "open").status_code == 200
     assert site(path).status_code == 200
 
+
+@pytest.mark.parametrize("mode,expected", [("full", 429), ("extreme", 403)])
+def test_saved_note(site, monkeypatch, mode, expected):
+    from gramps_webapi.api.resources import base
+
+    monkeypatch.setattr(base, "run_task", lambda *args, **kwargs: None)
+    site.app = site.start(
+        MEMBER_LIMIT_MODE=mode,
+        MEMBER_EXTREME_RECORDS="2,10,20",
+        MEMBER_BREAK_RECORDS="1,5,10",
+    )
+    path = f"/people/{site.handles[0]}"
+    if mode == "extreme":
+        assert site(path, "contributor").status_code == 200
+        assert site(path, "contributor").status_code == 200
+    note = {"_class": "Note", "text": {"_class": "StyledText", "string": "Synthetic"}}
+    before = len(site("/notes/", "editor").json)
+    saved = site("/notes/", "contributor", method="POST", json=note)
+    assert saved.status_code == 201
+    assert len(saved.json) == 1
+    assert site(path, "contributor").status_code == expected
+    assert (
+        site("/notes/", "contributor", method="POST", json=note).status_code == expected
+    )
+    assert len(site("/notes/", "editor").json) == before + 1
+
+
+def test_chat_is_read(site, monkeypatch):
+    site.app = site.start(MEMBER_EXTREME_RECORDS="2,4,8")
+    monkeypatch.setitem(site.app.view_functions, "api.chat", lambda: ["a", "b", "c"])
+    assert site("/chat/", method="POST", json={}).status_code == 403
+
+
+def test_page_starts_break(site, monkeypatch):
+    import time
+
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    site.app = site.start(MEMBER_LIMIT_MODE="full")
+    for page in range(1, 4):
+        path = f"/people/?page={page}&pagesize=100"
+        assert len(site(path).json) == 100
+        blocked = site(path)
+        assert blocked.status_code == 429
+        now += int(blocked.headers["Retry-After"]) + 1
+
+
+def test_gzip_revalidation(site):
+    path = "/people/?page=1&pagesize=20"
+    headers = {"Accept-Encoding": "gzip"}
+    answer = site(path, headers=headers)
+    assert answer.headers["Content-Encoding"] == "gzip"
+    headers["If-None-Match"] = answer.headers["ETag"]
+    assert site(path, headers=headers).status_code == 304
+    assert limiter.storage.get(f"member-reading:{site.ids['member']}:records:day") == 20
+
+
+def test_source_titles(site):
+    path = "/sources/?keys=handle,title"
+    answer = site(path)
+    assert len(answer.json) > 100
+    assert (
+        limiter.storage.get(f"member-reading:{site.ids['member']}:records:day")
+        == (len(answer.json) + 49) // 50
+    )
+    assert len(site(path + "&extend=all").json) == 100
+
+
+def test_aggregate_prices(site, monkeypatch):
+    from types import SimpleNamespace
+    from gramps_webapi.api.resources import history
+
+    change = {"obj_class": "Person", "obj_handle": site.handles[0], "trans_type": 1}
+    transaction = {
+        "connection": {"user_id": None},
+        "timestamp": 1,
+        "changes": [change] * 201,
+    }
+    undo = SimpleNamespace(
+        get_transactions_state=lambda: (1, 1),
+        get_transactions=lambda **kwargs: ([transaction], 1),
+    )
+    monkeypatch.setattr(history, "get_db_handle", lambda: SimpleNamespace(undodb=undo))
+    monkeypatch.setattr(history, "get_user_dict", lambda ids: {})
+    answer = site("/news/?page=1&pagesize=1")
+    assert answer.status_code == 200
+    assert len(answer.json[0]["changes"]) == 201
+    key = f"member-reading:{site.ids['member']}:records:day"
+    assert limiter.storage.get(key) == 5
+    answer = site("/metadata/?surnames=true")
+    assert answer.status_code == 200
+    assert len(answer.json["surnames"]) > 200
+    assert limiter.storage.get(key) == 5 + (len(answer.json["surnames"]) + 49) // 50
+
+
+def test_history_paging(site, monkeypatch):
+    from gramps_webapi.api.resources import history
+
+    calls = []
+    monkeypatch.setattr(history, "limit_page", calls.append)
+    assert site("/transactions/history/", "editor").status_code == 200
+    assert (
+        site(
+            f"/transactions/history/objects/Person/{site.handles[0]}", "editor"
+        ).status_code
+        == 200
+    )
+    assert not calls
+    assert site("/news/").status_code == 200
+    assert len(calls) == 1
+
+
+def test_filtered_sort(site, monkeypatch):
+    from gramps_webapi.api.resources import base, sort
+
+    matches = site.handles[:120]
+    monkeypatch.setattr(base, "apply_filter", lambda *args: matches)
+    path = '/people/?rules={"rules":[{"name":"HasTag","values":["Sample"]}]}&sort=-change,private&page=2&pagesize=24'
+    expected = site(path, "editor")
+    assert expected.status_code == 200
+    original = sort.get_raw_sort_key_functions
+    seen = set()
+
+    def keys(*args, **kwargs):
+        def change(data):
+            seen.add(data["handle"])
+            return data["change"]
+
+        return {**original(*args, **kwargs), "change": change}
+
+    monkeypatch.setattr(sort, "get_raw_sort_key_functions", keys)
+    answer = site(path)
+    assert answer.json == expected.json
+    assert answer.headers["X-Total-Count"] == "120"
+    assert seen == set(matches)
+
+
+def test_fresh_get_routes(site):
+    from gramps_webapi.api.member_limits import ROUTES
+
+    handles = {}
+    for name in (
+        "people",
+        "families",
+        "places",
+        "events",
+        "sources",
+        "citations",
+        "repositories",
+        "notes",
+        "media",
+        "tags",
+    ):
+        rows = site(f"/{name}/?page=1&pagesize=2", "editor").json
+        handles[name] = [row["handle"] for row in rows]
+    values = {
+        "handle": site.handles[0],
+        "handle1": handles["people"][0],
+        "handle2": handles["people"][1],
+        "size": 20,
+        "x1": 0,
+        "y1": 0,
+        "x2": 50,
+        "y2": 50,
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "datatype": "event_types",
+        "surname": "Sample0",
+        "namespace": "Person",
+        "tree_id": "-",
+        "user_name": "member",
+        "user_id": site.ids["member"],
+        "scope": "anniversaries_ics",
+        "extension": "gramps",
+        "obj_class": "Person",
+        "obj_handle": site.handles[0],
+        "transaction_id": 1,
+        "token_id": 1,
+    }
+    token = site("/users/-/access-tokens/anniversaries_ics/", method="POST").json[
+        "token"
+    ]
+    queries = {
+        "anniversaries_ics": f"?token={token}",
+        "metadata": "?surnames=true",
+        "search": "?query=Sample",
+        "search_suggestions": "?query=Sample",
+        "member_reading": f"?ids={site.ids['member']}",
+    }
+    failures = {}
+    for rule in site.app.url_map.iter_rules():
+        if "GET" not in rule.methods or ROUTES[rule.endpoint] == "free":
+            continue
+        name = rule.endpoint.removeprefix("api.")
+        collection = rule.rule.split("/")[2]
+        params = {arg: values.get(arg, "missing") for arg in rule.arguments}
+        if collection in handles and handles[collection] and "handle" in params:
+            params["handle"] = handles[collection][0]
+        if name == "event-span":
+            params["handle1"], params["handle2"] = handles[collection]
+        path = rule.build(params, append_unknown=False)[1].removeprefix("/api")
+        limiter.storage.reset()
+        # The name-setting resource also advertises GET, but its GET handler
+        # accepts only a surname. The setter has no readable answer.
+        if name == "set-name-group":
+            continue
+        answer = site(path + queries.get(name, ""))
+        assert answer.status_code < 500, (name, answer.status_code)
+        if name in ("anniversaries_ics", "metadata", "news", "people", "sources"):
+            assert answer.status_code == 200, name
+        if name == "anniversaries_ics":
+            assert answer.data.count(b"BEGIN:VEVENT") > 200
+        if answer.status_code == 403 and "member_paused" in answer.text:
+            failures[name] = answer.status_code
+            assert decision(site, "open").status_code == 200
+    assert not failures
+
+
+def test_delivered_steps(site, monkeypatch):
+    import time
+
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    path = "/people/?page=1&pagesize=100"
+    url = "/users/reading/steps/"
+    before = site(url, "owner").json["records"]
+    assert [site(path).status_code for _ in range(3)] == [200, 200, 403]
+    after = site(url, "owner").json["records"]
+    assert after["200"] == before["200"]
+    assert after["50"] == before["50"] + 1
+    assert after["100"] == before["100"] + 1
+    assert decision(site, "open").status_code == 200
+    assert site(path).status_code == 200
+    reopened = site(url, "owner").json["records"]
+    assert reopened["50"] == after["50"]
+    assert reopened["200"] == after["200"] + 1
+    now += 86401
+    assert site(path).status_code == 200
+    assert site(url, "owner").json["records"]["50"] == after["50"] + 1
+
+
+def test_durable_steps(site):
+    import sqlite3
+    from contextlib import closing
+    from datetime import datetime, timezone
+
+    url = "/users/reading/steps/"
+    assert site("/people/").status_code == 200
+    first = site(url, "owner").json
+    assert first["records"]["50"] >= 1
+    limiter.storage.reset()
+    site.app = site.start()
+    assert site(url, "owner").json == first
+    assert first["first_day"] == datetime.now(timezone.utc).date().isoformat()
+    with closing(sqlite3.connect(site.path)) as db:
+        columns = [row[1] for row in db.execute("PRAGMA table_info(steps)")]
+        assert columns == ["kind", "step", "total"]
+        assert (
+            db.execute(
+                "SELECT total FROM steps WHERE kind='records' AND step=50"
+            ).fetchone()[0]
+            == first["records"]["50"]
+        )
+    assert not any(":step:" in key for key in limiter.storage.storage)
+
+
+def test_cache_down(site, monkeypatch):
+    assert decision(site, "paused").status_code == 200
+    before = states(site)["states"][0]
+
+    def unavailable(*args, **kwargs):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(limiter.storage, "get", unavailable)
+    ids = ",".join([site.ids["member"], site.ids["contributor"]])
+    answer = site(f"/users/reading/states/?ids={ids}", "owner")
+    assert answer.status_code == 200
+    paused, opened = answer.json["states"]
+    assert paused == {**before, "breaks": None}
+    assert opened["state"] == "open"
+    assert opened["breaks"] is None
+    assert site("/users/-/reading/").json["state"] == "paused"
+
+
+@pytest.mark.parametrize("version", [2, 999])
+def test_newer_file(site, tmp_path, version):
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "member_reading.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute(f"PRAGMA user_version={version}")
+    path.chmod(0o640)
+    before = path.read_bytes()
+    app = site.start(USER_DB_URI=f"sqlite:///{tmp_path / 'users.sqlite'}")
+    assert app.extensions["member_reading_failed"]
+    assert path.read_bytes() == before
+    assert path.stat().st_mode & 0o777 == 0o640
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_state_privacy():
+    from gramps_webapi.api import reading_state
+
+    assert "account" in reading_state.__doc__
+    assert "never" in reading_state.__doc__
+    assert "crossing" in reading_state.__doc__
+
+
+def test_batch_queries(site, monkeypatch):
+    from sqlalchemy import event
+    from gramps_webapi.api import reading_state
+
+    ids = [site.ids["member"], site.ids["contributor"]] * 25
+    assert decision(site, "closed", "contributor").status_code == 200
+    connect = reading_state._connect
+    queries = []
+
+    def trace(path):
+        db = connect(path)
+        db.set_trace_callback(queries.append)
+        return db
+
+    monkeypatch.setattr(reading_state, "_connect", trace)
+    users = []
+
+    def record(conn, cursor, sql, *args):
+        if "FROM users" in sql:
+            users.append(sql)
+
+    with site.app.app_context():
+        engine = user_db.engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        answer = site(f"/users/reading/states/?ids={','.join(ids)}", "owner")
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert answer.status_code == 200
+    assert [row["user_id"] for row in answer.json["states"]] == ids
+    assert [row["state"] for row in answer.json["states"]] == ["open", "closed"] * 25
+    assert len(users) == 2  # JWT revocation and the batch
+    assert len([sql for sql in queries if sql.startswith("SELECT")]) == 1
+
+
+def test_batch_skips_ineligible(site):
+    from uuid import uuid4
+    from gramps_webapi.auth import delete_user, modify_user
+
+    with site.app.app_context():
+        add_user("removed", PASSWORD, role=1)
+        removed = str(get_guid("removed"))
+        delete_user("removed")
+        add_user("promoted", PASSWORD, role=1)
+        promoted = str(get_guid("promoted"))
+        modify_user("promoted", role=3)
+    try:
+        ids = [
+            str(uuid4()),
+            removed,
+            site.ids["service"],
+            site.ids["editor"],
+            promoted,
+            site.ids["member"],
+        ]
+        answer = site(f"/users/reading/states/?ids={','.join(ids)}", "owner")
+        assert answer.status_code == 200
+        assert [row["user_id"] for row in answer.json["states"]] == [site.ids["member"]]
+    finally:
+        with site.app.app_context():
+            delete_user("promoted")
+
+
+def test_upgrade_preserves_decision(site, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from gramps_webapi.api import reading_state
+
+    path = tmp_path / "member_reading.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TABLE reading (account TEXT PRIMARY KEY, state TEXT NOT NULL, kind TEXT, since INTEGER, until INTEGER, decided INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO reading VALUES (?, 'closed', NULL, 1, NULL, 1)",
+            (site.ids["member"],),
+        )
+        db.execute("PRAGMA user_version=1")
+    app = site.start(USER_DB_URI=f"sqlite:///{tmp_path / 'users.sqlite'}")
+    with app.app_context(), reading_state.connection() as db:
+        assert reading_state.read(db, site.ids["member"]).state == "closed"
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM measuring").fetchone()[0] == 1
+
+
+def test_batch_tree_boundary(site):
+    from gramps_webapi.auth import delete_user
+
+    with site.app.app_context():
+        add_user("elsewhere", PASSWORD, role=1, tree="other-tree")
+        account = get_guid("elsewhere")
+    try:
+        assert site(f"/users/reading/states/?ids={account}", "owner").status_code == 403
+    finally:
+        with site.app.app_context():
+            delete_user("elsewhere")
+
+
+def test_batch_pipeline(site, monkeypatch):
+    from unittest.mock import MagicMock
+    from limits.storage import RedisStorage
+
+    site.app = site.start(MEMBER_LIMIT_MODE="full")
+    cache = MagicMock(spec=RedisStorage)
+    cache.prefixed_key.side_effect = lambda key: f"prefix:{key}"
+    connection = cache.get_connection.return_value
+    pipe = connection.pipeline.return_value.__enter__.return_value
+    pipe.execute.return_value = [b"1", None, 300]
+    monkeypatch.setitem(site.app.extensions, "member_reading_storage", cache)
+    row = states(site)["states"][0]
+    assert row["state"] == "break"
+    assert row["breaks"] == 1
+    assert row["until"] is not None
+    pipe.execute.assert_called_once()
+    cache.get.assert_not_called()

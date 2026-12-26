@@ -30,7 +30,7 @@ from flask import Flask, Response, current_app, g, request
 from flask_jwt_extended import get_jwt, get_jwt_identity, verify_jwt_in_request
 from flask_jwt_extended.exceptions import JWTExtendedException
 from jwt.exceptions import PyJWTError
-from limits.storage import storage_from_string
+from limits.storage import RedisStorage, storage_from_string
 
 from ..auth.const import CLAIM_LIMITED_SCOPE, PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
 from . import reading_state
@@ -41,7 +41,8 @@ from .ratelimiter import limiter
 _LOG = logging.getLogger(__name__)
 PAUSED = (
     "Your account is paused because it read far more than usual. "
-    "A family admin will look at it soon. Nothing is lost."
+    "A family admin will look at it soon. Nothing is lost. "
+    "If you need the site sooner, please contact a family admin."
 )
 DEFAULTS = {
     "records": "200,600,2000",
@@ -65,13 +66,37 @@ LIGHT_FIELDS = {
         "handle,father_handle,mother_handle,child_ref_list",
     ),
     "api.events": ("date,handle,place,type", "gramps_id,handle,date,type,place"),
+    "api.sources": ("handle,title",),
     "api.tags": ("handle,name",),
 }
 LISTS = {
-    "api.people", "api.families", "api.events", "api.places", "api.notes",
-    "api.sources", "api.citations", "api.repositories", "api.media_objects", "api.tags",
+    "api.people",
+    "api.families",
+    "api.events",
+    "api.places",
+    "api.notes",
+    "api.sources",
+    "api.citations",
+    "api.repositories",
+    "api.media_objects",
+    "api.tags",
 }
 CHART_MAX = 1000
+
+# Only these endpoints can change data. Other POSTs, including queries
+# and chat, can still have their answers withheld.
+WRITES = LISTS | {f"api.{name}" for name in """
+        person family event place note source citation repository media_object tag
+        media_file objects transactions delete_objects delete_objects_by_handle
+        edit_objects_by_handle transaction_undo bookmark_edit filters-namespace
+        filter set-name-group metadata_researcher config tree trees disable_tree
+        enable_tree repair_tree migrate_tree tree_config users user change_password
+        user_merge user_access_token user_access_token_list user_access_token_item
+        member_reading_decision importer-file restore-file backups backup backup-restore
+        backup-upload-restore media_archive_upload_zip search_index
+        merge-person merge-family merge-event merge-place merge-citation
+        merge-source merge-repository merge-media merge-note
+    """.split()}
 
 # A new endpoint defaults to a full record. The URL map test requires an
 # explicit decision even for routes that a relative cannot normally use.
@@ -162,7 +187,7 @@ def init_member_limits(app: Flask) -> None:
         else storage_from_string(config.get("RATELIMIT_STORAGE_URI", "memory://"))
     )
     app.before_request(_before)
-    app.after_request(_after)
+    app.after_request(_measure)
 
 
 def storage():
@@ -184,8 +209,18 @@ def _light() -> bool:
     if request.endpoint not in LISTS or len(request.args.getlist("keys")) != 1:
         return False
     if request.args.keys() - {
-        "keys", "jwt", "sort", "page", "pagesize", "handles", "rules", "filter",
-        "dates", "gramps_id", "locale", "strip",
+        "keys",
+        "jwt",
+        "sort",
+        "page",
+        "pagesize",
+        "handles",
+        "rules",
+        "filter",
+        "dates",
+        "gramps_id",
+        "locale",
+        "strip",
     }:
         return False
     fields = set(request.args["keys"].split(","))
@@ -208,8 +243,6 @@ def _kind() -> str:
     if kind != "own":
         return kind
     args = request.view_args or {}
-    if request.endpoint == "api.metadata":
-        return "records" if "surnames" in request.args else "startup"
     if args.get("user_name") == "-" or args.get("tree_id") == "-":
         return "free"
     return "records"
@@ -257,18 +290,9 @@ def _key(account: str, name: str) -> str:
     return f"member-reading:{account}:{name}"
 
 
-def _step_key(kind: str, step: int) -> str:
-    return f"member-reading:step:{kind}:{step}"
-
-
 def steps() -> dict:
-    return {
-        kind: {
-            step: storage().get(_step_key(kind, step)) if mode() != "off" else 0
-            for step in thresholds
-        }
-        for kind, thresholds in STEPS.items()
-    }
+    with reading_state.connection() as db:
+        return reading_state.steps(db, STEPS)
 
 
 def mode() -> str:
@@ -299,32 +323,64 @@ def decide(account: str, choice: str, until: int | None) -> None:
         )
 
 
-def snapshot(db, account: str) -> dict:
-    """The cache may have restarted since the pause was recorded."""
-    state = reading_state.read(db, account)
-    result = {
-        **state._asdict(),
-        "user_id": account,
-        "breaks": 0,
-        "amount": None,
-        "window": None,
-    }
-    if mode() == "off":
+def snapshots(db, accounts: list[str]) -> dict[str, dict]:
+    """Read each durable decision once, even when the cache is unavailable."""
+    states = reading_state.read_many(db, accounts)
+    result = {}
+    keys = []
+    breaks = []
+    for account in accounts:
+        state = states.get(account, reading_state.State())
+        result[account] = {
+            **state._asdict(),
+            "user_id": account,
+            "breaks": 0 if mode() == "off" else None,
+            "amount": None,
+            "window": None,
+        }
+        keys.append(_key(account, "breaks"))
+        if state.state == "paused":
+            keys.extend(_key(account, f"amount:{window}") for window, _ in WINDOWS)
+        elif state.state == "open":
+            keys.append(_key(account, "paused"))
+            if mode() == "full":
+                breaks.append(_key(account, "break"))
+    if mode() == "off" or not accounts:
         return result
-    cache = storage()
-    result["breaks"] = cache.get(_key(account, "breaks"))
-    if state.state == "paused":
-        for window, _ in WINDOWS:
-            amount = cache.get(_key(account, f"amount:{window}"))
-            if amount:
-                result.update(amount=amount, window=window)
-                break
-    elif state.state == "open":
-        blocked = _blocked(account, state)
-        if blocked is not None:
-            result["state"] = "paused" if blocked.status_code == 403 else "break"
-            if blocked.status_code == 429:
-                result["until"] = int(cache.get_expiry(_key(account, "break")))
+    try:
+        cache = storage()
+        if isinstance(cache, RedisStorage):
+            with cache.get_connection(True).pipeline(transaction=False) as pipe:
+                for key in keys:
+                    pipe.get(cache.prefixed_key(key))
+                for key in breaks:
+                    pipe.ttl(cache.prefixed_key(key))
+                values = pipe.execute()
+            counts = {key: int(value or 0) for key, value in zip(keys, values)}
+            ends = {
+                key: int(time.time()) + ttl
+                for key, ttl in zip(breaks, values[len(keys) :])
+                if ttl >= 0
+            }
+        else:
+            counts = {key: cache.get(key) for key in keys}
+            ends = {key: int(cache.get_expiry(key)) for key in breaks if cache.get(key)}
+    except Exception:  # pylint: disable=broad-except
+        _LOG.warning("Member reading cache unavailable", exc_info=True)
+        return result
+    for account, row in result.items():
+        row["breaks"] = counts[_key(account, "breaks")]
+        if row["state"] == "paused":
+            for window, _ in WINDOWS:
+                amount = counts[_key(account, f"amount:{window}")]
+                if amount:
+                    row.update(amount=amount, window=window)
+                    break
+        elif row["state"] == "open":
+            if counts[_key(account, "paused")]:
+                row["state"] = "paused"
+            elif _key(account, "break") in ends:
+                row.update(state="break", until=ends[_key(account, "break")])
     return result
 
 
@@ -347,7 +403,10 @@ def _blocked(account: str, state: reading_state.State) -> Response | None:
 
 
 def _before() -> Response | None:
-    if request.method == "OPTIONS" or request.endpoint == "api.anniversaries_ics":
+    if request.method == "OPTIONS" or request.endpoint in (
+        "api.anniversaries_ics",
+        "api.metadata",
+    ):
         return None
     kind = _kind()
     if kind == "free":
@@ -363,7 +422,16 @@ def _before() -> Response | None:
     return check_reader(get_jwt_identity(), set(claims.get("permissions", [])))
 
 
-def check_reader(account: str, permissions: set[str]) -> Response | None:
+def check_metadata(surnames: bool) -> Response | None:
+    """Use the validated query flag after the protected view authenticates."""
+    return check_reader(
+        get_jwt_identity(), set(get_jwt().get("permissions", [])), startup=not surnames
+    )
+
+
+def check_reader(
+    account: str, permissions: set[str], startup: bool = False
+) -> Response | None:
     """Also used by the calendar, which authenticates with its own token."""
     if current_app.config["MEMBER_LIMIT_MODE"] == "off" or not relative(
         account, permissions
@@ -373,7 +441,7 @@ def check_reader(account: str, permissions: set[str]) -> Response | None:
         with reading_state.connection() as db:
             state = reading_state.read(db, account)
             blocked = _blocked(account, state)
-        if _kind() == "startup":
+        if startup:
             g.member_startup = blocked is not None
             return None
         if blocked is None:
@@ -389,7 +457,8 @@ def _amount(response: Response, kind: str) -> int:
     if request.method == "HEAD" or response.status_code in (204, 304):
         return 0
     if response.mimetype == "text/calendar":
-        return response.get_data().count(b"BEGIN:VEVENT")
+        # An annual feed is indivisible and lists event summaries.
+        return list_units(response.get_data().count(b"BEGIN:VEVENT"), 50)
     if not response.is_json or response.direct_passthrough or response.is_streamed:
         return 1
     data = response.get_json(silent=True)
@@ -400,7 +469,10 @@ def _amount(response: Response, kind: str) -> int:
             return sum(len(item["objects"]) for item in data)
         if request.endpoint == "api.relation-paths":
             return sum(len(item["steps"]) for item in data)
-        if request.endpoint in ("api.news", "api.transactions_history"):
+        if request.endpoint == "api.news":
+            changes = sum(max(1, len(item["changes"])) for item in data)
+            return max(1, list_units(changes, 50))
+        if request.endpoint == "api.transactions_history":
             return sum(max(1, len(item.get("changes", []))) for item in data)
         return len(data)
     if isinstance(data, dict):
@@ -409,7 +481,7 @@ def _amount(response: Response, kind: str) -> int:
         if request.endpoint and request.endpoint.endswith("-query"):
             return len(data["items"])
         if request.endpoint == "api.metadata":
-            return max(1, len(data.get("surnames", [])))
+            return max(1, list_units(len(data.get("surnames", [])), 50))
         if request.endpoint == "api.transaction_history":
             return max(1, len(data.get("changes", [])))
         if request.endpoint == "api.task":
@@ -437,8 +509,6 @@ def _pause(db, account: str, kind: str, total: int, window: str) -> Response:
 
 
 def _charge(db, account: str, kind: str, amount: int) -> Response | None:
-    if not amount:
-        return None
     cache = storage()
     extremes, breaks = current_app.config["MEMBER_READING_LIMITS"][kind]
     full = current_app.config["MEMBER_LIMIT_MODE"] == "full"
@@ -447,10 +517,6 @@ def _charge(db, account: str, kind: str, amount: int) -> Response | None:
     for (window, seconds), extreme, limit in zip(WINDOWS, extremes, breaks):
         key = _key(account, f"{kind}:{window}")
         total = cache.incr(key, seconds, amount=amount)
-        if window == "day":
-            for step in STEPS[kind]:
-                if total - amount <= step < total:
-                    cache.incr(_step_key(kind, step), 28 * DAY)
         if total > extreme and exceeded is None:
             exceeded = total, window
         if full and total >= limit:
@@ -460,31 +526,65 @@ def _charge(db, account: str, kind: str, amount: int) -> Response | None:
     if reached:
         end, total, window = max(reached)
         if cache.incr(_key(account, "breaks"), DAY) >= 4:
-            return _pause(db, account, kind, total, window)
-        wait = max(1, math.ceil(end - time.time()))
-        cache.incr(_key(account, "break"), wait)
-        return _blocked(account, reading_state.State())
+            _pause(db, account, kind, total, window)
+        else:
+            wait = max(1, math.ceil(end - time.time()))
+            cache.incr(_key(account, "break"), wait)
     return None
 
 
-def _after(response: Response) -> Response:
-    account = g.pop("member_reader", None)
-    if not account:
+def _measure(response: Response) -> Response:
+    """Measure the uncompressed answer before Flask-Compress handles validators."""
+    if g.get("member_reader") and 200 <= response.status_code < 300:
+        try:
+            kind = _kind()
+            amount = _amount(response, kind)
+            g.member_charge = (
+                ROUTES[request.endpoint] if kind == "light" else kind,
+                amount,
+            )
+        except Exception:  # pylint: disable=broad-except
+            _LOG.warning("Member reading measurement unavailable", exc_info=True)
+    return response
+
+
+def charge_response(response: Response) -> Response:
+    """Apply the charge only after conditional handling determines delivery."""
+    charge = g.pop("member_charge", None)
+    if not charge or not 200 <= response.status_code < 300:
         return response
+    account = g.pop("member_reader")
+    kind, amount = charge
+    writing = request.endpoint in WRITES and request.method in (
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+    )
     try:
-        kind = _kind()
-        amount = _amount(response, kind) if 200 <= response.status_code < 300 else 0
-        if kind == "light":
-            kind = ROUTES[request.endpoint]
-        with reading_state.connection(write=True) as db:
+        with reading_state.connection(write=bool(amount)) as db:
             state = reading_state.read(db, account)
             blocked = _blocked(account, state)
-            if blocked is None and state.state != "free":
+            if blocked is None and state.state != "free" and amount:
                 blocked = _charge(db, account, kind, amount)
-        if blocked is not None:
+            if (
+                amount
+                and db is not None
+                and state.state != "free"
+                and (blocked is None or writing)
+            ):
+                # Decisions reset enforcement, but leave the delivered day intact.
+                total = storage().incr(
+                    _key(account, f"delivered:{kind}"), DAY, amount=amount
+                )
+                crossed = [
+                    step for step in STEPS[kind] if total - amount <= step < total
+                ]
+                if crossed:
+                    reading_state.raise_steps(db, kind, crossed)
+        if blocked is not None and not writing:
             response.close()
             return blocked
     except Exception:  # pylint: disable=broad-except
         _LOG.warning("Member reading counter unavailable", exc_info=True)
     return response
-

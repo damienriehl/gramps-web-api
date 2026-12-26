@@ -28,7 +28,7 @@ from uuid import UUID
 from flask import Response, abort
 from flask_jwt_extended import get_jwt, get_jwt_identity
 
-from ...auth import get_token_user
+from ...auth import User, get_token_user, user_db
 from ...auth.const import (
     PERMISSIONS,
     PERM_EDIT_OTHER_TREE_USER,
@@ -36,10 +36,11 @@ from ...auth.const import (
     PERM_VIEW_OTHER_TREE_USER,
     PERM_VIEW_OTHER_USER,
 )
+from ...single_tree import get_single_tree_id
 from .. import member_limits, reading_state
 from ..auth import require_permissions
 from ..blueprint import api_blueprint
-from ..util import get_tree_from_jwt, get_tree_id_or_none
+from ..util import get_tree_from_jwt
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
 from .schemas import (
@@ -61,9 +62,9 @@ def _account(user_id: UUID, permission: str) -> str:
     except ValueError:
         abort(404)
     tree = get_tree_from_jwt()
-    if tree is None or tree != get_tree_id_or_none(account):
+    if tree is None or tree != (user.tree or get_single_tree_id()):
         require_permissions([permission])
-    if not member_limits.relative(account, PERMISSIONS[user.role]):
+    if not member_limits.relative(account, PERMISSIONS.get(user.role, set())):
         abort(403)
     return account
 
@@ -76,10 +77,24 @@ class MemberReadingResource(ProtectedResource, GrampsJSONEncoder):
     def get(self, args: dict) -> Response:
         """Get reading states for up to 50 accounts."""
         require_permissions([PERM_VIEW_OTHER_USER])
-        accounts = [_account(uid, PERM_VIEW_OTHER_TREE_USER) for uid in args["ids"]]
+        ids = list(dict.fromkeys(args["ids"]))
+        users = user_db.session.query(User.id, User.role, User.tree).filter(
+            User.id.in_(ids)
+        )
+        tree = get_tree_from_jwt()
+        fallback = get_single_tree_id()
+        accounts = []
+        for uid, role, user_tree in users:
+            account = str(uid)
+            if not member_limits.relative(account, PERMISSIONS.get(role, set())):
+                continue
+            if tree is None or tree != (user_tree or fallback):
+                require_permissions([PERM_VIEW_OTHER_TREE_USER])
+            accounts.append(account)
         try:
             with reading_state.connection() as db:
-                states = [member_limits.snapshot(db, uid) for uid in accounts]
+                rows = member_limits.snapshots(db, accounts)
+                states = [rows[str(uid)] for uid in args["ids"] if str(uid) in rows]
         except Exception:  # pylint: disable=broad-except
             _LOG.warning("Reading states unavailable", exc_info=True)
             abort(503)
@@ -149,10 +164,9 @@ class MemberReadingSelfResource(ProtectedResource, GrampsJSONEncoder):
         ):
             try:
                 with reading_state.connection() as db:
-                    state = member_limits.snapshot(db, account)["state"]
+                    state = member_limits.snapshots(db, [account])[account]["state"]
             except Exception:  # pylint: disable=broad-except
                 _LOG.warning("Reading state unavailable", exc_info=True)
         return self.response(
             200, {"mode": mode, "state": state}, cache_control="no-store"
         )
-

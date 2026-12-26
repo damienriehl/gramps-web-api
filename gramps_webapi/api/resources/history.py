@@ -157,7 +157,6 @@ class TransactionsHistoryResource(ProtectedResource):
     @api_blueprint.arguments(TransactionsHistoryQueryArgs, location="query")
     def get(self, args: Dict) -> Response:
         """Return a list of transactions."""
-        limit_page(args)
         require_permissions(HISTORY_PERMISSIONS)
         db_handle = get_db_handle()
         undodb = db_handle.undodb
@@ -203,9 +202,7 @@ class NewsQueryArgs(Schema):
     """Query arguments for GET /news/."""
 
     page = fields.Integer(load_default=1, validate=validate.Range(min=1))
-    pagesize = fields.Integer(
-        load_default=20, validate=validate.Range(min=1, max=100)
-    )
+    pagesize = fields.Integer(load_default=20, validate=validate.Range(min=1, max=100))
 
 
 class NewsResource(ProtectedResource):
@@ -332,7 +329,6 @@ class ObjectHistoryResource(ProtectedResource):
     @api_blueprint.arguments(ObjectHistoryQueryArgs, location="query")
     def get(self, args: Dict, obj_class: str, obj_handle: str) -> Response:
         """Return the change history of a single object as a flat list of changes."""
-        limit_page(args)
         require_permissions(HISTORY_PERMISSIONS)
         if obj_class not in OBJECT_CLASSES:
             abort_with_message(422, f"Unknown object class: {obj_class}")

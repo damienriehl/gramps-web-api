@@ -3819,6 +3819,7 @@ class VerifyResultSchema(_Base):
         metadata={"description": "Severity level: 'error' or 'warning'."},
     )
 
+
 class MemberReadingArgs(Schema):
     """Account IDs for a batch of reading states."""
 
@@ -3855,9 +3856,7 @@ class MemberReadingSelfSchema(_Base):
     """The caller's current reading access."""
 
     mode = fields.Str(metadata={"description": "Current mode, off, extreme or full."})
-    state = fields.Str(
-        metadata={"description": "Open, break, paused, closed or free."}
-    )
+    state = fields.Str(metadata={"description": "Open, break, paused, closed or free."})
 
 
 class MemberReadingStateSchema(_Base):
@@ -3865,7 +3864,9 @@ class MemberReadingStateSchema(_Base):
 
     user_id = fields.UUID(metadata={"description": "Account UUID."})
     state = fields.Str(metadata={"description": "Current reading state."})
-    kind = fields.Str(allow_none=True, metadata={"description": "Count behind a pause."})
+    kind = fields.Str(
+        allow_none=True, metadata={"description": "Count behind a pause."}
+    )
     since = fields.Int(
         allow_none=True, metadata={"description": "Start time in UTC epoch seconds."}
     )
@@ -3881,7 +3882,10 @@ class MemberReadingStateSchema(_Base):
     window = fields.Str(
         allow_none=True, metadata={"description": "Time window of the rounded amount."}
     )
-    breaks = fields.Int(metadata={"description": "Number of breaks in the last day."})
+    breaks = fields.Int(
+        allow_none=True,
+        metadata={"description": "Number of breaks in the last day, if known."},
+    )
 
 
 class MemberReadingSchema(_Base):
@@ -3897,6 +3901,10 @@ class MemberReadingSchema(_Base):
 class MemberReadingStepsSchema(_Base):
     """Shared counts of crossings by daily threshold."""
 
+    first_day = fields.Date(
+        allow_none=True,
+        metadata={"description": "First UTC day of measurement, if started."},
+    )
     records = fields.Dict(metadata={"description": "Full record thresholds."})
     chart = fields.Dict(metadata={"description": "Chart record thresholds."})
     images = fields.Dict(metadata={"description": "Picture thresholds."})

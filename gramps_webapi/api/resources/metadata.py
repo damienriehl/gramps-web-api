@@ -47,6 +47,7 @@ from ..auth import can_export, has_permissions, require_permissions
 from ..backup_store import backups_enabled
 from ..blueprint import api_blueprint
 from ..deprecations import check_deprecations
+from ..member_limits import check_metadata
 from ..search import get_search_indexer
 from ..tasks import queue_search_index_build
 from ..util import (
@@ -315,6 +316,9 @@ class MetadataResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(MetadataQueryArgs, location="query")
     def get(self, args) -> Response:
         """Get active database and application related metadata information."""
+        blocked = check_metadata(args["surnames"])
+        if blocked is not None:
+            return blocked
         if g.get("member_startup"):
             return self.response(200, _get_server_metadata(), cache_control="no-store")
         db_handle = self.db_handle

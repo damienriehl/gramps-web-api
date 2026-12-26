@@ -704,6 +704,7 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     [handle for handle in handles if handle in matching],
                     sort,
                     locale=locale,
+                    try_sql=False,
                 )
                 if ordered is not None:
                     filtered_total = len(ordered)
