@@ -1,0 +1,210 @@
+"""Month and year instead of the day for the birth dates of living people.
+
+Pure functions on Gramps' raw data (JSON objects), without a database, a request or a
+Gramps import. The companion of the family site has the same functions, and
+`tests/birth_dates.json` holds the cases that both must pass. Change both together.
+
+Every doubt shortens: a person counts as living until a recorded death or an old enough
+birth year says otherwise.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from typing import Any
+
+RawDict = dict[str, Any]
+
+# Gramps' numbers
+BIRTH, DEATH, BAPTISM, CHRISTENING, STILLBIRTH = 12, 13, 15, 22, 45
+PRIMARY_ROLE = 1
+RANGE, SPAN, TEXT_ONLY = 4, 5, 6
+AGE_ATTRIBUTES = {10: "Age", 11: "Father's Age", 12: "Mother's Age"}
+
+# Gramps shows a baptism as the birth date of somebody without a birth event.
+BIRTH_TYPES = frozenset({BIRTH, BAPTISM, CHRISTENING, STILLBIRTH})
+# A custom type counts if its name contains one of these. The site's setting adds more.
+BIRTH_WORDS = (
+    "birth",
+    "born",
+    "baptis",
+    "baptiz",
+    "christen",
+    "naming",
+    "brit mila",
+    "circumcis",
+)
+# One more year than the rule says, because the server and a birthday can disagree on the date.
+NEW_YEAR_SLACK = 1
+
+
+def _type_number(value: Any) -> int | None:
+    number = value.get("value") if isinstance(value, dict) else value
+    return number if type(number) is int else None
+
+
+def is_birth_type(event_type: Any, extra: tuple[str, ...] = ()) -> bool:
+    """Whether an event of this type says when somebody was born, or nearly so."""
+    number = _type_number(event_type)
+    if number in BIRTH_TYPES:
+        return True
+    if number is not None and number != 0:
+        return False
+    name = event_type.get("string") if isinstance(event_type, dict) else event_type
+    if not isinstance(name, str):
+        # no type that anybody can read
+        return True
+    name = name.casefold()
+    if "bris" in re.findall(r"\w+", name):
+        return True
+    return any(word.casefold() in name for word in (*BIRTH_WORDS, *extra) if word)
+
+
+def has_day(date: Any) -> bool:
+    """Whether a date can tell more than the month: a day, or words that somebody typed."""
+    if not isinstance(date, dict):
+        return bool(date)
+    if date.get("text"):
+        return True
+    values = date.get("dateval")
+    if not isinstance(values, (list, tuple)):
+        return bool(values)
+    return any(values[start] for start in range(0, len(values), 4))
+
+
+def shorten(date: Any) -> Any:
+    """Return the date with month and year only. The result shares nothing with the original.
+
+    `sortval` is 0 in the result, because the stored one is a day number. A caller who sorts
+    has to work it out again from the shortened parts.
+    """
+    if not isinstance(date, dict):
+        return None
+    result = {key: value for key, value in date.items() if key != "_object"}
+    values = date.get("dateval")
+    modifier = date.get("modifier", 0)
+    text = date.get("text")
+    result.update(text="", sortval=0)
+    if modifier == TEXT_ONLY or not isinstance(values, (list, tuple)):
+        years = set(re.findall(r"(?<!\d)\d{4}(?!\d)", text if isinstance(text, str) else ""))
+        year = int(years.pop()) if len(years) == 1 else 0
+        result.update(modifier=0, calendar=0, newyear=0, dateval=[0, 0, year, False])
+        return result
+    if len(values) not in (4, 8):
+        result.update(modifier=0, dateval=[0, 0, 0, False])
+        return result
+    short = [0 if place % 4 == 0 else value for place, value in enumerate(values)]
+    if len(short) == 8 and short[:4] == short[4:]:
+        # both ends in one month: "between May 1990 and May 1990" says nothing more
+        short = short[:4]
+        if modifier in (RANGE, SPAN):
+            modifier = 0
+    result.update(modifier=modifier, dateval=short)
+    return result
+
+
+def says_the_same(first: Any, second: Any) -> bool:
+    """Whether two dates read the same, whatever Gramps stored beside them."""
+
+    def parts(date: Any) -> tuple[Any, ...]:
+        date = date if isinstance(date, dict) else {}
+        values = [int(value or 0) for value in date.get("dateval") or ()]
+        return (
+            values or [0, 0, 0, 0],
+            date.get("modifier") or 0,
+            date.get("quality") or 0,
+            date.get("calendar") or 0,
+            date.get("newyear") or 0,
+            date.get("text") or "",
+        )
+
+    try:
+        return parts(first) == parts(second)
+    except (TypeError, ValueError):
+        return False
+
+
+def loses_the_day(stored: Any, new: Any) -> bool:
+    """Whether saving `new` would replace a full date with exactly its shortened form."""
+    if not isinstance(stored, dict) or not has_day(stored):
+        return False
+    short = shorten(stored)
+    return not says_the_same(stored, new) and says_the_same(short, new)
+
+
+def shorten_age(value: Any) -> str:
+    """Cut a recorded age such as "34 years, 2 months" to whole years."""
+    text = value if isinstance(value, str) else str(value or "")
+    if re.fullmatch(r"\s*\d{1,3}\s*", text):
+        return text
+    years = re.search(r"(?<!\d)(\d{1,3})\s*(?:y|j|a)", text, re.IGNORECASE)
+    return years.group(1) if years else ""
+
+
+def primary_events(person: RawDict) -> list[str]:
+    """Handles of the events whose subject this person is."""
+    found = []
+    for ref in person.get("event_ref_list") or []:
+        if isinstance(ref, dict) and ref.get("ref"):
+            if _type_number(ref.get("role")) == PRIMARY_ROLE:
+                found.append(ref["ref"])
+    return found
+
+
+def _designated(person: RawDict, key: str) -> str | None:
+    index, refs = person.get(key, -1), person.get("event_ref_list") or []
+    if type(index) is not int or not 0 <= index < len(refs):
+        return None
+    handle = refs[index].get("ref") if isinstance(refs[index], dict) else None
+    return handle if isinstance(handle, str) and handle else None
+
+
+def firm_birth_year(date: Any) -> int | None:
+    """The year of a plain Gregorian date, or the last year of a range."""
+    if not isinstance(date, dict) or date.get("calendar", 0) != 0:
+        return None
+    values, modifier = date.get("dateval"), date.get("modifier", 0)
+    if not isinstance(values, (list, tuple)):
+        return None
+    if modifier == 0 and len(values) == 4:
+        year = values[2]
+        return year if type(year) is int and year > 0 else None
+    if modifier in (RANGE, SPAN) and len(values) == 8:
+        first, last = values[2], values[6]
+        if type(first) is int and type(last) is int and 0 < first <= last:
+            return last
+    return None
+
+
+def is_living(
+    person: RawDict,
+    read_event: Callable[[str], RawDict | None],
+    year: int,
+    living_years: int | None,
+) -> bool:
+    """Whether the person has to be treated as living in this year.
+
+    A recorded death ends it, and so does a birth more than `living_years` ago. Without
+    that number only a death does. A burial alone does not.
+    """
+    if _designated(person, "death_ref_index"):
+        return False
+    primary = primary_events(person)
+    events = {handle: read_event(handle) for handle in primary}
+    if any(event and _type_number(event.get("type")) == DEATH for event in events.values()):
+        return False
+    born = _designated(person, "birth_ref_index")
+    if living_years is None or born is None or born not in events:
+        return True
+    latest = 0
+    for handle, event in events.items():
+        if event is None:
+            return True
+        if handle != born and _type_number(event.get("type")) != BIRTH:
+            continue
+        known = firm_birth_year(event.get("date"))
+        if known is None:
+            return True
+        latest = max(latest, known)
+    return latest >= year - living_years - NEW_YEAR_SLACK

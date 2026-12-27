@@ -1,0 +1,58 @@
+{
+  "about": "What a relative sees of a living person's birth date. All examples are invented. The API fork and the companion both run these cases. A date is written as [modifier, quality, calendar, newyear, dateval, text].",
+  "dates": [
+    {"case": "a full date", "stored": [0, 0, 0, 0, [17, 5, 1990, false], ""], "shown": [0, 0, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "month and year", "stored": [0, 0, 0, 0, [0, 5, 1990, false], ""], "shown": [0, 0, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "a year", "stored": [0, 0, 0, 0, [0, 0, 1990, false], ""], "shown": [0, 0, 0, 0, [0, 0, 1990, false], ""]},
+    {"case": "typed words beside a month", "stored": [0, 0, 0, 0, [0, 5, 1990, false], "17 May 1990"], "shown": [0, 0, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "typed words beside a full date", "stored": [0, 0, 0, 0, [17, 5, 1990, false], "the 17th"], "shown": [0, 0, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "before", "stored": [1, 0, 0, 0, [17, 5, 1990, false], ""], "shown": [1, 0, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "after", "stored": [2, 0, 0, 0, [17, 5, 1990, false], ""], "shown": [2, 0, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "about", "stored": [3, 0, 0, 0, [17, 5, 1990, false], ""], "shown": [3, 0, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "from", "stored": [7, 0, 0, 0, [17, 5, 1990, false], ""], "shown": [7, 0, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "to", "stored": [8, 0, 0, 0, [17, 5, 1990, false], ""], "shown": [8, 0, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "estimated", "stored": [0, 1, 0, 0, [17, 5, 1990, false], ""], "shown": [0, 1, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "calculated", "stored": [0, 2, 0, 0, [17, 5, 1990, false], ""], "shown": [0, 2, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "a range over two months", "stored": [4, 0, 0, 0, [28, 4, 1990, false, 3, 5, 1990, false], ""], "shown": [4, 0, 0, 0, [0, 4, 1990, false, 0, 5, 1990, false], ""]},
+    {"case": "a range inside one month", "stored": [4, 1, 0, 0, [15, 5, 1990, false, 19, 5, 1990, false], ""], "shown": [0, 1, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "a span inside one month", "stored": [5, 0, 0, 0, [15, 5, 1990, false, 19, 5, 1990, false], ""], "shown": [0, 0, 0, 0, [0, 5, 1990, false], ""]},
+    {"case": "a span over new year", "stored": [5, 0, 0, 0, [31, 12, 1989, false, 1, 1, 1990, false], ""], "shown": [5, 0, 0, 0, [0, 12, 1989, false, 0, 1, 1990, false], ""]},
+    {"case": "words with one year", "stored": [6, 0, 0, 0, [0, 0, 0, false], "17 May 1990, a Thursday"], "shown": [0, 0, 0, 0, [0, 0, 1990, false], ""]},
+    {"case": "words that name the year twice", "stored": [6, 0, 0, 0, [0, 0, 0, false], "1990, on 17.5.1990"], "shown": [0, 0, 0, 0, [0, 0, 1990, false], ""]},
+    {"case": "words with two years", "stored": [6, 0, 0, 0, [0, 0, 0, false], "17 May 1990 or 1991"], "shown": [0, 0, 0, 0, [0, 0, 0, false], ""]},
+    {"case": "words without a year", "stored": [6, 0, 0, 0, [0, 0, 0, false], "on a Thursday, the 17th"], "shown": [0, 0, 0, 0, [0, 0, 0, false], ""]},
+    {"case": "digits without a separator", "stored": [6, 0, 0, 0, [0, 0, 0, false], "19900517"], "shown": [0, 0, 0, 0, [0, 0, 0, false], ""]},
+    {"case": "words with numbers left behind", "stored": [6, 0, 0, 0, [17, 5, 1990, false], "about 1990"], "shown": [0, 0, 0, 0, [0, 0, 1990, false], ""]},
+    {"case": "the Hebrew calendar", "stored": [0, 0, 2, 0, [5, 9, 5750, false], ""], "shown": [0, 0, 2, 0, [0, 9, 5750, false], ""]},
+    {"case": "the Julian calendar", "stored": [0, 0, 1, 0, [4, 5, 1990, false], ""], "shown": [0, 0, 1, 0, [0, 5, 1990, false], ""]},
+    {"case": "a dual date", "stored": [0, 0, 1, 0, [4, 2, 1951, true], ""], "shown": [0, 0, 1, 0, [0, 2, 1951, true], ""]},
+    {"case": "a year that starts in March", "stored": [0, 0, 1, 2, [4, 2, 1950, false], ""], "shown": [0, 0, 1, 2, [0, 2, 1950, false], ""]},
+    {"case": "29 February", "stored": [0, 0, 0, 0, [29, 2, 1992, false], ""], "shown": [0, 0, 0, 0, [0, 2, 1992, false], ""]},
+    {"case": "a day without a month", "stored": [0, 0, 0, 0, [17, 0, 1990, false], ""], "shown": [0, 0, 0, 0, [0, 0, 1990, false], ""]},
+    {"case": "a month without a year", "stored": [0, 0, 0, 0, [17, 5, 0, false], ""], "shown": [0, 0, 0, 0, [0, 5, 0, false], ""]},
+    {"case": "no date", "stored": [0, 0, 0, 0, [0, 0, 0, false], ""], "shown": [0, 0, 0, 0, [0, 0, 0, false], ""]}
+  ],
+  "living": {
+    "about": "Births in years before the current one, under a rule of 100 years and one year of slack. An event is [type number, name, role number, years ago or null, modifier].",
+    "cases": [
+      {"case": "a young person", "events": [[12, "", 1, 30, 0]], "birth": 0, "death": -1, "living": true},
+      {"case": "101 years ago", "events": [[12, "", 1, 101, 0]], "birth": 0, "death": -1, "living": true},
+      {"case": "102 years ago", "events": [[12, "", 1, 102, 0]], "birth": 0, "death": -1, "living": false},
+      {"case": "about 102 years ago", "events": [[12, "", 1, 102, 3]], "birth": 0, "death": -1, "living": true},
+      {"case": "two births, one inside the limit", "events": [[12, "", 1, 120, 0], [12, "", 1, 60, 0]], "birth": 0, "death": -1, "living": true},
+      {"case": "a baptism only", "events": [[15, "", 1, 150, 0]], "birth": -1, "death": -1, "living": true},
+      {"case": "nothing", "events": [], "birth": -1, "death": -1, "living": true},
+      {"case": "a birth without a year", "events": [[12, "", 1, null, 0]], "birth": 0, "death": -1, "living": true},
+      {"case": "a designated death", "events": [[12, "", 1, 30, 0], [13, "", 1, 2, 0]], "birth": 0, "death": 1, "living": false},
+      {"case": "a death that Gramps does not designate", "events": [[12, "", 1, 30, 0], [13, "", 1, null, 0]], "birth": 0, "death": -1, "living": false},
+      {"case": "a witness of a death", "events": [[12, "", 1, 30, 0], [13, "", 7, 2, 0]], "birth": 0, "death": -1, "living": true},
+      {"case": "a burial only", "events": [[12, "", 1, 30, 0], [19, "", 1, 2, 0]], "birth": 0, "death": -1, "living": true}
+    ]
+  },
+  "birth_types": [
+    [12, "", true], [15, "", true], [22, "", true], [45, "", true],
+    [0, "Naming ceremony", true], [0, "Bris", true], [0, "Alternate Birth", true],
+    [0, "Move to Brisbane", false], [13, "", false], [1, "", false], [16, "", false], [19, "", false], [0, "Graduation party", false]
+  ],
+  "ages": [["34", "34"], ["34 years, 2 months, 16 days", "34"], ["34y 2m", "34"], ["2 months, 3 days", ""], ["", ""]]
+}
