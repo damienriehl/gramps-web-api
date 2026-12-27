@@ -17,7 +17,12 @@
 #
 
 
-"""Count what leaves the API, without retaining any request details."""
+"""Count what leaves the API, without retaining any request details.
+
+Light lists and news cost one chart unit per 1,000 rows or changes, rounded
+up per answer. News costs at least one unit and counts empty transactions
+as one change. A list of stories costs one chart unit per event.
+"""
 
 from __future__ import annotations
 
@@ -51,6 +56,7 @@ DEFAULTS = {
     "originals": "400,1500,5000",
 }
 DISCOUNTED_SEARCH_HITS = 600
+LIGHT_ROWS_PER_UNIT = 1000
 STEPS = {
     "records": (50, 100, 180, 240, 600, 1000, 1250, 2000),
     "chart": (500, 1000, 3000, 9000, 15000, 30000),
@@ -175,7 +181,7 @@ for kind, names in {
         media_file media_archive media_archive_filename exporter-file
         exporter-file-result report-file report-file-result backup
     """,
-    "chart": "relation-paths",
+    "chart": "relation-paths news",
     "overview": "person-timeline family-timeline",
     "records": """
         person people people-query family families families-query event events
@@ -187,7 +193,7 @@ for kind, names in {
         living-dates person-dna-matches person-ydna dna-match-parser facts
         anniversaries_ics chat tasks task transactions transactions_history
         transaction_history_users transaction_history transaction_undo
-        object_history news objects delete_objects delete_objects_by_handle
+        object_history objects delete_objects delete_objects_by_handle
         edit_objects_by_handle merge-person merge-family merge-event merge-place
         merge-source merge-citation merge-repository merge-media merge-note
         bookmarks bookmark bookmark_edit filters filters-namespace filter
@@ -267,10 +273,19 @@ def _projection(params: set[str]) -> set[str]:
 
 
 def _light() -> bool:
+    """Recognize the site's light lists, including the map's event tags."""
     if request.endpoint == "api.places-coordinates":
         return True
     if request.endpoint not in LISTS:
         return False
+    args = request.args
+    if (
+        request.endpoint == "api.events"
+        and args.get("handles")
+        and args.get("extend") == "tag_list"
+        and args.get("keys") == "handle,extended"
+    ):
+        return bool(_projection(LIST_PARAMS | {"extend"}))
     fields = _projection(LIST_PARAMS)
     return fields == {"handle"} or any(
         fields == set(projection.split(","))
@@ -311,8 +326,10 @@ def _kind() -> str:
 
 
 def list_cap() -> int | None:
-    """Cap full lists and overviews even when the request omits a page."""
-    if g.get("member_reader") and _kind() not in ("light", "chart"):
+    """Cap full lists, overviews and news even when the request omits a page."""
+    if g.get("member_reader") and (
+        request.endpoint == "api.news" or _kind() not in ("light", "chart")
+    ):
         return current_app.config["MEMBER_LIST_CAP"]
     return None
 
@@ -325,14 +342,8 @@ def limit_page(args: dict) -> None:
 
 
 def news_change_cap() -> int | None:
-    """Keep the whole page below the first active reading limit."""
-    cap = list_cap()
-    if cap is None:
-        return None
-    if mode() == "full":
-        breaks = current_app.config["MEMBER_READING_LIMITS"]["records"][1]
-        cap = min(cap, breaks[0] - 1)
-    return cap * 50
+    """Limit a metered news page to 5,000 changes, or five chart units."""
+    return 5000 if g.get("member_reader") else None
 
 
 def limit_query(args: dict) -> None:
@@ -558,47 +569,60 @@ def check_reader(
         return None
 
 
-def _amount(response: Response, kind: str) -> int:
-    """Count rows sent, including the rows inside an aggregate response."""
+def _story(event: dict) -> bool:
+    """Use only the type and tags visible in the answer."""
+    name = event.get("type")
+    if isinstance(name, dict):
+        name = name.get("string")
+    tags = (event.get("extended") or {}).get("tags") or []
+    return name in ("Story", "Shipwreck") or any(
+        isinstance(tag, dict) and tag.get("name") == "Home page" for tag in tags
+    )
+
+
+def _price(response: Response) -> tuple[str, int]:
+    """Choose the counter and count the rows sent, including aggregates."""
+    kind = _kind()
+    counter = "chart" if kind in ("light", "overview") else kind
     if request.method == "HEAD" or response.status_code in (204, 304):
-        return 0
+        return counter, 0
     if response.mimetype == "text/calendar":
         # An annual feed is indivisible and lists event summaries.
-        return list_units(response.get_data().count(b"BEGIN:VEVENT"), 50)
+        return counter, list_units(response.get_data().count(b"BEGIN:VEVENT"), 50)
     if not response.is_json or response.direct_passthrough or response.is_streamed:
-        return 1
+        return counter, 1
     data = response.get_json(silent=True)
     if isinstance(data, list):
         if kind == "light":
-            return list_units(len(data), 50)
+            return counter, list_units(len(data), LIGHT_ROWS_PER_UNIT)
+        if request.endpoint == "api.events" and data and all(map(_story, data)):
+            return "chart", len(data)
         if request.endpoint == "api.facts":
-            return sum(len(item["objects"]) for item in data)
+            return counter, sum(len(item["objects"]) for item in data)
         if request.endpoint == "api.relation-paths":
-            return sum(len(item["steps"]) for item in data)
+            return counter, sum(len(item["steps"]) for item in data)
         if request.endpoint == "api.news":
-            if news_change_cap() == 0:
-                return 0
             changes = sum(max(1, len(item["changes"])) for item in data)
-            return max(1, list_units(changes, 50))
+            return counter, max(1, list_units(changes, LIGHT_ROWS_PER_UNIT))
         if request.endpoint == "api.transactions_history":
-            return sum(max(1, len(item.get("changes", []))) for item in data)
-        return len(data)
+            return counter, sum(max(1, len(item.get("changes", []))) for item in data)
+        return counter, len(data)
     if isinstance(data, dict):
         if request.endpoint == "api.bookmarks":
-            return sum(len(values) for values in data.values())
+            return counter, sum(len(values) for values in data.values())
         if request.endpoint and request.endpoint.endswith("-query"):
-            return len(data["items"])
+            return counter, len(data["items"])
         if request.endpoint == "api.metadata":
-            return max(1, list_units(len(data.get("surnames", [])), 50))
+            return counter, max(1, list_units(len(data.get("surnames", [])), 50))
         if request.endpoint == "api.transaction_history":
-            return max(1, len(data.get("changes", [])))
+            return counter, max(1, len(data.get("changes", [])))
         if request.endpoint == "api.task":
             result = data.get("result_object")
             if isinstance(result, list):
-                return max(1, len(result))
+                return counter, max(1, len(result))
             if isinstance(result, dict) and isinstance(result.get("items"), list):
-                return max(1, len(result["items"]))
-    return 1
+                return counter, max(1, len(result["items"]))
+    return counter, 1
 
 
 def _pause(db, account: str, kind: str, total: int, window: str) -> Response:
@@ -645,9 +669,7 @@ def _measure(response: Response) -> Response:
     """Measure the uncompressed answer before Flask-Compress handles validators."""
     if g.get("member_reader") and 200 <= response.status_code < 300:
         try:
-            kind = _kind()
-            amount = _amount(response, kind)
-            g.member_charge = ("chart" if kind in ("light", "overview") else kind, amount)
+            g.member_charge = _price(response)
         except Exception:  # pylint: disable=broad-except
             _LOG.warning("Member reading measurement unavailable", exc_info=True)
     return response

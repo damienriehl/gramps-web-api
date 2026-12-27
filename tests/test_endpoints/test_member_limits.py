@@ -293,18 +293,29 @@ def test_light(site, keys):
     assert len(site(path + "&profile=self").json) == 100
     assert len(site(path + "&extend=all&pagesize=50&page=1").json) == 50
     assert len(site(path).json) == SIZE
-    assert limiter.storage.get(f"member-reading:{site.ids['member']}:chart:day") == 100
+    assert limiter.storage.get(f"member-reading:{site.ids['member']}:chart:day") == 6
     records = f"member-reading:{site.ids['member']}:records:day"
     assert limiter.storage.get(records) == 150
+
+
+MAP_EVENTS = "/events/?handles=one,two&extend=tag_list&keys=handle,extended"
+TREE_LISTS = [
+    "/people/?keys=handle,event_ref_list,family_list,parent_family_list",
+    "/people/?keys=handle,gramps_id,family_list,parent_family_list,"
+    "media_list,death_ref_index",
+    "/families/?keys=handle,father_handle,mother_handle,child_ref_list,"
+    "event_ref_list",
+    "/families/?keys=handle,father_handle,mother_handle,child_ref_list",
+    "/events/?keys=date,handle,place,type",
+    "/events/?keys=gramps_id,handle,date,type,place",
+]
 
 
 @pytest.mark.parametrize(
     "path",
     [
-        "/families/?keys=handle,father_handle,mother_handle,child_ref_list,event_ref_list",
-        "/families/?keys=handle,father_handle,mother_handle,child_ref_list",
-        "/events/?keys=date,handle,place,type",
-        "/events/?keys=gramps_id,handle,date,type,place",
+        *TREE_LISTS,
+        MAP_EVENTS,
         "/tags/?keys=handle,name",
         "/media/?keys=handle",
         "/places/coordinates/",
@@ -317,7 +328,7 @@ def test_light_helpers(site, path):
     with site.app.test_request_context("/api" + path):
         g.member_reader = site.ids["member"]
         assert member_limits.list_cap() is None
-        member_limits._measure(site.app.json.response([{}] * 51))
+        member_limits._measure(site.app.json.response([{}] * 1001))
         assert g.member_charge == ("chart", 2)
 
 
@@ -368,6 +379,12 @@ def test_summary(site, path):
         SUMMARIES[0].replace("&extend=tag_list", ""),
         SUMMARIES[3] + "&profile=self",
         SUMMARIES[6].replace("source_handle,tag_list", "tag_list,source_handle"),
+        MAP_EVENTS.replace("tag_list", "all"),
+        MAP_EVENTS + "&profile=participants",
+        MAP_EVENTS + "&backlinks=true",
+        MAP_EVENTS.replace("handle,extended", "handle,extended,type"),
+        MAP_EVENTS.replace("handles=one,two&", ""),
+        MAP_EVENTS + "&extend=tag_list",
         "/people/?keys=handle&keys=handle,note_list",
         "/people/?keys=handle&profile=all",
         "/people/?keys=handle&backlinks=true",
@@ -399,7 +416,45 @@ def test_filtered_summary_and_light(site, monkeypatch):
     assert len(site(path).json) == 100
     assert len(site(path + "&page=2&pagesize=900").json) == 100
     assert len(site("/people/?keys=handle" + rules).json) == 1001
-    assert limiter.storage.get(f"member-reading:{site.ids['member']}:chart:day") == 221
+    assert limiter.storage.get(f"member-reading:{site.ids['member']}:chart:day") == 202
+
+
+HOME = {"extended": {"tags": [{"name": "Other"}, {"name": "Home page"}]}}
+STORY = {"type": "Story"}
+
+
+@pytest.mark.parametrize(
+    "rows,kind",
+    [
+        ([STORY, {"type": "Shipwreck"}], "chart"),
+        ([{"type": {"string": "Story"}}, {"type": {"string": "Shipwreck"}}], "chart"),
+        ([HOME, HOME], "chart"),
+        ([HOME, STORY], "chart"),
+        ([STORY, {"type": "Birth"}], "records"),
+        ([{"type": "Birth"}, {"extended": {"tags": []}}], "records"),
+        ([HOME, {"extended": {"tags": [{"name": "Home Page"}]}}], "records"),
+        ([], "records"),
+    ],
+)
+def test_story_prices(site, rows, kind):
+    from flask import g
+    from gramps_webapi.api import member_limits
+
+    with site.app.test_request_context("/api/events/?extend=tag_list"):
+        g.member_reader = site.ids["member"]
+        assert member_limits.list_cap() == 100
+        member_limits._measure(site.app.json.response(rows))
+        assert g.member_charge == (kind, len(rows))
+
+
+def test_single_story(site):
+    from flask import g
+    from gramps_webapi.api import member_limits
+
+    with site.app.test_request_context("/api/events/one"):
+        g.member_reader = site.ids["member"]
+        member_limits._measure(site.app.json.response(STORY))
+        assert g.member_charge == ("records", 1)
 
 
 @pytest.mark.parametrize(
@@ -920,40 +975,12 @@ def test_source_titles(site):
     assert len(answer.json) > 100
     assert (
         limiter.storage.get(f"member-reading:{site.ids['member']}:chart:day")
-        == (len(answer.json) + 49) // 50
+        == (len(answer.json) + 999) // 1000
     )
     assert len(site(path + "&extend=all").json) == 100
 
 
-def test_aggregate_prices(site, monkeypatch):
-    from types import SimpleNamespace
-    from gramps_webapi.api.resources import history
-
-    change = {"obj_class": "Person", "obj_handle": site.handles[0], "trans_type": 1}
-    transaction = {
-        "connection": {"user_id": None},
-        "timestamp": 1,
-        "changes": [change] * 201,
-    }
-    undo = SimpleNamespace(
-        get_transactions_state=lambda: (1, 1),
-        get_transactions=lambda **kwargs: ([transaction], 1),
-    )
-    monkeypatch.setattr(history, "get_db_handle", lambda: SimpleNamespace(undodb=undo))
-    monkeypatch.setattr(history, "get_user_dict", lambda ids: {})
-    answer = site("/news/?page=1&pagesize=1")
-    assert answer.status_code == 200
-    assert len(answer.json[0]["changes"]) == 201
-    key = f"member-reading:{site.ids['member']}:records:day"
-    assert limiter.storage.get(key) == 5
-    answer = site("/metadata/?surnames=true")
-    assert answer.status_code == 200
-    assert len(answer.json["surnames"]) > 200
-    assert limiter.storage.get(key) == 5 + (len(answer.json["surnames"]) + 49) // 50
-
-
-@pytest.mark.parametrize("sizes", [[10001], [5000, 5001]])
-def test_oversized_news(site, monkeypatch, sizes):
+def mock_news(site, monkeypatch, sizes):
     from types import SimpleNamespace
     from gramps_webapi.api.resources import history
 
@@ -962,12 +989,48 @@ def test_oversized_news(site, monkeypatch, sizes):
         {"connection": {"user_id": None}, "timestamp": 1, "changes": [change] * size}
         for size in sizes
     ]
+
+    def get_transactions(page, pagesize, **kwargs):
+        start = (page - 1) * pagesize
+        return transactions[start : start + pagesize], len(sizes)
+
     undo = SimpleNamespace(
         get_transactions_state=lambda: (1, len(sizes)),
-        get_transactions=lambda **kwargs: (transactions, len(sizes)),
+        get_transactions=get_transactions,
     )
     monkeypatch.setattr(history, "get_db_handle", lambda: SimpleNamespace(undodb=undo))
     monkeypatch.setattr(history, "get_user_dict", lambda ids: {})
+
+
+@pytest.mark.parametrize("mode", ["extreme", "full"])
+@pytest.mark.parametrize(
+    "sizes,units", [([], 1), ([0], 1), ([1000], 1), ([1000, 0], 2), ([1001], 2)]
+)
+def test_news_price(site, monkeypatch, mode, sizes, units):
+    site.app = site.start(MEMBER_LIMIT_MODE=mode)
+    mock_news(site, monkeypatch, sizes)
+    answer = site("/news/")
+    assert answer.status_code == 200
+    assert [len(item["changes"]) for item in answer.json] == sizes
+    prefix = f"member-reading:{site.ids['member']}"
+    assert limiter.storage.get(f"{prefix}:chart:day") == units
+    assert not limiter.storage.get(f"{prefix}:records:day")
+
+
+def test_surname_price(site):
+    answer = site("/metadata/?surnames=true")
+    assert answer.status_code == 200
+    count = len(answer.json["surnames"])
+    assert count > 200
+    key = f"member-reading:{site.ids['member']}:records:day"
+    assert limiter.storage.get(key) == (count + 49) // 50
+
+
+@pytest.mark.parametrize("mode", ["extreme", "full"])
+@pytest.mark.parametrize("sizes", [[10001], [5000, 5001]])
+def test_oversized_news(site, monkeypatch, mode, sizes):
+    site.app = site.start(MEMBER_LIMIT_MODE=mode, MEMBER_BREAK_RECORDS="2,20,200")
+    mock_news(site, monkeypatch, sizes)
     path = f"/news/?page=1&pagesize={len(sizes)}"
     answer = site(path)
     assert answer.status_code == 200
@@ -975,20 +1038,66 @@ def test_oversized_news(site, monkeypatch, sizes):
     assert len(answer.json) == len(sizes)
     assert any(item.get("partial") for item in answer.json)
     assert sum(len(item["changes"]) for item in answer.json) == 5000
-    key = f"member-reading:{site.ids['member']}:records:day"
-    assert limiter.storage.get(key) == 100
+    key = f"member-reading:{site.ids['member']}:chart:day"
+    assert limiter.storage.get(key) == 5
     assert states(site)["states"][0]["state"] == "open"
-    site.app = site.start(MEMBER_LIMIT_MODE="full", MEMBER_BREAK_RECORDS="2,20,200")
-    limiter.storage.reset()
-    answer = site(path)
-    assert answer.status_code == 200
-    assert sum(len(item["changes"]) for item in answer.json) == 50
-    assert limiter.storage.get(key) == 1
-    assert states(site)["states"][0]["state"] == "open"
+    headers = {"If-None-Match": answer.headers["ETag"]}
+    assert site(path, headers=headers).status_code == 304
+    assert limiter.storage.get(key) == 5
     site.app = site.start(MEMBER_LIMIT_MODE="off")
-    full = site(path, headers={"If-None-Match": answer.headers["ETag"]})
+    full = site(path, headers=headers)
     assert [len(item["changes"]) for item in full.json] == sizes
     assert not any("partial" in item for item in full.json)
+
+
+@pytest.mark.parametrize("people,units", [(3300, 321), (6000, 339), (31000, 539)])
+def test_first_visit(site, monkeypatch, people, units):
+    from flask import request
+    from gramps_webapi.api.member_limits import limit_page
+
+    site.app = site.start(MEMBER_LIMIT_MODE="full")
+    mock_news(site, monkeypatch, [50] * 1000)
+    for page in range(1, 11):
+        answer = site(f"/news/?page={page}&pagesize=100")
+        assert answer.status_code == 200
+        assert sum(len(item["changes"]) for item in answer.json) == 5000
+
+    def list_answer():
+        args = {
+            "page": request.args.get("page", 0, type=int),
+            "pagesize": request.args.get("pagesize", 20, type=int),
+        }
+        limit_page(args)
+        if not args["page"]:
+            return site.app.json.response(rows)
+        start = (args["page"] - 1) * args["pagesize"]
+        return site.app.json.response(rows[start : start + args["pagesize"]])
+
+    for name in ("people", "families", "events"):
+        monkeypatch.setitem(site.app.view_functions, f"api.{name}", list_answer)
+    handles = ",".join(f"event{i}" for i in range(120))
+    for path in TREE_LISTS:
+        count = 2 * people if path.startswith("/events/") else people
+        rows = [{"handle": "sample"}] * count
+        answer = site(path)
+        assert answer.status_code == 200
+        assert len(answer.json) == count
+
+    rows = [{"handle": f"event{i}", "extended": {"tags": []}} for i in range(120)]
+    assert len(site(MAP_EVENTS.replace("one,two", handles)).json) == 120
+    for path, rows in [
+        (f"/events/?handles={handles}&extend=tag_list", [HOME] * 120),
+        ("/events/?extend=tag_list&sort=-change", [STORY] * 120),
+    ]:
+        for page, size in [(1, 100), (2, 20)]:
+            answer = site(path + f"&page={page}&pagesize=120")
+            assert answer.status_code == 200
+            assert len(answer.json) == size
+    prefix = f"member-reading:{site.ids['member']}"
+    assert limiter.storage.get(f"{prefix}:records:burst") < 100
+    chart = limiter.storage.get(f"{prefix}:chart:burst")
+    assert chart < 1500
+    assert chart == units
 
 
 def test_history_paging(site, monkeypatch):

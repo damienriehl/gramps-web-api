@@ -3937,7 +3937,13 @@ class MemberReadingStepsSchema(_Base):
     )
     chart = fields.Dict(
         metadata={
-            "description": "Thresholds for charts, light lists, summary lists and individual person or family timelines."
+            "description": (
+                "Thresholds for charts, light lists, news, story lists, summary lists "
+                "and individual person or family timelines. Light lists and news cost "
+                "one unit per 1,000 rows or changes, rounded up per answer. News costs "
+                "at least one unit and counts empty transactions as one change. "
+                "Lists containing only stories cost one unit per event."
+            )
         }
     )
     images = fields.Dict(metadata={"description": "Picture thresholds."})

@@ -211,7 +211,10 @@ class NewsResource(ProtectedResource):
 
     @api_blueprint.arguments(NewsQueryArgs, location="query")
     def get(self, args: Dict) -> Response:
-        """Return the newest transactions, without messages and contents."""
+        """Return up to 100 transactions without messages or record contents.
+
+        Metered readers receive up to 5,000 changes per page.
+        """
         limit_page(args)
         require_permissions([PERM_VIEW_PRIVATE])
         undodb = get_db_handle().undodb
