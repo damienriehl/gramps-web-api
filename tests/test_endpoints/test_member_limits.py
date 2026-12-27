@@ -38,6 +38,7 @@ def site(tmp_path_factory):
             source = Source()
             source.set_title(f"Source {number}")
             db.add_source(source, trans)
+    search_handles = db.get_person_handles()
     db.close()
     root = tmp_path_factory.mktemp("reading")
     config = {
@@ -85,6 +86,7 @@ def site(tmp_path_factory):
 
     call.app, call.start, call.ids = app, start, ids
     call.handles, call.path = handles, root / "member_reading.sqlite3"
+    call.search_handles = search_handles
     yield call
     with app.app_context():
         user_db.drop_all()
@@ -449,13 +451,15 @@ def test_chart(site, monkeypatch):
 def search_index(site, monkeypatch):
     from gramps_webapi.api.resources import search
 
+    assert len(site.search_handles) == SIZE
+
     class Index:
         def search(self, page, pagesize, **options):
             start = (page - 1) * pagesize
             return SIZE, [
                 {"handle": handle, "object_type": "person", "rank": rank}
                 for rank, handle in enumerate(
-                    site.handles[start : start + pagesize], start
+                    site.search_handles[start : start + pagesize], start
                 )
             ]
 
@@ -471,6 +475,129 @@ def test_search(site, search_index, size, hits, units):
     assert int(answer.headers["X-Total-Count"]) == SIZE
     records = f"member-reading:{site.ids['member']}:records:day"
     assert limiter.storage.get(records) == units
+
+
+def search_key(site, name="member"):
+    return f"member-reading:{site.ids[name]}:search:day"
+
+
+def test_search_allowance(site, search_index, monkeypatch):
+    import time
+
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    path = "/search/?query=Sample&pagesize=100"
+    prefix = f"member-reading:{site.ids['member']}"
+    cache = limiter.storage
+    for _ in range(6):
+        assert len(site(path).json) == 100
+    assert cache.get(f"{prefix}:records:day") == 150
+    before = site("/users/reading/steps/", "owner").json["records"]
+    now += 3600
+    assert len(site("/search/?query=Sample&pagesize=51").json) == 51
+    assert cache.get(f"{prefix}:records:day") == 201
+    assert cache.get(f"{prefix}:delivered:records") == 201
+    assert cache.get(search_key(site)) == 651
+    after = site("/users/reading/steps/", "owner").json["records"]
+    assert after["180"] == before["180"] + 1
+    now += 86400 - 3600
+    assert len(site(path).json) == 100
+    assert cache.get(search_key(site)) == 100
+    assert cache.get(f"{prefix}:records:day") == 25
+
+
+def test_search_split(site, search_index):
+    path = "/search/?query=Sample&pagesize=100"
+    for _ in range(5):
+        assert len(site(path).json) == 100
+    assert len(site("/search/?query=Sample&pagesize=97").json) == 97
+    assert len(site("/search/?query=Sample&pagesize=8").json) == 8
+    # 150 units for the first 597, then one for three and five at full price.
+    records = f"member-reading:{site.ids['member']}:records:day"
+    assert limiter.storage.get(records) == 156
+
+
+def test_search_parallel(site, search_index):
+    cache = limiter.storage
+    cache.incr(search_key(site), 86400, amount=596)
+    path = "/search/?query=Sample&pagesize=4"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        codes = list(pool.map(lambda _: site(path).status_code, range(2)))
+    assert codes == [200, 200]
+    assert cache.get(f"member-reading:{site.ids['member']}:records:day") == 5
+    assert cache.get(search_key(site)) == 604
+
+
+def test_search_reset(site, search_index):
+    cache = limiter.storage
+    path = "/search/?query=Sample&pagesize=20"
+    for name in ("member", "contributor"):
+        cache.incr(search_key(site, name), 86400, amount=600)
+    assert decision(site, "open").status_code == 200
+    assert site(path).status_code == 200
+    assert site(path, "contributor").status_code == 200
+    assert cache.get(search_key(site)) == 20
+    assert cache.get(search_key(site, "contributor")) == 620
+    assert cache.get(f"member-reading:{site.ids['member']}:records:day") == 5
+    assert cache.get(f"member-reading:{site.ids['contributor']}:records:day") == 20
+
+
+def test_search_delivery(site, search_index):
+    path = "/search/?query=Sample&pagesize=20"
+    headers = {"Accept-Encoding": "gzip"}
+    answer = site(path, headers=headers)
+    headers["If-None-Match"] = answer.headers["ETag"]
+    assert site(path, headers=headers).status_code == 304
+    assert site(path, method="HEAD").status_code == 200
+    assert site(path + "&page=200").json == []
+    for name in ("service", "owner"):
+        assert site(path, name).status_code == 200
+        assert not limiter.storage.get(search_key(site, name))
+    assert limiter.storage.get(search_key(site)) == 20
+    assert decision(site, "free", until="2099-01-01T00:00:00Z").status_code == 200
+    assert site(path).status_code == 200
+    assert not limiter.storage.get(search_key(site))
+
+
+def test_search_cache_failure(site, search_index, monkeypatch):
+    cache = limiter.storage
+    increment = cache.incr
+
+    def unavailable(key, *args, **kwargs):
+        if key == search_key(site):
+            raise OSError("unavailable")
+        return increment(key, *args, **kwargs)
+
+    monkeypatch.setattr(cache, "incr", unavailable)
+    assert len(site("/search/?query=Sample&pagesize=20").json) == 20
+    assert site("/users/-/reading/").json["state"] == "open"
+    assert not cache.get(f"member-reading:{site.ids['member']}:records:day")
+
+
+@pytest.mark.parametrize("mode,maximum", [("full", 1300), ("extreme", 750)])
+def test_search_walker(site, search_index, monkeypatch, mode, maximum):
+    import time
+
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    site.app = site.start(MEMBER_LIMIT_MODE=mode)
+    received = 0
+    for page in range(1, SIZE // 20 + 1):
+        path = f"/search/?query=Sample&page={page}&pagesize=20"
+        answer = site(path)
+        if answer.status_code == 429:
+            now += int(answer.headers["Retry-After"]) + 1
+            answer = site(path)
+        if answer.status_code == 403:
+            break
+        assert answer.status_code == 200
+        received += len(answer.json)
+    assert answer.status_code == 403
+    assert answer.json["error"]["type"] == "member_paused"
+    assert received < maximum
+    assert limiter.storage.get(search_key(site)) == received
+    delivered = f"member-reading:{site.ids['member']}:delivered:records"
+    assert limiter.storage.get(delivered) == 150 + received - 600
 
 
 def test_eager_reader(site, search_index):

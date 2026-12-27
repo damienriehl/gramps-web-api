@@ -50,6 +50,7 @@ DEFAULTS = {
     "images": "6000,20000,60000",
     "originals": "400,1500,5000",
 }
+DISCOUNTED_SEARCH_HITS = 600
 STEPS = {
     "records": (50, 100, 180, 240, 600, 1000, 1250, 2000),
     "chart": (500, 1000, 3000, 9000, 15000, 30000),
@@ -398,7 +399,7 @@ def _clear(account: str) -> None:
         for kind in DEFAULTS:
             storage().clear(_key(account, f"{kind}:{window}"))
         storage().clear(_key(account, f"amount:{window}"))
-    for suffix in ("break", "breaks", "paused"):
+    for suffix in ("break", "breaks", "paused", "search:day"):
         storage().clear(_key(account, suffix))
 
 
@@ -570,8 +571,6 @@ def _amount(response: Response, kind: str) -> int:
     if isinstance(data, list):
         if kind == "light":
             return list_units(len(data), 50)
-        if request.endpoint == "api.search":
-            return list_units(len(data), 4)
         if request.endpoint == "api.facts":
             return sum(len(item["objects"]) for item in data)
         if request.endpoint == "api.relation-paths":
@@ -672,7 +671,16 @@ def charge_response(response: Response) -> Response:
             state = reading_state.read(db, account)
             blocked = _blocked(account, state)
             if blocked is None and state.state != "free" and amount:
+                hits = amount if request.endpoint == "api.search" else 0
+                if hits:
+                    key = _key(account, "search:day")
+                    total = storage().incr(key, DAY, amount=hits)
+                    full_price = min(hits, max(0, total - DISCOUNTED_SEARCH_HITS))
+                    amount = list_units(hits - full_price, 4) + full_price
                 blocked = _charge(db, account, kind, amount)
+                if blocked is not None and hits:
+                    # The pause still charges the attempt, but no hits left the API.
+                    storage().incr(key, DAY, amount=-hits)
             if (
                 amount
                 and db is not None
