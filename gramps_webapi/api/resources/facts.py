@@ -163,6 +163,9 @@ class FactsResource(ProtectedResource, GrampsJSONEncoder):
     def get(self, args: Dict) -> Response:
         """Get statistics from records."""
         db_handle = get_db_handle()
+        # An age from a month is not exact to the day, so it does not say so.
+        policy = getattr(db_handle, "policy", None)
+        precision = 3 if policy is None or policy.full_birth_dates else 2
         locale = get_locale_for_language(args["locale"], default=True)
         assert locale is not None
         person_filter = get_person_filter(db_handle, args)
@@ -194,7 +197,9 @@ class FactsResource(ProtectedResource, GrampsJSONEncoder):
             profile = {"description": record[0], "key": record[1], "objects": []}
             for item in record[2]:
                 try:
-                    value = item[1].format(precision=3, as_age=True, dlocale=locale)
+                    value = item[1].format(
+                        precision=precision, as_age=True, dlocale=locale
+                    )
                 except AttributeError:
                     value = str(item[1])
                 query_method = db_handle.method("get_%s_from_handle", item[3])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import time
 from unittest.mock import patch
 
@@ -786,3 +787,12 @@ def test_reader_keys_differ():
         )
     }
     assert len(keys) == 6
+
+
+def test_records_do_not_claim_ages_to_the_day(shared):
+    member = shared.get("member", "/api/facts/?rank=5&locale=en")
+    owner = shared.get("owner", "/api/facts/?rank=5&locale=en")
+    assert member.status_code == owner.status_code == 200
+    exact = re.compile(r"years?, \d+ months?, \d+ days?")
+    assert exact.search(owner.get_data(as_text=True))
+    assert not exact.search(member.get_data(as_text=True))
