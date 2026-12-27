@@ -64,6 +64,12 @@ class TransactionsQueryArgs(Schema):
             "description": "If true, force applying the transaction even if objects have been modified."
         },
     )
+    less_exact = fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": "With `force`, also replace a full birth date with one that has less detail."
+        },
+    )
     guard_references = fields.Boolean(
         load_default=False,
         metadata={
@@ -115,6 +121,8 @@ class TransactionsResource(ProtectedResource):
             payload = reverse_transaction(payload)
         tree = get_tree_from_jwt_or_fail()
         user_id = get_jwt_identity()
+        # Without `force`, the sender has to know the stored record in full.
+        keep_days = args["force"] and not is_undo and not args["less_exact"]
         if args["background"] and not args["guard_references"]:
             task = run_task(
                 process_transactions,
@@ -124,6 +132,7 @@ class TransactionsResource(ProtectedResource):
                 force=args["force"],
                 message=args["message"],
                 token_version=get_jwt()[CLAIM_TOKEN_VERSION],
+                keep_days=keep_days,
             )
             if isinstance(task, AsyncResult):
                 return make_task_response(task)
@@ -136,6 +145,7 @@ class TransactionsResource(ProtectedResource):
                 force=args["force"],
                 message=args["message"],
                 guard_references=args["guard_references"],
+                keep_days=keep_days,
             )
         except ValueError as exc:
             abort_with_message(400, str(exc))

@@ -30,6 +30,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from werkzeug.exceptions import HTTPException
 
+from gramps_webapi.api.access import AccessPolicy
 from gramps_webapi.api.llm import answer_with_agent
 from gramps_webapi.api.llm.agent import create_agent
 from gramps_webapi.api.llm.deps import AgentDeps, Proposal
@@ -82,7 +83,7 @@ def ctx(tree):
     context = MagicMock()
     context.deps = AgentDeps(
         tree=tree,
-        include_private=True,
+        policy=AccessPolicy.everything(),
         max_context_length=50000,
         user_id=USER_ID,
         proposal=Proposal(),
@@ -97,7 +98,7 @@ def _data(**kwargs):
 def _read(tree, func):
     """Call `func` with a freshly opened read-only database."""
     db = get_db_outside_request(
-        tree=tree, view_private=True, readonly=True, user_id=USER_ID
+        tree=tree, policy=AccessPolicy.everything(), readonly=True, user_id=USER_ID
     )
     try:
         return func(db)
@@ -566,7 +567,10 @@ def _tools_and_prompt(**kwargs):
 
     agent = create_agent("gpt-4o-mini", **kwargs)
     deps = AgentDeps(
-        tree="tree", include_private=False, max_context_length=1000, user_id="user"
+        tree="tree",
+        policy=AccessPolicy(view_private=False, referenced_only=True),
+        max_context_length=1000,
+        user_id="user",
     )
     with agent.override(model=FunctionModel(model_function)):
         agent.run_sync("question", deps=deps)

@@ -388,10 +388,14 @@ def test_other_ways_to_a_record(site):
         assert site(path).status_code == 404, path
     # reading the people first must not open their private parts
     with site.app.app_context():
+        from gramps_webapi.api.access import AccessPolicy
         from gramps_webapi.api.util import close_db, get_db_outside_request
 
         db = get_db_outside_request(
-            WebDbManager(name=TREE).dirname, False, True, "synthetic"
+            WebDbManager(name=TREE).dirname,
+            AccessPolicy(view_private=False, referenced_only=True),
+            True,
+            "synthetic",
         )
         list(db.iter_people())
         db.get_raw_person_data(site.handles["named"])

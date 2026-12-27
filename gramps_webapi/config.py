@@ -104,6 +104,12 @@ class DefaultConfig(object):
     # Whether Members and Contributors may export the whole tree and download
     # all its media files. Editors and above always can, Guests never.
     MEMBERS_CAN_EXPORT = False
+    # Living people's birth dates for everybody below Editor. Only the exact word
+    # "full" shows the day. See api/birth_date_access.py for these four settings.
+    LIVING_BIRTH_DATES = "month"
+    LIVING_YEARS = None
+    LIVING_BIRTH_TYPES = ""
+    BIRTH_READERS_PATH = ""
     WELCOME_LINK_EXPIRY_DAYS = 7  # validity of links in welcome e-mails
     LOG_LEVEL = "INFO"
     LLM_BASE_URL = None

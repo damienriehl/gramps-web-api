@@ -63,6 +63,7 @@ from ..resources.db_backend import (
     sql_count,
     sql_sorted_handles,
 )
+from .birth_date_gate import BirthDateGate, SharedList
 from .policy import AccessPolicy
 from .sanitize import (
     LINK_PREFIX,
@@ -115,6 +116,9 @@ EXTRA_COLUMNS = {
 # table are read at once. Handles looked up in batches don't count.
 SINGLE_LOOKUPS = 200
 
+# Classes whose records can hold a birth date or an exact age
+BIRTH_DATE_CLASSES = ("Person", "Family", "Event")
+
 CUSTOM_TYPE_METHODS = [
     "get_child_reference_types",
     "get_event_attribute_types",
@@ -140,13 +144,35 @@ CUSTOM_TYPE_METHODS = [
 class RestrictedDb(DbReadBase):
     """Read-only access to a tree, restricted by an access policy."""
 
-    def __init__(self, db: DbReadBase, policy: AccessPolicy) -> None:
-        """Wrap the base database `db`."""
+    def __init__(
+        self,
+        db: DbReadBase,
+        policy: AccessPolicy,
+        not_living: Optional[SharedList] = None,
+    ) -> None:
+        """Wrap the base database `db`.
+
+        `not_living` keeps the list of people who don't count as living, for
+        a policy with shortened birth dates.
+        """
         super().__init__()
         # name-mangled, so that code looking for `db` or `basedb` finds
         # nothing to unwrap
         self.__db = db
         self.__policy = policy
+        self.__not_living = not_living
+        # shortens living people's birth dates, None if the policy shows them
+        self.__birth_dates = (
+            None
+            if policy.full_birth_dates
+            else BirthDateGate(
+                db,
+                living_years=policy.living_years,
+                extra_types=policy.birth_types,
+                reader=policy.reader,
+                shared=not_living,
+            )
+        )
         # class name -> all visible handles
         self.__visible: dict[str, frozenset[str]] = {}
         # class name -> handle -> visible, for single and batch lookups
@@ -209,6 +235,8 @@ class RestrictedDb(DbReadBase):
             return True
         if not handle:
             return False
+        if self.__policy.sees_everything:
+            return bool(self.__db.method("has_%s_handle", TABLES[class_name])(handle))
         visible = self.__visible.get(class_name)
         if visible is not None:
             return handle in visible
@@ -232,7 +260,11 @@ class RestrictedDb(DbReadBase):
 
         Afterwards, `is_visible` answers for them without a query.
         """
-        if class_name == "Tag" or class_name in self.__visible:
+        if (
+            class_name == "Tag"
+            or class_name in self.__visible
+            or self.__policy.sees_everything
+        ):
             return
         cache = self.__single.setdefault(class_name, {})
         todo = [handle for handle in dict.fromkeys(handles) if handle not in cache]
@@ -514,9 +546,12 @@ class RestrictedDb(DbReadBase):
     # raw data and objects
 
     def __sanitize(self, class_name: str, data: RawData) -> DataDict:
+        if self.__birth_dates is not None:
+            # before anything can return the record or an object made from it
+            data = self.__birth_dates.clean(class_name, data)
         if self.__policy.sees_everything:
-            # nothing to hide
-            return DataDict(data)
+            # no record and no reference to hide
+            return data if isinstance(data, DataDict) else DataDict(data)
         clean = sanitize(data, self.__note_references(data))
         if class_name == "Person":
             person_handle = as_handle(data["handle"]) or ""
@@ -566,8 +601,17 @@ class RestrictedDb(DbReadBase):
                 for handle, data in self.__db._iter_raw_data(CLASS_TO_KEY_MAP["Family"])
             }
 
+    def hides_birth_day(self, event_handle: str) -> bool:
+        """Whether the reader gets no day for this birth, whatever is stored."""
+        return self.__birth_dates is not None and self.__birth_dates.hides_day(
+            self.__db._get_raw_data(CLASS_TO_KEY_MAP["Event"], event_handle)
+        )
+
     def __get_raw(self, class_name: str, handle: Optional[str]) -> Optional[DataDict]:
-        if not self.is_visible(class_name, handle):
+        # without hidden records, the record itself says whether it exists
+        if not self.__policy.sees_everything and not self.is_visible(
+            class_name, handle
+        ):
             return None
         data = self.__db._get_raw_data(CLASS_TO_KEY_MAP[class_name], handle)
         if data is None:
@@ -583,6 +627,13 @@ class RestrictedDb(DbReadBase):
         looked up for a whole batch at once.
         """
         todo = [handle for handle in dict.fromkeys(handles) if handle]
+        if self.__policy.sees_everything:
+            # the base database skips handles that don't exist
+            for handle, data in _raw_data_many(
+                self.__db, CLASS_TO_KEY_MAP[class_name], todo
+            ):
+                yield handle, self.__sanitize(class_name, data)
+            return
         self.__check_visible_many(class_name, todo)
         visible = [handle for handle in todo if self.is_visible(class_name, handle)]
         key = CLASS_TO_KEY_MAP[class_name]
@@ -592,8 +643,7 @@ class RestrictedDb(DbReadBase):
                     self.__db, key, visible[start : start + RAW_DATA_BATCH_SIZE]
                 )
             )
-            if not self.__policy.sees_everything:
-                self.__check_references_many(class_name, [data for _, data in batch])
+            self.__check_references_many(class_name, [data for _, data in batch])
             for handle, data in batch:
                 yield handle, self.__sanitize(class_name, data)
 
@@ -636,7 +686,10 @@ class RestrictedDb(DbReadBase):
 
     def __get_raw_from_id(self, class_name: str, gramps_id: str) -> Optional[DataDict]:
         data = self.__db._get_raw_from_id_data(CLASS_TO_KEY_MAP[class_name], gramps_id)
-        if data is None or not self.is_visible(class_name, as_handle(data["handle"])):
+        if data is None or not (
+            self.__policy.sees_everything
+            or self.is_visible(class_name, as_handle(data["handle"]))
+        ):
             return None
         return self.__sanitize(class_name, data)
 
@@ -647,6 +700,12 @@ class RestrictedDb(DbReadBase):
         return None if data is None else data_to_object(data)
 
     def __iter_raw(self, class_name: str) -> Iterator[tuple[str, DataDict]]:
+        if self.__policy.sees_everything:
+            clean = self.__birth_dates.clean if self.__birth_dates else None
+            for handle, data in self.__db._iter_raw_data(CLASS_TO_KEY_MAP[class_name]):
+                short = clean(class_name, data) if clean else data
+                yield handle, short if short is data else DataDict(short)
+            return
         visible = self.__visible_handles(class_name)
         if class_name == "Person":
             self.__load_child_refs()
@@ -678,8 +737,63 @@ class RestrictedDb(DbReadBase):
         get_handles = self.__db.method("get_%s_handles", TABLES[class_name])
         return [handle for handle in get_handles() if handle in visible]
 
+    def __add_unlimited_methods(self, class_name: str) -> None:
+        """Add methods for a reader from whom no record is hidden.
+
+        Handles, counts and records that can't hold a birth date come straight
+        from the base database. The others pass `__sanitize`.
+        """
+        table, plural = TABLES[class_name], ITER_NAMES[class_name]
+        names = [
+            f"has_{table}_handle",
+            f"iter_{table}_handles",
+            f"get_{table}_handles",
+            f"get_number_of_{plural}",
+        ]
+        if class_name in BIRTH_DATE_CLASSES:
+            methods = {
+                f"get_{table}_from_handle": partial(self.__get_object, class_name),
+                f"get_{table}_from_gramps_id": partial(
+                    self.__get_object_from_id, class_name
+                ),
+                f"get_raw_{table}_data": partial(self.__get_raw, class_name),
+                f"_get_raw_{table}_from_id_data": partial(
+                    self.__get_raw_from_id, class_name
+                ),
+                f"_iter_raw_{table}_data": partial(self.__iter_raw, class_name),
+                f"get_{table}_cursor": lambda: Cursor(
+                    partial(self.__iter_raw, class_name)
+                ),
+                f"iter_{plural}": partial(self.__iter_objects, class_name),
+            }
+            if class_name in ("Person", "Family"):
+                methods[f"get_raw_{table}_data_many"] = partial(
+                    self.__get_raw_many, class_name
+                )
+            for name, method in methods.items():
+                setattr(self, name, method)
+        else:
+            names += [
+                f"get_{table}_from_handle",
+                f"get_{table}_from_gramps_id",
+                f"get_raw_{table}_data",
+                f"_get_raw_{table}_from_id_data",
+                f"_iter_raw_{table}_data",
+                f"get_{table}_cursor",
+                f"iter_{plural}",
+            ]
+        if class_name == "Media":
+            names.append("has_object_handle")
+        for name in names:
+            method = getattr(self.__db, name, None)
+            if method is not None:
+                setattr(self, name, method)
+
     def __add_methods(self, class_name: str) -> None:
         """Add the per-class methods, e.g. `get_person_from_handle`."""
+        if self.__policy.sees_everything:
+            self.__add_unlimited_methods(class_name)
+            return
         table = TABLES[class_name]
         methods = {
             f"get_{table}_from_handle": partial(self.__get_object, class_name),
@@ -742,6 +856,9 @@ class RestrictedDb(DbReadBase):
         This also skips objects that only reference the handle through
         something hidden, e.g. a private media reference.
         """
+        if self.__policy.sees_everything:
+            yield from self.__db.find_backlink_handles(handle, include_classes)
+            return
         for class_name, ref_handle in self.__db.find_backlink_handles(
             handle, include_classes
         ):
@@ -936,7 +1053,37 @@ class RestrictedDb(DbReadBase):
         same policy.
         """
         with context(self.__db) as db:
-            yield self if db is self.__db else RestrictedDb(db, self.__policy)
+            yield (
+                self
+                if db is self.__db
+                else RestrictedDb(db, self.__policy, self.__not_living)
+            )
+
+    def news_state(self) -> tuple[Optional[int], int]:
+        """Return the newest transaction's ID and the number of transactions."""
+        self.__require_all_records()
+        return self.__db.undodb.get_transactions_state()
+
+    def news(
+        self, page: int, pagesize: int, known_count: Optional[int] = None
+    ) -> tuple[list[dict], int]:
+        """Return the newest transactions without any old or new value.
+
+        This is all that such a reader gets of the tree's history.
+        """
+        self.__require_all_records()
+        return self.__db.undodb.get_transactions(
+            page=page,
+            pagesize=pagesize,
+            old_data=False,
+            new_data=False,
+            ascending=False,
+            known_count=known_count,
+        )
+
+    def __require_all_records(self) -> None:
+        if not self.__policy.sees_everything:
+            raise PermissionError("The history tells about hidden records")
 
     def is_open(self) -> bool:
         """Whether the base database is open."""

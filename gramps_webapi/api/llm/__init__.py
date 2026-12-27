@@ -38,6 +38,7 @@ from pydantic_ai.usage import UsageLimits
 
 from ...auth import get_person_link
 from ...single_tree import get_single_tree_id
+from ..birth_date_access import user_policy
 from ..util import abort_with_message, close_db, get_db_outside_request, get_logger
 from .agent import create_agent
 from .deps import AgentDeps, Proposal
@@ -80,7 +81,10 @@ def clean_answer(answer: str, tree: str, include_private: bool, user_id: str) ->
     if not _LINK.search(answer):
         return answer
     db_handle = get_db_outside_request(
-        tree=tree, view_private=include_private, readonly=True, user_id=user_id
+        tree=tree,
+        policy=user_policy(tree, user_id, include_private),
+        readonly=True,
+        user_id=user_id,
     )
     try:
 
@@ -257,7 +261,10 @@ def user_person_instructions(
     if not handle or (user_tree or get_single_tree_id()) != tree:
         return None
     db_handle = get_db_outside_request(
-        tree=tree, view_private=include_private, readonly=True, user_id=user_id
+        tree=tree,
+        policy=user_policy(tree, user_id, include_private),
+        readonly=True,
+        user_id=user_id,
     )
     try:
         # a restricted database hides private people
@@ -354,7 +361,7 @@ def answer_with_agent(
 
     deps = AgentDeps(
         tree=tree,
-        include_private=include_private,
+        policy=user_policy(tree, user_id, include_private),
         max_context_length=max_context_length,
         user_id=user_id,
         progress_callback=progress_callback,

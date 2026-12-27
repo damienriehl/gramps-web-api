@@ -39,6 +39,7 @@ from ...auth.const import (
     PERM_VIEW_PRIVATE,
 )
 from ...types import ResponseReturnValue
+from ..access import RestrictedDb
 from ..auth import require_permissions
 from ..cache import get_user_dict
 from ..tasks import (
@@ -201,9 +202,7 @@ class NewsQueryArgs(Schema):
     """Query arguments for GET /news/."""
 
     page = fields.Integer(load_default=1, validate=validate.Range(min=1))
-    pagesize = fields.Integer(
-        load_default=20, validate=validate.Range(min=1, max=100)
-    )
+    pagesize = fields.Integer(load_default=20, validate=validate.Range(min=1, max=100))
 
 
 class NewsResource(ProtectedResource):
@@ -213,20 +212,30 @@ class NewsResource(ProtectedResource):
     def get(self, args: Dict) -> Response:
         """Return the newest transactions, without messages and contents."""
         require_permissions([PERM_VIEW_PRIVATE])
-        undodb = get_db_handle().undodb
-        max_id, count = undodb.get_transactions_state()
+        db_handle = get_db_handle()
+        restricted = isinstance(db_handle, RestrictedDb)
+        max_id, count = (
+            db_handle.news_state()
+            if restricted
+            else db_handle.undodb.get_transactions_state()
+        )
         own_id = get_jwt_identity()
         etag = transactions_etag({**args, "news": own_id}, max_id, count)
         if etag_unchanged(etag):
             return transactions_response(None, count=count, etag=etag)
-        transactions, count = undodb.get_transactions(
-            page=args["page"],
-            pagesize=args["pagesize"],
-            old_data=False,
-            new_data=False,
-            ascending=False,
-            known_count=count,
-        )
+        if restricted:
+            transactions, count = db_handle.news(
+                page=args["page"], pagesize=args["pagesize"], known_count=count
+            )
+        else:
+            transactions, count = db_handle.undodb.get_transactions(
+                page=args["page"],
+                pagesize=args["pagesize"],
+                old_data=False,
+                new_data=False,
+                ascending=False,
+                known_count=count,
+            )
         user_dict = get_user_dict(transaction_user_ids(transactions))
         news = [
             news_transaction(transaction, user_dict, own_id)

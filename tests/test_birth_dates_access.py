@@ -1,0 +1,788 @@
+"""Who sees the day of a birth, and what keeps it in the tree."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import time
+from unittest.mock import patch
+
+import pytest
+from gramps.gen.db import DbTxn
+from gramps.gen.lib import ChildRef, Date, Event, EventRef, EventType, Family, Person
+
+from gramps_webapi.api import birth_date_access
+from gramps_webapi.api.access import AccessPolicy, RestrictedDb
+from gramps_webapi.api.access.birth_date_gate import BirthDateGate, BirthDateReader
+from gramps_webapi.auth import modify_user
+from gramps_webapi.auth.const import PERMISSIONS, ROLE_EDITOR, ROLE_MEMBER
+
+from .birth_date_tree import MONTH, YEAR, open_site
+
+DAY = 23
+FULL = [DAY, MONTH, YEAR, False]
+SHORT = [0, MONTH, YEAR, False]
+FULL_VIEW = ("owner", "editor")
+RELATIVES = ("contributor", "member", "claims", "self", "mother")
+
+
+@pytest.fixture(name="site")
+def fixture_site(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("access")
+    return open_site(f"birthdays_{folder.name}", DAY, folder)
+
+
+@pytest.fixture(scope="module", name="shared")
+def fixture_shared(tmp_path_factory):
+    """A site for tests that change nothing."""
+    return open_site("birthdays_shared", DAY, tmp_path_factory.mktemp("shared"))
+
+
+def day_of(site, user, event="e-child"):
+    """The day that this account gets for an event, 0 if none."""
+    answer = site.get(user, f"/api/events/{event}")
+    assert answer.status_code == 200, answer.get_data(as_text=True)
+    return answer.get_json()["date"]["dateval"][0]
+
+
+def days(site, user, *events):
+    return {event: day_of(site, user, event) for event in events}
+
+
+# who
+
+
+def test_who_sees_the_day(shared):
+    shared.list_readers()
+    for user in FULL_VIEW:
+        assert set(days(shared, user, *shared.tree.hidden_events[:4]).values()) == {DAY}
+    for user in ("contributor", "member", "claims", "guest"):
+        # a visitor does not even get an event that belongs to nobody
+        events = [
+            event
+            for event in shared.tree.hidden_events
+            if (user, event) != ("guest", "e-orphan")
+        ]
+        assert set(days(shared, user, *events).values()) == {0}
+    # one's own birth and nobody else's
+    seen = days(shared, "self", *shared.tree.hidden_events)
+    assert {event for event, day in seen.items() if day} == {"e-child"}
+    # one's own and those of the children, also of twins who share the event
+    seen = days(shared, "mother", *shared.tree.hidden_events)
+    assert {event for event, day in seen.items() if day} == {
+        "e-child",
+        "e-twins",
+        "e-mother",
+    }
+    # the dead, and those born too long ago
+    for user in ("guest", *RELATIVES):
+        assert days(shared, user, "e-dead", "e-old", "e-death", "e-wedding") == {
+            "e-dead": 11,
+            "e-old": 13,
+            "e-death": 9,
+            "e-wedding": 21,
+        }
+
+
+def test_what_a_short_date_looks_like(shared):
+    event = shared.get("member", "/api/events/e-twins?profile=all").get_json()
+    assert event["date"]["dateval"] == SHORT
+    assert event["date"]["text"] == ""
+    assert event["date"]["sortval"] == Date(YEAR, MONTH, 0).sortval
+    assert event["profile"]["date"] == "1987-05"
+    ranged = shared.get("member", "/api/events/e-range").get_json()["date"]
+    assert (ranged["dateval"], ranged["modifier"]) == (SHORT, Date.MOD_NONE)
+    words = shared.get("member", "/api/events/e-words").get_json()["date"]
+    assert (words["dateval"], words["text"]) == ([0, 0, YEAR, False], "")
+    person = shared.get("member", "/api/people/p-child?profile=all").get_json()
+    assert person["primary_name"]["date"]["dateval"] == SHORT
+    assert person["event_ref_list"][1]["attribute_list"][0]["value"] == "22"
+    assert person["profile"]["birth"]["date"] == "1987-05"
+    # the people around them stay as they are
+    full = shared.get("owner", "/api/people/p-child").get_json()
+    for key in set(full) - {"primary_name", "alternate_names", "event_ref_list"}:
+        assert person[key] == full[key], key
+
+
+@pytest.mark.parametrize(
+    "setting,day",
+    [("full", DAY), ("month", 0), ("", 0), ("Full", 0), (None, 0), ("off", 0)],
+)
+def test_only_the_exact_word_switches_it_off(shared, setting, day):
+    with patch.dict(shared.app.config, {"LIVING_BIRTH_DATES": setting}):
+        assert day_of(shared, "member") == day
+
+
+def test_without_the_number_only_a_death_shows_the_day(shared):
+    for value in (None, "", "a hundred", True, 0, -5):
+        with patch.dict(shared.app.config, {"LIVING_YEARS": value}):
+            assert days(shared, "member", "e-old", "e-dead") == {
+                "e-old": 0,
+                "e-dead": 11,
+            }
+
+
+def test_more_birth_types(shared):
+    assert day_of(shared, "member", "e-school") == 3
+    with patch.dict(shared.app.config, {"LIVING_BIRTH_TYPES": "party, graduation"}):
+        # a standard type is never one of the custom names
+        assert day_of(shared, "member", "e-school") == 3
+        assert day_of(shared, "member", "e-naming") == 0
+
+
+# confirmed relatives
+
+
+def test_nobody_is_confirmed_without_a_fresh_list(shared):
+    shared.list_readers()
+    assert day_of(shared, "self") == DAY
+    now = time.time()
+    for written_at in (now - 301, now + 3600, "now", None):
+        if written_at is not None:
+            shared.list_readers(written_at=written_at)
+        else:
+            os.remove(shared.readers_path)
+        assert day_of(shared, "self") == 0
+        assert day_of(shared, "mother") == 0
+    for content in ("", "{", "[]", '{"version": 2}', '{"version": 1, "readers": []}'):
+        with open(shared.readers_path, "w", encoding="utf-8") as file:
+            file.write(content)
+        assert day_of(shared, "self") == 0
+    shared.list_readers()
+    assert day_of(shared, "self") == DAY
+
+
+def test_the_list_has_to_name_the_same_person(shared):
+    shared.list_readers(self={"person": "p-cousin"})
+    assert day_of(shared, "self") == 0
+    assert day_of(shared, "self", "e-cousin") == 0
+    for broken in ({"families": "x"}, {"children": []}, {"children": {"f": 3}}):
+        shared.list_readers(self=broken)
+        assert day_of(shared, "self") == 0
+    shared.list_readers()
+
+
+def test_a_link_that_the_parent_added_does_not_count(shared):
+    shared.list_readers(mother={"children": {"f-home": ["p-child"]}})
+    assert days(shared, "mother", "e-child", "e-twins", "e-mother") == {
+        "e-child": 0,
+        "e-twins": DAY,
+        "e-mother": DAY,
+    }
+    shared.list_readers(mother={"families": ["f-home"]})
+    assert days(shared, "mother", "e-child", "e-twins", "e-mother") == {
+        "e-child": 0,
+        "e-twins": 0,
+        "e-mother": DAY,
+    }
+    shared.list_readers()
+    assert day_of(shared, "mother") == DAY
+
+
+def _add_child(site, family_handle, child_handle, user):
+    """Link a child as the server does it for this account."""
+    from gramps_webapi.dbmanager import WebDbManager
+
+    with site.app.app_context():
+        state = WebDbManager(dirname=site.tree_id).get_db(
+            readonly=False, user_id=site.user_ids[user]
+        )
+        db = state.db
+        with DbTxn("link", db) as trans:
+            family = db.get_family_from_handle(family_handle)
+            ref = ChildRef()
+            ref.set_reference_handle(child_handle)
+            family.add_child_ref(ref)
+            db.commit_family(family, trans)
+            child = db.get_person_from_handle(child_handle)
+            child.add_parent_family_handle(family_handle)
+            db.commit_person(child, trans)
+        db.close()
+
+
+def test_a_new_link_waits_for_the_next_list(site):
+    """The companion may not have written yet that the parent added it."""
+    site.list_readers()
+    assert day_of(site, "mother", "e-cousin") == 0
+    time.sleep(0.05)
+    _add_child(site, "f-home", "p-cousin", "owner")
+    assert day_of(site, "mother", "e-cousin") == 0
+    # The next list says that nothing of it was the parent's own doing.
+    time.sleep(0.05)
+    site.list_readers()
+    assert day_of(site, "mother", "e-cousin") == DAY
+
+
+def test_a_link_written_by_the_account_itself_never_counts(site):
+    """An account that could write once may have made itself a parent."""
+    _add_child(site, "f-home", "p-cousin", "mother")
+    time.sleep(0.05)
+    site.list_readers()
+    assert days(site, "mother", "e-cousin", "e-child", "e-mother") == {
+        "e-cousin": 0,
+        "e-child": 0,
+        "e-mother": DAY,
+    }
+
+
+def test_all_three_records_have_to_agree(site):
+    with site.database() as db, DbTxn("half a link", db) as trans:
+        family = Family()
+        family.set_handle("f-claimed")
+        family.set_mother_handle("p-mother")
+        ref = ChildRef()
+        ref.set_reference_handle("p-cousin")
+        family.add_child_ref(ref)
+        db.add_family(family, trans)
+        mother = db.get_person_from_handle("p-mother")
+        mother.add_family_handle("f-claimed")
+        db.commit_person(mother, trans)
+    time.sleep(0.05)
+    site.list_readers()
+    assert day_of(site, "mother", "e-cousin") == 0
+    assert day_of(site, "mother", "e-child") == DAY
+
+
+def test_a_new_person_link_ends_the_view(site):
+    assert day_of(site, "self") == DAY
+    with site.app.app_context():
+        modify_user(name="self", person_handle="p-cousin")
+    # before the companion's next list
+    assert days(site, "self", "e-child", "e-cousin") == {"e-child": 0, "e-cousin": 0}
+
+
+def test_a_role_change_changes_the_view(site):
+    assert day_of(site, "member") == 0
+    with site.app.app_context():
+        modify_user(name="member", role=ROLE_EDITOR)
+    site.login("member")
+    assert day_of(site, "member") == DAY
+    with site.app.app_context():
+        modify_user(name="member", role=ROLE_MEMBER)
+    site.login("member")
+    assert day_of(site, "member") == 0
+
+
+# living and dead
+
+
+def test_death_and_its_undo(site):
+    assert day_of(site, "member") == 0
+    with site.database() as db, DbTxn("death", db) as trans:
+        event = Event()
+        event.set_handle("e-new-death")
+        event.set_type(EventType.DEATH)
+        db.add_event(event, trans)
+        person = db.get_person_from_handle("p-child")
+        before = copy.deepcopy(person)
+        ref = EventRef()
+        ref.set_reference_handle("e-new-death")
+        person.set_death_ref(ref)
+        db.commit_person(person, trans)
+    assert day_of(site, "member") == DAY
+    with site.database() as db, DbTxn("undo", db) as trans:
+        db.commit_person(before, trans)
+    assert day_of(site, "member") == 0
+
+
+def test_a_shared_event_with_one_living_person_is_short(site):
+    with site.database() as db, DbTxn("death", db) as trans:
+        person = db.get_person_from_handle("p-twin1")
+        ref = EventRef()
+        ref.set_reference_handle("e-death")
+        person.set_death_ref(ref)
+        db.commit_person(person, trans)
+    assert day_of(site, "member", "e-twins") == 0
+
+
+def test_single_lookups_and_the_whole_list_agree(shared):
+    with shared.database() as db:
+
+        class Kept:
+            value = None
+
+            def get(self):
+                return self.value
+
+            def keep(self, found):
+                self.value = found
+
+            def own(self, reader):
+                return None
+
+            def keep_own(self, reader, own):
+                pass
+
+        def answers(gate, limit):
+            with patch(
+                "gramps_webapi.api.access.birth_date_gate.SINGLE_LOOKUPS", limit
+            ):
+                return [
+                    json.dumps(
+                        dict(gate.clean(kind, _raw(db, kind, handle))), default=str
+                    )
+                    for kind, handles in (
+                        ("Event", shared.tree.events),
+                        ("Person", shared.tree.people),
+                        ("Family", shared.tree.families),
+                    )
+                    for handle in handles
+                ]
+
+        kept = Kept()
+        single = answers(BirthDateGate(db, living_years=100), 1000)
+        at_once = answers(BirthDateGate(db, living_years=100, shared=kept), 0)
+        assert kept.value is not None
+        later = answers(BirthDateGate(db, living_years=100, shared=kept), 1000)
+        assert single == at_once == later
+
+
+def _raw(db, class_name, handle):
+    from gramps.gen.db.dbconst import CLASS_TO_KEY_MAP
+
+    data = dict(db._get_raw_data(CLASS_TO_KEY_MAP[class_name], handle))
+    data.pop("_object", None)
+    return data
+
+
+# every way to read the database
+
+
+def test_every_read_method(shared):
+    """No method of the restricted database returns the day in any form."""
+    with shared.database() as base:
+        db = RestrictedDb(base, AccessPolicy(view_private=True, living_years=100))
+        handles = shared.tree.hidden_events
+        event_key, person_key = 1, 0
+        from gramps.gen.db.dbconst import EVENT_KEY, PERSON_KEY
+
+        event_key, person_key = EVENT_KEY, PERSON_KEY
+
+        def id_of(handle):
+            return base.get_event_from_handle(handle).gramps_id
+
+        from gramps.gen.lib.json_utils import object_to_string
+
+        results = {
+            "from_handle": [
+                object_to_string(db.get_event_from_handle(h)) for h in handles
+            ],
+            "from_id": [
+                object_to_string(db.get_event_from_gramps_id(id_of(h))) for h in handles
+            ],
+            "raw": [str(db.get_raw_event_data(h)) for h in handles],
+            "raw_key": [str(db._get_raw_data(event_key, h)) for h in handles],
+            "raw_id": [
+                str(db._get_raw_from_id_data(event_key, id_of(h))) for h in handles
+            ],
+            "raw_event_id": [
+                str(db._get_raw_event_from_id_data(id_of(h))) for h in handles
+            ],
+            "iter": [
+                object_to_string(e) for e in db.iter_events() if e.handle in handles
+            ],
+            "iter_raw": [
+                str(d) for h, d in db._iter_raw_data(event_key) if h in handles
+            ],
+            "iter_raw_event": [
+                str(d) for h, d in db._iter_raw_event_data() if h in handles
+            ],
+            "cursor": [str(d) for h, d in db.get_event_cursor() if h in handles],
+            "people": [str(d) for _, d in db._iter_raw_data(person_key)],
+            "people_many": [
+                str(d) for _, d in db.get_raw_person_data_many(shared.tree.people)
+            ],
+            "families_many": [
+                str(d) for _, d in db.get_raw_family_data_many(shared.tree.families)
+            ],
+        }
+        for name, texts in results.items():
+            assert texts, name
+            for text in texts:
+                compact = text.replace(" ", "")
+                assert f"[{DAY},{MONTH}," not in compact, name
+                assert f"{DAY}th" not in text and f"{DAY} days" not in text, name
+        # what a day would still be found in
+        assert str(Date(YEAR, MONTH, DAY).sortval) not in str(results)
+        # the base database itself is out of reach
+        for attribute in ("db", "dbapi", "undodb"):
+            assert not hasattr(db, attribute), attribute
+        assert db.basedb is db
+
+
+def test_what_has_no_birth_date_is_passed_on(shared):
+    with shared.database() as base:
+        db = RestrictedDb(base, AccessPolicy(view_private=True, living_years=100))
+        assert db.get_number_of_people() == base.get_number_of_people()
+        assert list(db.iter_event_handles()) == list(base.iter_event_handles())
+        assert sorted(db.find_backlink_handles("pl-town")) == sorted(
+            base.find_backlink_handles("pl-town")
+        )
+        assert db.get_place_from_handle("pl-town").handle == "pl-town"
+        assert db.has_note_handle("n-town") and not db.has_note_handle("missing")
+
+
+# policies
+
+
+def test_policies_by_role(shared):
+    with shared.app.test_request_context():
+        for role, permissions in PERMISSIONS.items():
+            policy = birth_date_access.make_policy(permissions)
+            assert policy.full_birth_dates is (role >= ROLE_EDITOR), role
+            assert policy.view_private is (role >= ROLE_MEMBER), role
+        assert AccessPolicy.everything().is_unlimited
+        assert not AccessPolicy(view_private=True).is_unlimited
+
+
+def test_work_for_a_user_reads_the_role_again(site):
+    with site.app.app_context():
+
+        def policy(user, view_private=True):
+            return birth_date_access.user_policy(
+                site.tree_id, site.user_ids[user], view_private
+            )
+
+        assert policy("editor").is_unlimited
+        assert not policy("member").full_birth_dates
+        assert policy("self").reader.person == "p-child"
+        assert policy("claims").reader is None
+        # never more than the request was allowed
+        assert not policy("editor", view_private=False).view_private
+        assert not policy("editor", view_private=False).full_birth_dates
+        modify_user(name="editor", role=ROLE_MEMBER)
+        assert not policy("editor").full_birth_dates
+        unknown = birth_date_access.user_policy(site.tree_id, "nobody", True)
+        assert not unknown.full_birth_dates
+
+
+def test_nobody_below_editor_gets_a_database_to_write(site):
+    from gramps_webapi.api.util import get_db_outside_request
+
+    with site.app.test_request_context():
+        with pytest.raises(Exception) as error:
+            get_db_outside_request(
+                site.tree_id,
+                AccessPolicy(view_private=True),
+                readonly=False,
+                user_id=site.user_ids["member"],
+            )
+        assert error.value.code == 403
+    event = site.get("member", "/api/events/e-child").get_json()
+    for user in RELATIVES:
+        answer = site.client.put(
+            "/api/events/e-child", json=event, headers=site.headers[user]
+        )
+        assert answer.status_code == 403
+
+
+# caches
+
+
+CACHED = [
+    "/api/events/?profile=all",
+    "/api/people/?extend=all&profile=all",
+    "/api/people/p-child?extend=all&profile=all",
+    "/api/people/p-child/timeline",
+    "/api/families/f-home/timeline",
+    "/api/timelines/people/",
+    "/api/facts/",
+    "/api/places/pl-town?profile=all,references&extend=all",
+]
+ORDERS = [
+    ("owner", "member", "self", "mother", "claims", "contributor", "guest", "owner"),
+    ("member", "owner", "member", "mother", "self", "member"),
+]
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_no_answer_reaches_another_kind_of_reader(site, order):
+    expected = {}
+    for url in CACHED:
+        for user in dict.fromkeys(order):
+            with patch("gramps_webapi.api.cache.skip_cache_condition_request"):
+                expected[url, user] = site.get(
+                    user, f"{url}{'&' if '?' in url else '?'}locale=en"
+                ).get_data()
+    # now with one URL for all
+    for url in CACHED:
+        tags = {}
+        for user in order:
+            answer = site.get(user, url)
+            if user == "guest" and answer.status_code == 403:
+                continue
+            assert answer.status_code == 200
+            full = f"[{DAY},{MONTH}" in answer.get_data(as_text=True).replace(" ", "")
+            if user in ("member", "claims", "contributor", "guest"):
+                assert not full, (url, user)
+            tags[user] = answer.headers.get("ETag")
+        for user, tag in tags.items():
+            for other in tags:
+                answer = site.get(other, url, headers={"If-None-Match": tag})
+                same_view = (other in FULL_VIEW) == (user in FULL_VIEW)
+                if not same_view and other != "guest":
+                    assert answer.status_code == 200, (url, user, other)
+
+
+def test_confirmed_relatives_share_answers_without_dates(site):
+    def tags(url):
+        return {
+            user: site.get(user, url).headers["ETag"]
+            for user in ("member", "self", "mother")
+        }
+
+    for url in (
+        "/api/people/?keys=handle,gramps_id,family_list,death_ref_index",
+        "/api/families/?keys=handle,father_handle,mother_handle,child_ref_list",
+    ):
+        assert len(set(tags(url).values())) == 1, url
+    for url in (
+        "/api/people/",
+        "/api/people/?keys=handle,primary_name",
+        "/api/people/?keys=handle&sort=birth",
+        "/api/people/?keys=",
+        "/api/people/?keys=handle&profile=all",
+        "/api/events/?keys=handle",
+        "/api/people/p-child?keys=handle",
+    ):
+        assert len(set(tags(url).values())) == 3, url
+
+
+def test_the_year_is_part_of_the_key(site):
+    url = "/api/events/?keys=handle,date"
+    first = site.get("member", url).headers["ETag"]
+    assert site.get("member", url).headers["ETag"] == first
+    with (
+        patch("gramps_webapi.api.access.policy.current_year", return_value=2150),
+        patch(
+            "gramps_webapi.api.access.birth_date_gate.current_year", return_value=2150
+        ),
+        patch("gramps_webapi.api.birth_date_access.current_year", return_value=2150),
+    ):
+        later = site.get("member", url)
+        assert later.headers["ETag"] != first
+        # by then nobody without a death counts as living
+        assert f"[{DAY},{MONTH}" in later.get_data(as_text=True).replace(" ", "")
+
+
+def test_the_kept_list_follows_the_tree(site):
+    site.get("member", "/api/events/")
+    assert len(birth_date_access._not_living_memo) <= 1
+    test_death_and_its_undo(site)
+
+
+def test_switched_off_nothing_is_kept_and_keys_are_the_old_ones(shared):
+    from gramps_webapi.api.cache import make_cache_key_request
+
+    with patch.dict(shared.app.config, {"LIVING_BIRTH_DATES": "full"}):
+        for user, ending in (("member", "1"), ("owner", "1"), ("guest", "guest-2")):
+            with shared.app.test_request_context(
+                "/api/events/", headers=shared.headers[user]
+            ):
+                from flask_jwt_extended import verify_jwt_in_request
+
+                verify_jwt_in_request()
+                assert make_cache_key_request().endswith(ending)
+                assert "month" not in make_cache_key_request()
+
+
+# the edit wall
+
+
+def put(site, user, url, body, **kwargs):
+    return site.client.put(url, json=body, headers=site.headers[user], **kwargs)
+
+
+def test_a_stale_page_can_not_save_the_short_date(site):
+    """A relative loads the record, becomes an editor, and saves the old page."""
+    before = site.stored("event", "e-child")
+    page = site.get("member", "/api/events/e-child").get_json()
+    with site.app.app_context():
+        modify_user(name="member", role=ROLE_EDITOR)
+    site.login("member")
+    page["description"] = "a new description"
+    answer = put(site, "member", "/api/events/e-child", page)
+    assert answer.status_code == 409
+    assert answer.get_json()["error"]["reason"] == "less_exact"
+    assert site.stored("event", "e-child") == before
+    # what the editor sees is full, and saving that works
+    page = site.get("member", "/api/events/e-child").get_json()
+    page["description"] = "a new description"
+    assert put(site, "member", "/api/events/e-child", page).status_code == 200
+    assert day_of(site, "owner") == DAY
+    # meant so
+    page["date"].update(dateval=SHORT, sortval=0)
+    assert put(site, "member", "/api/events/e-child", page).status_code == 409
+    url = "/api/events/e-child?less_exact=1"
+    assert put(site, "member", url, page).status_code == 200
+    assert day_of(site, "owner") == 0
+
+
+def test_other_changes_of_the_date_are_not_held_up(site):
+    page = site.get("editor", "/api/events/e-child").get_json()
+    for value in ([24, MONTH, YEAR, False], [0, 6, YEAR, False], [0, 0, YEAR, False]):
+        page["date"]["dateval"] = value
+        assert put(site, "editor", "/api/events/e-child", page).status_code == 200
+    # an event that is no birth
+    page = site.get("editor", "/api/events/e-wedding").get_json()
+    page["date"]["dateval"] = [0, 6, 2014, False]
+    assert put(site, "editor", "/api/events/e-wedding", page).status_code == 200
+
+
+@pytest.mark.parametrize("kind,handle", [("people", "p-child"), ("families", "f-home")])
+def test_a_stale_page_can_not_save_short_names_and_ages(site, kind, handle):
+    table = {"people": "person", "families": "family"}[kind]
+    before = site.stored(table, handle)
+    page = site.get("member", f"/api/{kind}/{handle}").get_json()
+    url = f"/api/{kind}/{handle}"
+    assert put(site, "editor", url, page).status_code == 409
+    assert site.stored(table, handle) == before
+    page = site.get("editor", url).get_json()
+    assert put(site, "editor", url, page).status_code == 200
+    assert (
+        json.loads(site.stored(table, handle)).items()
+        >= {k: v for k, v in json.loads(before).items() if k != "change"}.items()
+    )
+
+
+def test_transactions_can_not_lose_the_day(site):
+    before = site.stored("event", "e-child")
+    full = json.loads(before)
+    short = {**full, "date": {**full["date"], "dateval": SHORT, "sortval": 0}}
+
+    def item(old):
+        return [
+            {
+                "type": "update",
+                "_class": "Event",
+                "handle": "e-child",
+                "old": old,
+                "new": short,
+            }
+        ]
+
+    # the sender does not know the stored record
+    answer = site.post("editor", "/api/transactions/", json=item(short))
+    assert answer.status_code == 400
+    answer = site.post("editor", "/api/transactions/?force=1", json=item(short))
+    assert answer.status_code == 409
+    answer = site.post(
+        "editor", "/api/transactions/?force=1&background=1", json=item(short)
+    )
+    assert answer.status_code == 409
+    assert site.stored("event", "e-child") == before
+    # the sender knows it, as the companion does after an admin's decision
+    done = site.post("editor", "/api/transactions/", json=item(full))
+    assert done.status_code == 200
+    assert day_of(site, "owner") == 0
+    # and the way back restores the day
+    undo = site.post("editor", "/api/transactions/?undo=1", json=done.get_json())
+    assert undo.status_code == 200
+    restored, original = (
+        json.loads(t) for t in (site.stored("event", "e-child"), before)
+    )
+    assert {**restored, "change": 0} == {**original, "change": 0}
+
+
+def test_a_contributor_can_add_but_not_replace(site):
+    event = {"_class": "Event", "type": {"_class": "EventType", "string": "Birth"}}
+    event["date"] = {"_class": "Date", "dateval": [5, 6, 1999, False]}
+    added = site.post("contributor", "/api/events/", json=event)
+    assert added.status_code == 201
+    handle = added.get_json()[0]["handle"]
+    # nobody is known to be its subject, so it is short from now on
+    assert day_of(site, "contributor", handle) == 0
+    assert day_of(site, "owner", handle) == 5
+    before = site.stored("event", "e-child")
+    for body in ({**event, "handle": "e-child"},):
+        for url in ("/api/events/", "/api/objects/"):
+            answer = site.post(
+                "contributor", url, json=[body] if "objects" in url else body
+            )
+            assert answer.status_code >= 400
+            assert str(DAY) not in answer.get_data(as_text=True)
+    assert site.stored("event", "e-child") == before
+
+
+# news, calendar, metadata, verify
+
+
+def test_news_still_works(site):
+    page = site.get("editor", "/api/events/e-wedding").get_json()
+    page["description"] = "changed"
+    put(site, "editor", "/api/events/e-wedding", page)
+    for user in ("member", "self", "contributor"):
+        news = site.get(user, "/api/news/")
+        assert news.status_code == 200
+        assert news.get_json()[0]["changes"][0]["obj_handle"] == "e-wedding"
+        assert (
+            news.headers["X-Total-Count"]
+            == site.get("owner", "/api/news/").headers["X-Total-Count"]
+        )
+    assert site.get("guest", "/api/news/").status_code == 403
+
+
+def test_calendar_has_the_month(shared):
+    def calendar(user):
+        token = shared.post(user, "/api/users/-/access-tokens/anniversaries_ics/")
+        answer = shared.client.get(
+            f"/api/anniversaries.ics?token={token.get_json()['token']}"
+        )
+        assert answer.status_code == 200
+        return answer.get_data(as_text=True).replace("\r\n ", "")
+
+    member, owner = calendar("member"), calendar("owner")
+    assert "UID:e-child@" in owner and "Birthday this month" not in owner
+    assert f"{MONTH:02d}{DAY}" in owner
+    assert "UID:e-child-month@" in member and "UID:e-child@" not in member
+    assert "SUMMARY:Birthday this month: " in member
+    entry = member.split("UID:e-child-month@")[1].split("END:VEVENT")[0]
+    assert f"DTSTART;VALUE=DATE:{time.gmtime().tm_year - 1}{MONTH:02d}01" in entry
+    # A calendar does not know whose it is, and stays the same from day to day.
+    assert "UID:e-child-month@" in calendar("self")
+
+
+def test_metadata_tells_the_site(shared):
+    flag = "living_birth_dates_month"
+    for user, value in (("member", True), ("self", True), ("editor", False)):
+        assert shared.get(user, "/api/metadata/").get_json()[flag] is value
+    member = shared.get("member", "/api/metadata/").get_json()
+    owner = shared.get("owner", "/api/metadata/").get_json()
+    assert set(member) == set(owner)
+    assert member["database"] == owner["database"]
+    with patch.dict(shared.app.config, {"LIVING_BIRTH_DATES": "full"}):
+        assert flag not in shared.get("member", "/api/metadata/").get_json()
+
+
+def test_switched_off_is_the_same_for_all_with_private_view(shared):
+    with patch.dict(shared.app.config, {"LIVING_BIRTH_DATES": "full"}):
+        for url in (*CACHED, "/api/events/e-child?profile=all"):
+            assert (
+                shared.get("member", url).get_data()
+                == shared.get("owner", url).get_data()
+            )
+        assert shared.post("member", "/api/trees/-/verify").status_code == 201
+
+
+def test_a_missing_linked_person_is_no_error(site):
+    with site.database() as db, DbTxn("remove", db) as trans:
+        db.remove_person("p-child", trans)
+    assert site.get("self", "/api/events/e-mother").status_code == 200
+    assert day_of(site, "self", "e-mother") == 0
+
+
+def test_reader_keys_differ():
+    base = BirthDateReader("u", "p")
+    keys = {
+        reader.cache_key()
+        for reader in (
+            base,
+            BirthDateReader("u2", "p"),
+            BirthDateReader("u", "p2"),
+            BirthDateReader("u", "p", frozenset({"f"})),
+            BirthDateReader("u", "p", frozenset(), frozenset({("f", "c")})),
+            BirthDateReader("u", "p", current=True),
+        )
+    }
+    assert len(keys) == 6

@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
+from gramps_webapi.api.access import AccessPolicy
 from gramps_webapi.api.llm.agent import (
     OMITTED_TOOL_RESULT,
     _compact_history,
@@ -143,7 +144,7 @@ def test_model_keeps_first_question(monkeypatch):
     agent = create_agent("gpt-4o-mini")
     deps = AgentDeps(
         tree="tree",
-        include_private=False,
+        policy=AccessPolicy(view_private=False, referenced_only=True),
         max_context_length=CONTEXT_LENGTH,
         user_id="user",
     )

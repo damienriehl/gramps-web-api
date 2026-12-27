@@ -28,6 +28,7 @@ from unittest.mock import MagicMock, patch
 
 from werkzeug.exceptions import HTTPException
 
+from gramps_webapi.api.access import AccessPolicy
 from gramps_webapi.api.llm import clean_answer
 from gramps_webapi.api.llm.tools import (
     _describe_error,
@@ -140,7 +141,7 @@ class FilterToolTestCase(unittest.TestCase):
         self.ctx = MagicMock()
         self.ctx.deps = AgentDeps(
             tree=TEST_TREE,
-            include_private=True,
+            policy=AccessPolicy.everything(),
             max_context_length=50000,
             user_id="test_user",
         )
@@ -160,7 +161,9 @@ class TestFilterPeopleTool(FilterToolTestCase):
         self.assertCountEqual(_result_ids(result), ["I1790", "I0044", "I0253", "I0364"])
 
     def test_query_without_private(self):
-        self.ctx.deps.include_private = False
+        self.ctx.deps.policy = AccessPolicy(
+            view_private=False, referenced_only=True, full_birth_dates=True
+        )
         result = self._call(
             filter_people, query="Date('1855') <= birth.date.sortval < Date('1856')"
         )
@@ -196,7 +199,9 @@ class TestFilterPeopleTool(FilterToolTestCase):
                 self.assertEqual(_result_ids(by_query), _result_ids(by_parameter))
 
     def test_located_in_without_private(self):
-        self.ctx.deps.include_private = False
+        self.ctx.deps.policy = AccessPolicy(
+            view_private=False, referenced_only=True, full_birth_dates=True
+        )
         result = self._call(filter_people, query="located_in(birth.place, 'Llano')")
         self.assertCountEqual(_result_ids(result), ["I0001", "I0002", "I0003"])
 
@@ -449,7 +454,7 @@ class TestSearchFulltext(unittest.TestCase):
         self.ctx = MagicMock()
         self.ctx.deps = AgentDeps(
             tree=TEST_TREE,
-            include_private=True,
+            policy=AccessPolicy.everything(),
             max_context_length=50000,
             user_id="test_user",
         )
@@ -483,7 +488,9 @@ class TestSearchFulltext(unittest.TestCase):
         self.assertIn("filter_people", result)
 
     def test_without_private(self):
-        self.ctx.deps.include_private = False
+        self.ctx.deps.policy = AccessPolicy(
+            view_private=False, referenced_only=True, full_birth_dates=True
+        )
         result = self._search(query="Garner", object_type="Person", max_results=3)
         self.assertNotIn("Error", result)
         self.assertIn("/person/", result)
@@ -503,7 +510,9 @@ class TestSearchFulltext(unittest.TestCase):
     def test_private_attribute(self):
         result = self._search(query="Big Louie", object_type="Person")
         self.assertIn("123-456-7890", result)
-        self.ctx.deps.include_private = False
+        self.ctx.deps.policy = AccessPolicy(
+            view_private=False, referenced_only=True, full_birth_dates=True
+        )
         result = self._search(query="Big Louie", object_type="Person")
         self.assertIn("(/person/I0044)", result)
         self.assertNotIn("123-456-7890", result)
@@ -540,7 +549,7 @@ class TestGetNote(unittest.TestCase):
         self.ctx = MagicMock()
         self.ctx.deps = AgentDeps(
             tree=TEST_TREE,
-            include_private=True,
+            policy=AccessPolicy.everything(),
             max_context_length=50000,
             user_id="test_user",
         )
@@ -607,7 +616,7 @@ class TestGetPerson(unittest.TestCase):
         self.ctx = MagicMock()
         self.ctx.deps = AgentDeps(
             tree=TEST_TREE,
-            include_private=True,
+            policy=AccessPolicy.everything(),
             max_context_length=50000,
             user_id="test_user",
         )
@@ -649,7 +658,7 @@ class TestGetFamily(unittest.TestCase):
         with TEST_APP.app_context():
             db = get_db_outside_request(
                 tree=TEST_TREE,
-                view_private=True,
+                policy=AccessPolicy.everything(),
                 readonly=True,
                 user_id="test_user",
             )
@@ -665,7 +674,7 @@ class TestGetFamily(unittest.TestCase):
         self.ctx = MagicMock()
         self.ctx.deps = AgentDeps(
             tree=TEST_TREE,
-            include_private=True,
+            policy=AccessPolicy.everything(),
             max_context_length=50000,
             user_id="test_user",
         )
@@ -706,7 +715,7 @@ class TestGetEvent(unittest.TestCase):
         with TEST_APP.app_context():
             db = get_db_outside_request(
                 tree=TEST_TREE,
-                view_private=True,
+                policy=AccessPolicy.everything(),
                 readonly=True,
                 user_id="test_user",
             )
@@ -722,7 +731,7 @@ class TestGetEvent(unittest.TestCase):
         self.ctx = MagicMock()
         self.ctx.deps = AgentDeps(
             tree=TEST_TREE,
-            include_private=True,
+            policy=AccessPolicy.everything(),
             max_context_length=50000,
             user_id="test_user",
         )
@@ -763,7 +772,7 @@ class TestGetPlace(unittest.TestCase):
         with TEST_APP.app_context():
             db = get_db_outside_request(
                 tree=TEST_TREE,
-                view_private=True,
+                policy=AccessPolicy.everything(),
                 readonly=True,
                 user_id="test_user",
             )
@@ -779,7 +788,7 @@ class TestGetPlace(unittest.TestCase):
         self.ctx = MagicMock()
         self.ctx.deps = AgentDeps(
             tree=TEST_TREE,
-            include_private=True,
+            policy=AccessPolicy.everything(),
             max_context_length=50000,
             user_id="test_user",
         )

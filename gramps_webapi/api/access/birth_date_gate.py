@@ -1,0 +1,480 @@
+"""Shorten the birth dates of living people while a tree is read.
+
+`BirthDateGate` belongs to one `RestrictedDb`. It gets every record in raw form before
+Gramps builds an object from it, so pages, filters, sorting, ages and calendars all work
+with the shortened date and need no rule of their own.
+
+The gate keeps a list of events that may be shown in full, not of events to shorten. An
+event that is missing from it, because it is new, belongs to nobody or could not be read,
+is shortened.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import lru_cache
+from typing import Any, Protocol
+
+from gramps.gen.db import DbReadBase
+from gramps.gen.db.dbconst import CLASS_TO_KEY_MAP
+from gramps.gen.lib.date import Date, DateError
+
+from .birth_dates import (
+    AGE_ATTRIBUTES,
+    BIRTH_TYPES,
+    has_day,
+    is_birth_type,
+    is_living,
+    primary_events,
+    shorten,
+    shorten_age,
+)
+
+# Events and people that are looked up one by one before all are read at once
+SINGLE_LOOKUPS = 200
+MARRIED_NAME = 3
+PERSON, FAMILY, EVENT = (
+    CLASS_TO_KEY_MAP[name] for name in ("Person", "Family", "Event")
+)
+
+
+@dataclass(frozen=True)
+class BirthDateReader:
+    """A relative whose identity somebody else confirmed.
+
+    They see their own birth date in full, and their children's. The two lists hold parent
+    links that their own account added and that no admin has accepted. Those do not count.
+    `as_of` is the time when the lists were true.
+    """
+
+    user_id: str
+    person: str
+    families: frozenset[str] = frozenset()
+    children: frozenset[tuple[str, str]] = frozenset()
+    as_of: float = 0.0
+    # whether the tree has not changed since `as_of`
+    current: bool = False
+
+    def cache_key(self) -> str:
+        """Everything about the reader that decides an answer from a given tree."""
+        blocked = [*sorted(self.families), *sorted("/".join(c) for c in self.children)]
+        return ":".join(
+            (self.user_id, self.person, str(int(self.current)), ",".join(blocked))
+        )
+
+
+# handles of a reader's own people, and of the events whose subjects they are
+OwnPeople = tuple[frozenset[str], frozenset[str]]
+
+
+@dataclass(frozen=True)
+class NotLiving:
+    """Who counts as not living, and which events belong only to such people."""
+
+    people: frozenset[str]
+    events: frozenset[str]
+
+
+class SharedList(Protocol):
+    """Keeps a `NotLiving` for later requests, as long as the tree stays the same."""
+
+    def get(self) -> NotLiving | None:
+        """Return the list for the tree as it is now, if somebody has made it."""
+
+    def keep(self, found: NotLiving) -> None:
+        """Keep the list, unless the tree changed while it was made."""
+
+    def own(self, reader: BirthDateReader) -> OwnPeople | None:
+        """Return the reader's own people in the tree as it is now, if known."""
+
+    def keep_own(self, reader: BirthDateReader, own: OwnPeople) -> None:
+        """Keep the reader's own people as long as neither they nor the tree change."""
+
+
+@lru_cache(maxsize=8192)
+def _short_parts(
+    modifier: Any,
+    quality: Any,
+    calendar: Any,
+    newyear: Any,
+    values: tuple[Any, ...],
+    text: Any,
+) -> dict[str, Any]:
+    """Return what changes in a date that is shortened, with the fitting sort value.
+
+    Kept, because an answer can hold thousands of dates. Callers must copy it.
+    """
+    short = shorten(
+        {
+            "modifier": modifier,
+            "quality": quality,
+            "calendar": calendar,
+            "newyear": newyear,
+            "dateval": values,
+            "text": text,
+        }
+    )
+    date = Date()
+    try:
+        date.set(
+            quality,
+            short["modifier"],
+            short["calendar"],
+            tuple(short["dateval"]),
+            "",
+            short["newyear"],
+        )
+        short["sortval"] = date.sortval
+    except (DateError, ValueError, TypeError, IndexError):
+        # Gramps refuses the date, as it would refuse the stored one
+        short["sortval"] = 0
+    return short
+
+
+def shorten_date(date: Any) -> dict[str, Any]:
+    """Return a date with month and year only, and with the sort value that fits."""
+    base = date if isinstance(date, dict) else {"_class": "Date", "format": None}
+    values = base.get("dateval")
+    parts = _short_parts(
+        base.get("modifier", 0),
+        base.get("quality", 0),
+        base.get("calendar", 0),
+        base.get("newyear", 0),
+        tuple(values) if isinstance(values, (list, tuple)) else (),
+        base.get("text") or "",
+    )
+    return _bare(base, **{**parts, "dateval": list(parts["dateval"])})
+
+
+def current_year() -> int:
+    """The year that the living rule counts from."""
+    return datetime.now(timezone.utc).year
+
+
+def age_number(attribute: Any) -> int | None:
+    """The type of an attribute that states an age, else None."""
+    kind = attribute.get("type") if isinstance(attribute, dict) else None
+    if not isinstance(kind, dict):
+        return None
+    if kind.get("value") in AGE_ATTRIBUTES:
+        return kind["value"]
+    if (
+        kind.get("value") == 0
+        and "age" in str(kind.get("string", "")).casefold().split()
+    ):
+        return 10
+    return None
+
+
+def _has_exact_age(holder: Any) -> bool:
+    return isinstance(holder, dict) and any(
+        age_number(item) is not None
+        and shorten_age(item.get("value")) != item.get("value")
+        for item in holder.get("attribute_list") or ()
+    )
+
+
+def _bare(value: dict[str, Any], /, **changes: Any) -> dict[str, Any]:
+    """Copy an object without the Gramps object that may be cached in it."""
+    result = {key: item for key, item in value.items() if key != "_object"}
+    result.update(changes)
+    return result
+
+
+def _with_short_ages(holder: Any) -> Any:
+    if not _has_exact_age(holder):
+        return holder
+    return _bare(
+        holder,
+        attribute_list=[
+            (
+                item
+                if age_number(item) is None
+                else _bare(item, value=shorten_age(item.get("value")))
+            )
+            for item in holder["attribute_list"]
+        ],
+    )
+
+
+def has_dated_name(name: Any) -> bool:
+    """Whether a name holds a day that may be the birth date. A married name does not."""
+    date = name.get("date") if isinstance(name, dict) else None
+    if not date or not has_day(date):
+        return False
+    kind = name.get("type")
+    return not (isinstance(kind, dict) and kind.get("value") == MARRIED_NAME)
+
+
+def _with_short_name(name: Any) -> Any:
+    if not has_dated_name(name):
+        return name
+    return _bare(name, date=shorten_date(name["date"]))
+
+
+def shorten_person(data: dict[str, Any]) -> dict[str, Any]:
+    """Shorten the dates of names and the recorded ages. Return `data` if there are none."""
+    refs = data.get("event_ref_list") or ()
+    others = data.get("alternate_names")
+    if not (
+        has_dated_name(data.get("primary_name"))
+        or (others and any(map(has_dated_name, others)))
+        # hardly any reference has an attribute
+        or any(ref.get("attribute_list") and _has_exact_age(ref) for ref in refs)
+    ):
+        return data
+    return _bare(
+        data,
+        primary_name=_with_short_name(data.get("primary_name")),
+        alternate_names=[
+            _with_short_name(n) for n in data.get("alternate_names") or ()
+        ],
+        event_ref_list=[_with_short_ages(ref) for ref in refs],
+    )
+
+
+def shorten_family(data: dict[str, Any]) -> dict[str, Any]:
+    """Shorten the recorded ages of the parents. Return `data` if there are none."""
+    refs = data.get("event_ref_list") or ()
+    if not any(ref.get("attribute_list") and _has_exact_age(ref) for ref in refs):
+        return data
+    return _bare(data, event_ref_list=[_with_short_ages(ref) for ref in refs])
+
+
+class BirthDateGate:
+    """Decides for one reader of one database which dates to shorten."""
+
+    def __init__(
+        self,
+        db: DbReadBase,
+        *,
+        living_years: int | None,
+        extra_types: tuple[str, ...] = (),
+        reader: BirthDateReader | None = None,
+        shared: SharedList | None = None,
+    ) -> None:
+        """Set up a gate in front of the base database `db`."""
+        self._db = db
+        self._living_years = living_years
+        self._extra_types = extra_types
+        self._reader = reader
+        self._shared = shared
+        self._year = current_year()
+        self._all: NotLiving | None = None
+        self._asked_shared = False
+        self._people: dict[str, bool] = {}
+        self._events: dict[str, bool] = {}
+        self._own: frozenset[str] | None = None
+        self._own_events: frozenset[str] = frozenset()
+
+    # what the database calls
+
+    def clean(self, class_name: str, data: Any) -> Any:
+        """Return the record as this reader may see it.
+
+        A record without anything to shorten is returned as it is, not copied.
+        """
+        if data is None:
+            return None
+        if class_name == "Event":
+            return self._clean_event(data)
+        if class_name == "Person":
+            short = shorten_person(data)
+            if short is data or self._shows_person(data.get("handle")):
+                return data
+            return short
+        if class_name == "Family":
+            short = shorten_family(data)
+            if short is data or all(
+                self._shows_person(data.get(key))
+                for key in ("father_handle", "mother_handle")
+                if data.get(key)
+            ):
+                return data
+            return short
+        return data
+
+    def hides_day(self, data: Any) -> bool:
+        """Whether an event is a birth whose day this reader never gets.
+
+        The answer does not tell whether the tree holds a day.
+        """
+        return (
+            data is not None
+            and is_birth_type(data.get("type"), self._extra_types)
+            and not self._shows_event(data.get("handle"))
+        )
+
+    def _clean_event(self, data: Any) -> Any:
+        kind = data.get("type")
+        number = kind.get("value") if isinstance(kind, dict) else None
+        if number and number not in BIRTH_TYPES and not data.get("attribute_list"):
+            # most events: neither a birth nor an age, and no more to look at
+            return data
+        birth = is_birth_type(data.get("type"), self._extra_types)
+        dated = birth and has_day(data.get("date"))
+        aged = _has_exact_age(data)
+        if not dated and not aged:
+            return data
+        if self._shows_event(data.get("handle")):
+            return data
+        result = _bare(_with_short_ages(data))
+        if dated:
+            result["date"] = shorten_date(data.get("date"))
+        return result
+
+    # who is living
+
+    def _shows_person(self, handle: Any) -> bool:
+        if not isinstance(handle, str) or not handle:
+            return False
+        if handle in self._own_people():
+            return True
+        if (known := self._known()) is not None:
+            return handle in known.people
+        if handle not in self._people:
+            if len(self._people) >= SINGLE_LOOKUPS:
+                return handle in self._load().people
+            self._people[handle] = self._not_living(self._raw(PERSON, handle))
+        return self._people[handle]
+
+    def _shows_event(self, handle: Any) -> bool:
+        if not isinstance(handle, str) or not handle:
+            return False
+        self._own_people()
+        if handle in self._own_events:
+            return True
+        if (known := self._known()) is not None:
+            return handle in known.events
+        if handle not in self._events:
+            if len(self._events) >= SINGLE_LOOKUPS:
+                return handle in self._load().events
+            self._events[handle] = self._only_not_living(handle)
+        return self._events[handle]
+
+    def _only_not_living(self, event_handle: str) -> bool:
+        """Whether an event has subjects, and none of them is living."""
+        subjects = [
+            person
+            for _, handle in self._db.find_backlink_handles(event_handle, ["Person"])
+            if (person := self._raw(PERSON, handle)) is not None
+            and event_handle in primary_events(person)
+        ]
+        return bool(subjects) and all(map(self._not_living, subjects))
+
+    def _not_living(self, person: Any) -> bool:
+        if person is None:
+            return False
+        return not is_living(
+            person,
+            lambda handle: self._raw(EVENT, handle),
+            self._year,
+            self._living_years,
+        )
+
+    def _raw(self, key: int, handle: str) -> Any:
+        return self._db._get_raw_data(key, handle)
+
+    def _known(self) -> NotLiving | None:
+        if self._all is None and not self._asked_shared:
+            self._asked_shared = True
+            if self._shared is not None:
+                self._all = self._shared.get()
+        return self._all
+
+    def _load(self) -> NotLiving:
+        """Go through all people once."""
+        if self._all is None:
+            self._all = self.read_all()
+            if self._shared is not None:
+                self._shared.keep(self._all)
+        return self._all
+
+    def read_all(self) -> NotLiving:
+        """Find everybody who does not count as living, and the events that are only theirs."""
+        # Only the type and the date of an event matter, so do not keep the rest.
+        events = {
+            handle: {"type": data.get("type"), "date": data.get("date")}
+            for handle, data in self._db._iter_raw_data(EVENT)
+        }
+        people, theirs, living = set(), set(), set()
+        for handle, person in self._db._iter_raw_data(PERSON):
+            subjects = primary_events(person)
+            if is_living(person, events.get, self._year, self._living_years):
+                living.update(subjects)
+            else:
+                people.add(handle)
+                theirs.update(subjects)
+        return NotLiving(frozenset(people), frozenset(theirs - living))
+
+    # the reader's own people
+
+    def _own_people(self) -> frozenset[str]:
+        if self._own is None:
+            if self._reader is not None and self._shared is not None:
+                known = self._shared.own(self._reader)
+                if known is not None:
+                    self._own, self._own_events = known
+                    return self._own
+            own = (
+                {self._reader.person, *self._children(self._reader)}
+                if self._reader
+                else ()
+            )
+            events: set[str] = set()
+            for handle in own:
+                if (person := self._raw(PERSON, handle)) is not None:
+                    events.update(primary_events(person))
+            self._own, self._own_events = frozenset(own), frozenset(events)
+            if self._reader is not None and self._shared is not None:
+                self._shared.keep_own(self._reader, (self._own, self._own_events))
+        return self._own
+
+    def _children(self, reader: BirthDateReader) -> Iterable[str]:
+        """Children to whom the reader is a parent in the tree, by a link that counts."""
+        person = self._raw(PERSON, reader.person)
+        if person is None:
+            return
+        for family_handle in person.get("family_list") or ():
+            if family_handle in reader.families:
+                continue
+            family = self._raw(FAMILY, family_handle)
+            if family is None or reader.person not in (
+                family.get("father_handle"),
+                family.get("mother_handle"),
+            ):
+                continue
+            if not self._settled(reader, family_handle):
+                continue
+            for ref in family.get("child_ref_list") or ():
+                handle = ref.get("ref") if isinstance(ref, dict) else None
+                if not handle or (family_handle, handle) in reader.children:
+                    continue
+                child = self._raw(PERSON, handle)
+                # all three records have to agree about the link
+                if child and family_handle in (child.get("parent_family_list") or ()):
+                    yield handle
+
+    def _settled(self, reader: BirthDateReader, family_handle: str) -> bool:
+        """Whether the list of unaccepted links covers all that happened to this family.
+
+        A change after the list was made may be a link that the reader has just added. A
+        change that the account wrote to the tree itself is not in the list at all.
+        """
+        undodb = getattr(self._db, "undodb", None)
+        if undodb is None:
+            return False
+        try:
+            if undodb.get_object_changes_state(
+                "Family", family_handle, user_ids=[reader.user_id]
+            )[1]:
+                return False
+            if reader.current:
+                return True
+            latest, _ = undodb.get_object_changes_state("Family", family_handle)
+        except Exception:  # pylint: disable=broad-except
+            # no history, so nobody can say who added the link
+            return False
+        return latest is None or latest / 1e9 < reader.as_of

@@ -77,6 +77,7 @@ from ..util.task_state import (
     store_task_audience,
 )
 from ..verify_lib import run_verify
+from .access import AccessPolicy
 from .artifacts import Audience, record_artifact
 from .auth import account_authorizes, create_reset_password_token, get_reset_link_user
 from .backup import (
@@ -88,6 +89,9 @@ from .backup import (
     write_backup,
 )
 from .backup_store import get_backup_store
+from .birth_date_access import user_policy
+from .birth_date_wall import MESSAGE as LESS_EXACT
+from .birth_date_wall import replaces_full_date, sender_missed_the_day
 from .check import check_database
 from .emails import (
     email_confirm_email,
@@ -422,7 +426,7 @@ def _search_reindex_full(
     """Rebuild the search index."""
     indexer = get_search_indexer(tree)
     db = get_db_outside_request(
-        tree=tree, view_private=True, readonly=True, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=True, user_id=user_id
     )
     try:
         indexer.reindex_full(db, progress_cb=progress_cb)
@@ -494,7 +498,7 @@ def _search_reindex_incremental(
     """Run an incremental reindex of the search index."""
     indexer = get_search_indexer(tree)
     db = get_db_outside_request(
-        tree=tree, view_private=True, readonly=True, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=True, user_id=user_id
     )
     try:
         indexer.reindex_incremental(db, progress_cb=progress_cb)
@@ -590,7 +594,7 @@ def import_file(
             return dry_run_result
         check_quota_people(to_add=object_counts["people"], tree=tree, user_id=user_id)
         db_handle = get_db_outside_request(
-            tree=tree, view_private=True, readonly=False, user_id=user_id
+            tree=tree, policy=AccessPolicy.everything(), readonly=False, user_id=user_id
         )
         try:
             messages = run_import(
@@ -670,7 +674,7 @@ def _reset_tree(
     the backup's media objects whose files don't exist.
     """
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=dry_run, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=dry_run, user_id=user_id
     )
     missing_media = None
     try:
@@ -707,7 +711,7 @@ def create_backup(self, tree: str, user_id: str) -> dict[str, Any]:
     store = get_backup_store()
     backup_id, file_path = store.new_path(tree)
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=True, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=True, user_id=user_id
     )
     try:
         manifest = write_backup(
@@ -840,7 +844,10 @@ def export_db(
         tree, user_id, token_version, {PERM_VIEW_PRIVATE} if view_private else set()
     )
     db_handle = get_db_outside_request(
-        tree=tree, view_private=view_private, readonly=True, user_id=user_id
+        tree=tree,
+        policy=user_policy(tree, user_id, view_private),
+        readonly=True,
+        user_id=user_id,
     )
     try:
         prepared_options = prepare_options(db_handle, options)
@@ -881,7 +888,10 @@ def generate_report(
         tree, user_id, token_version, {PERM_VIEW_PRIVATE} if view_private else set()
     )
     db_handle = get_db_outside_request(
-        tree=tree, view_private=view_private, readonly=True, user_id=user_id
+        tree=tree,
+        policy=user_policy(tree, user_id, view_private),
+        readonly=True,
+        user_id=user_id,
     )
     try:
         file_name, file_type = run_report(
@@ -922,7 +932,10 @@ def export_media(
     if file_name is None:
         file_name = f"{uuid.uuid4()}.zip"
     db_handle = get_db_outside_request(
-        tree=tree, view_private=view_private, readonly=True, user_id=user_id
+        tree=tree,
+        policy=user_policy(tree, user_id, view_private),
+        readonly=True,
+        user_id=user_id,
     )
     try:
         media_handler = get_media_handler(db_handle, tree=tree)
@@ -982,7 +995,7 @@ def import_media_archive(
 ):
     """Import a media archive."""
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=False, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=False, user_id=user_id
     )
     try:
         importer = MediaImporter(
@@ -1013,7 +1026,10 @@ def media_ocr(
 ):
     """Perform text recognition (OCR) on a media object."""
     db_handle = get_db_outside_request(
-        tree=tree, view_private=view_private, readonly=True, user_id=user_id
+        tree=tree,
+        policy=user_policy(tree, user_id, view_private),
+        readonly=True,
+        user_id=user_id,
     )
     try:
         handler = get_media_handler(db_handle, tree).get_file_handler(
@@ -1028,7 +1044,7 @@ def media_ocr(
 def check_repair_database(self, tree: str, user_id: str):
     """Check and repair a Gramps database (tree)"""
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=False, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=False, user_id=user_id
     )
     try:
         return check_database(db_handle, progress_cb=progress_callback_count())
@@ -1050,7 +1066,7 @@ def verify_database(
         assert gramps_locale is not None
         translate = gramps_locale.translation.sgettext
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=True, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=True, user_id=user_id
     )
     try:
         return run_verify(db_handle, options, translate=translate)
@@ -1065,7 +1081,7 @@ def upgrade_database_schema(self, tree: str, user_id: str):
     upgrade_gramps_database(tree=tree, user_id=user_id, task=self)
     set_progress_title(title="Upgrading undo database schema...")
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=False, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=False, user_id=user_id
     )
     try:
         migrate_undodb(db_handle.undodb)
@@ -1079,7 +1095,7 @@ def delete_objects(
 ):
     """Delete all objects of a given type."""
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=False, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=False, user_id=user_id
     )
     try:
         delete_all_objects(
@@ -1105,7 +1121,7 @@ def delete_objects_by_handle_task(
 ) -> list[dict]:
     """Delete specific objects of one type by handle, updating usage and search indices."""
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=False, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=False, user_id=user_id
     )
     try:
         trans_dict = delete_objects_by_handle(
@@ -1139,7 +1155,7 @@ def edit_objects_by_handle_task(
 ) -> list[dict]:
     """Edit specific objects of one type by handle, updating search indices."""
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=False, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=False, user_id=user_id
     )
     try:
         trans_dict = edit_objects_by_handle(
@@ -1167,6 +1183,7 @@ def process_transactions(
     force: bool,
     message: str = "Raw transaction",
     token_version: int | None = None,
+    keep_days: bool = False,
 ):
     """Process a set of database transactions, updating search indices as needed."""
     _require_job_authorization(
@@ -1174,7 +1191,12 @@ def process_transactions(
     )
     try:
         trans_dict = apply_transactions(
-            tree=tree, user_id=user_id, payload=payload, force=force, message=message
+            tree=tree,
+            user_id=user_id,
+            payload=payload,
+            force=force,
+            message=message,
+            keep_days=keep_days,
         )
     except ValueError as exc:
         # a rejected transaction is the client's error, as in the synchronous
@@ -1193,8 +1215,12 @@ def apply_transactions(
     force: bool,
     message: str = "Raw transaction",
     guard_references: bool = False,
+    keep_days: bool = False,
 ) -> list[dict]:
-    """Apply a set of database transactions without updating search indices."""
+    """Apply a set of database transactions without updating search indices.
+
+    With `keep_days`, a full birth date is not replaced with its shortened form.
+    """
     num_people_deleted = sum(
         item["type"] == "delete" and item["_class"] == "Person" for item in payload
     )
@@ -1206,7 +1232,7 @@ def apply_transactions(
     media_changed = any(item.get("_class") == "Media" for item in payload)
     check_quota_people(to_add=num_people_new, tree=tree, user_id=user_id)
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=False, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=False, user_id=user_id
     )
     committed = False
     try:
@@ -1242,6 +1268,16 @@ def apply_transactions(
                     new_data = item["new"]
                     if new_data:
                         new_obj = gramps_object_from_dict(new_data)
+                        if not force and sender_missed_the_day(
+                            db_handle, class_name, old_data, new_obj
+                        ):
+                            raise ValueError("Object has changed")
+                        if keep_days and replaces_full_date(
+                            db_handle, class_name, new_obj
+                        ):
+                            abort_with_message(
+                                409, LESS_EXACT, extra={"reason": "less_exact"}
+                            )
                     if trans_type == "delete":
                         handle_delete(trans, class_name, handle)
                         if (
@@ -1434,7 +1470,7 @@ def update_search_indices_from_transaction(
 ) -> None:
     """Update the search indices from a transaction."""
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=True, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=True, user_id=user_id
     )
     try:
         _index_objects(get_search_indexer(tree), trans_dict, db_handle)

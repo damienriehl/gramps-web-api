@@ -23,8 +23,9 @@ from flask_jwt_extended import get_jwt_identity
 
 from gramps_webapi.types import ResponseReturnValue
 
-from ...auth.const import PERM_VIEW_PRIVATE
+from ...auth.const import PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
 from ..auth import require_permissions
+from ..birth_date_access import shortening_is_on
 from ..blueprint import api_blueprint
 from ..tasks import AsyncResult, make_task_response, run_task, verify_database
 from ..util import abort_with_message, get_tree_from_jwt_or_fail
@@ -39,7 +40,10 @@ class VerifyResource(ProtectedResource):
     @api_blueprint.arguments(VerifyQueryArgs, location="query")
     def post(self, args, tree_id: str) -> ResponseReturnValue:
         """Run genealogical data verification checks against the database."""
-        require_permissions([PERM_VIEW_PRIVATE])
+        # The check reads every date in full, and its warnings tell about them.
+        require_permissions(
+            [PERM_EDIT_OBJ if shortening_is_on() else PERM_VIEW_PRIVATE]
+        )
         user_tree_id = get_tree_from_jwt_or_fail()
         if tree_id == "-":
             tree_id = user_tree_id

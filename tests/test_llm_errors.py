@@ -44,6 +44,7 @@ from gramps_webapi.api.llm.agent import create_agent
 def fixture_app():
     """A minimal app providing the LLM config."""
     app = Flask(__name__)
+    app.config["LIVING_BIRTH_DATES"] = "full"
     app.config.update(LLM_MODEL="test-model", LLM_BASE_URL=None, LLM_SYSTEM_PROMPT=None)
     return app
 

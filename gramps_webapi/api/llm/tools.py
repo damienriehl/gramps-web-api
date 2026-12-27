@@ -255,7 +255,7 @@ def _apply_gramps_filter(
         # run_sync() uses an event loop that can violate SQLite's thread-safety.
         db_handle = get_db_outside_request(
             tree=ctx.deps.tree,
-            view_private=ctx.deps.include_private,
+            policy=ctx.deps.policy,
             readonly=True,
             user_id=ctx.deps.user_id,
         )
@@ -498,7 +498,7 @@ def search_genealogy_database(
         # is rendered from the database like in the get_* tools.
         db_handle = get_db_outside_request(
             tree=ctx.deps.tree,
-            view_private=ctx.deps.include_private,
+            policy=ctx.deps.policy,
             readonly=True,
             user_id=ctx.deps.user_id,
         )
@@ -788,7 +788,7 @@ def filter_events(
         try:
             db_handle = get_db_outside_request(
                 tree=ctx.deps.tree,
-                view_private=ctx.deps.include_private,
+                policy=ctx.deps.policy,
                 readonly=True,
                 user_id=ctx.deps.user_id,
             )
@@ -857,7 +857,7 @@ def _get_object(
     try:
         db_handle = get_db_outside_request(
             tree=ctx.deps.tree,
-            view_private=ctx.deps.include_private,
+            policy=ctx.deps.policy,
             readonly=True,
             user_id=ctx.deps.user_id,
         )

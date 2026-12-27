@@ -80,7 +80,6 @@ from ...auth.const import (
     PERM_MAKE_ADMIN,
     PERM_VIEW_OTHER_TREE_USER,
     PERM_VIEW_OTHER_USER,
-    PERM_VIEW_PRIVATE,
     ROLE_ADMIN,
     ROLE_DISABLED,
     ROLE_OWNER,
@@ -92,6 +91,7 @@ from ...auth.const import (
 )
 from ...i18n import get_translation, html_lang
 from ...single_tree import get_single_tree_id, is_single_tree, resolve_tree_argument
+from ..access import AccessPolicy
 from ..auth import (
     CLAIM_LOCALE,
     EmailLinkVersionMismatch,
@@ -102,6 +102,7 @@ from ..auth import (
     locale_claims,
     require_permissions,
 )
+from ..birth_date_access import make_policy
 from ..blueprint import api_blueprint
 from ..ratelimiter import limiter
 from ..tasks import (
@@ -220,7 +221,8 @@ def _existing_handles(tree: str | None, handles: set[str]) -> set[str]:
         return {handle for handle in handles if db_handle.has_person_handle(handle)}
     db_handle = get_db_outside_request(
         tree=tree,
-        view_private=has_permissions([PERM_VIEW_PRIVATE]),
+        # only whether the people exist
+        policy=make_policy(get_jwt().get("permissions", [])),
         readonly=True,
         user_id=get_jwt_identity(),
     )
@@ -692,7 +694,10 @@ class UserResource(UserChangeBase):
         else:
             # site admins, who may see everything
             db_handle = get_db_outside_request(
-                tree=tree, view_private=True, readonly=True, user_id=get_jwt_identity()
+                tree=tree,
+                policy=AccessPolicy.everything(),
+                readonly=True,
+                user_id=get_jwt_identity(),
             )
             try:
                 exists = db_handle.has_person_handle(args["person_handle"])

@@ -937,9 +937,11 @@ class TestPeopleQuery(unittest.TestCase):
         owner = self._fetch_all(
             fetch_header(self.client, role=ROLE_OWNER), {"select": select}
         )
-        guest = self._fetch_all(
-            fetch_header(self.client, role=ROLE_GUEST), {"select": select}
-        )
+        # with the days, which the site may keep from a guest
+        with patch.dict(self.client.application.config, {"LIVING_BIRTH_DATES": "full"}):
+            guest = self._fetch_all(
+                fetch_header(self.client, role=ROLE_GUEST), {"select": select}
+            )
         for items in (owner, guest):
             for item in items:
                 for key, expected in types.items():

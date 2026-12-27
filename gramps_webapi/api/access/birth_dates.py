@@ -70,6 +70,9 @@ def has_day(date: Any) -> bool:
     values = date.get("dateval")
     if not isinstance(values, (list, tuple)):
         return bool(values)
+    if len(values) == 4:
+        # by far the most common
+        return bool(values[0])
     return any(values[start] for start in range(0, len(values), 4))
 
 
@@ -87,7 +90,9 @@ def shorten(date: Any) -> Any:
     text = date.get("text")
     result.update(text="", sortval=0)
     if modifier == TEXT_ONLY or not isinstance(values, (list, tuple)):
-        years = set(re.findall(r"(?<!\d)\d{4}(?!\d)", text if isinstance(text, str) else ""))
+        years = set(
+            re.findall(r"(?<!\d)\d{4}(?!\d)", text if isinstance(text, str) else "")
+        )
         year = int(years.pop()) if len(years) == 1 else 0
         result.update(modifier=0, calendar=0, newyear=0, dateval=[0, 0, year, False])
         return result
@@ -192,7 +197,9 @@ def is_living(
         return False
     primary = primary_events(person)
     events = {handle: read_event(handle) for handle in primary}
-    if any(event and _type_number(event.get("type")) == DEATH for event in events.values()):
+    if any(
+        event and _type_number(event.get("type")) == DEATH for event in events.values()
+    ):
         return False
     born = _designated(person, "birth_ref_index")
     if living_years is None or born is None or born not in events:

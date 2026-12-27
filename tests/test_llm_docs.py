@@ -26,6 +26,7 @@ import requests
 from pydantic_ai.messages import ModelResponse, SystemPromptPart, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
+from gramps_webapi.api.access import AccessPolicy
 from gramps_webapi.api.llm import docs
 from gramps_webapi.api.llm.agent import create_agent
 from gramps_webapi.api.llm.deps import AgentDeps
@@ -80,7 +81,7 @@ def _ctx(client=None, docs_url=INDEX_URL, max_context_length=50000):
     ctx = MagicMock()
     ctx.deps = AgentDeps(
         tree="tree",
-        include_private=False,
+        policy=AccessPolicy(view_private=False, referenced_only=True),
         max_context_length=max_context_length,
         user_id="user",
         docs_url=docs_url,

@@ -49,7 +49,7 @@ from tests import ExampleDbSQLite
 from tests.test_privacy_canary import _person, _plant
 
 TREE_NAME = "access"
-GUEST = AccessPolicy(view_private=False)
+GUEST = AccessPolicy(view_private=False, full_birth_dates=True)
 
 
 def _data(obj):
@@ -215,7 +215,7 @@ def test_surname_list(tree):
     assert "Firstsurname" in surnames
     assert "Flaggedsurname" not in surnames
     assert set(surnames) <= set(db.get_surname_list())
-    owner = RestrictedDb(db, AccessPolicy(view_private=True))
+    owner = RestrictedDb(db, AccessPolicy(view_private=True, full_birth_dates=True))
     assert owner.get_surname_list() == db.get_surname_list()
 
 
@@ -251,7 +251,9 @@ def test_sanitizer_knows_all_references(tree):
 def test_owner_sees_everything(tree):
     """A policy that sees everything returns objects as stored."""
     db, _ = tree
-    restricted = RestrictedDb(db, AccessPolicy(view_private=True))
+    restricted = RestrictedDb(
+        db, AccessPolicy(view_private=True, full_birth_dates=True)
+    )
     for class_name in CLASS_NAMES:
         table = TABLES[class_name]
         handles = set(db.method("iter_%s_handles", table)())

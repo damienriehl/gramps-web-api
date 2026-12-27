@@ -35,6 +35,7 @@ from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
 from gramps.gen.utils.resourcepath import ResourcePath
 
+from gramps_webapi.api.access import AccessPolicy
 from gramps_webapi.api.backup import _get_users, write_backup
 from gramps_webapi.api.util import close_db, get_db_outside_request
 from gramps_webapi.app import create_app
@@ -618,7 +619,10 @@ class TestBackupsNotConfigured(unittest.TestCase):
         with self.test_app.app_context():
             user_id = get_guid(TEST_USERS[ROLE_OWNER]["name"])
             db_handle = get_db_outside_request(
-                tree=self.tree, view_private=True, readonly=True, user_id=user_id
+                tree=self.tree,
+                policy=AccessPolicy.everything(),
+                readonly=True,
+                user_id=user_id,
             )
             try:
                 with tempfile.TemporaryDirectory() as directory:

@@ -19,6 +19,7 @@
 """Tests for the /api/verify/ endpoint."""
 
 import unittest
+from unittest.mock import patch
 
 from gramps_webapi.auth.const import ROLE_GUEST, ROLE_MEMBER, ROLE_OWNER
 
@@ -60,8 +61,14 @@ class TestVerify(unittest.TestCase):
         header = fetch_header(self.client, role=ROLE_OWNER)
         rv = self.client.post(TEST_URL, headers=header)
         required = {
-            "message", "object_type", "object_id", "object_handle",
-            "name", "rule_id", "rule_params", "severity",
+            "message",
+            "object_type",
+            "object_id",
+            "object_handle",
+            "name",
+            "rule_id",
+            "rule_params",
+            "severity",
         }
         for item in rv.json:
             self.assertEqual(set(item.keys()), required)
@@ -94,9 +101,14 @@ class TestVerify(unittest.TestCase):
         self.assertEqual(rv.status_code, 403)
 
     def test_member_allowed(self):
-        """Member role has PERM_VIEW_PRIVATE and is allowed."""
+        """A Member may start it only on a site that shows them full birth dates."""
         header = fetch_header(self.client, role=ROLE_MEMBER)
-        rv = self.client.post(TEST_URL, headers=header)
+        config = self.client.application.config
+        with patch.dict(config, {"LIVING_BIRTH_DATES": "month"}):
+            rv = self.client.post(TEST_URL, headers=header)
+        self.assertEqual(rv.status_code, 403)
+        with patch.dict(config, {"LIVING_BIRTH_DATES": "full"}):
+            rv = self.client.post(TEST_URL, headers=header)
         self.assertEqual(rv.status_code, 201)
 
 

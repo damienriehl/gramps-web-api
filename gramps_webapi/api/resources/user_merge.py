@@ -32,6 +32,7 @@ from ...auth import (
     merge_users,
 )
 from ...auth.const import PERM_DEL_OTHER_TREE_USER, PERM_EDIT_OTHER_TREE_USER
+from ..access import AccessPolicy
 from ..auth import require_permissions
 from ..blueprint import api_blueprint
 from ..util import (
@@ -54,7 +55,10 @@ def _reassign_history(tree: str, source_id: str, target_id: str) -> None:
     """
     try:
         db_handle = get_db_outside_request(
-            tree=tree, view_private=True, readonly=True, user_id=get_jwt_identity()
+            tree=tree,
+            policy=AccessPolicy.everything(),
+            readonly=True,
+            user_id=get_jwt_identity(),
         )
         try:
             db_handle.undodb.reassign_user(source_id, target_id)

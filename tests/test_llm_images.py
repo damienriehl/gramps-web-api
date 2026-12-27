@@ -70,6 +70,7 @@ def _decode(data: str) -> Image.Image:
 def fixture_app():
     """A minimal app providing the LLM config."""
     app = Flask(__name__)
+    app.config["LIVING_BIRTH_DATES"] = "full"
     app.config.update(
         LLM_MODEL="gpt-4o-mini",
         LLM_BASE_URL=None,

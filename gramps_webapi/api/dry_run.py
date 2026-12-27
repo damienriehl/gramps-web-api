@@ -28,6 +28,7 @@ from gramps.gen.db.base import DbWriteBase
 
 from ..types import TransactionJson
 from .resources.util import transaction_to_json
+from .access import AccessPolicy
 from .util import close_db, get_db_outside_request
 
 
@@ -48,7 +49,7 @@ def dry_run(
     state (e.g. new custom types), which the rollback does not undo.
     """
     db = get_db_outside_request(
-        tree=tree, view_private=True, readonly=False, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=False, user_id=user_id
     )
     trans = DbTxn("Dry run", db)
     db.transaction_begin(trans)

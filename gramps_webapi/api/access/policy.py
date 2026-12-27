@@ -24,7 +24,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Collection
 
-from ...auth.const import PERM_VIEW_PRIVATE
+from ...auth.const import PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
+from .birth_date_gate import BirthDateReader, current_year
 from .sanitize import RawData
 
 
@@ -39,21 +40,45 @@ class AccessPolicy:
     With `referenced_only`, an object other than a person is also hidden unless
     a visible person leads to it. A place, source or tag that only private
     records use says something about them, even if nobody marked it private.
+
+    Without `full_birth_dates`, living people's birth dates have no day. This is about
+    the content of records, not about which records there are. See `birth_date_gate`.
     """
 
     view_private: bool
     referenced_only: bool = False
+    full_birth_dates: bool = False
+    # After how many years without a recorded death nobody counts as living. None: never.
+    living_years: int | None = None
+    # names of more event types that count as a birth
+    birth_types: tuple[str, ...] = ()
+    # who reads, if somebody has confirmed that. Only for policies with shortened dates.
+    reader: BirthDateReader | None = None
+
+    @classmethod
+    def everything(cls) -> AccessPolicy:
+        """The policy of the server's own work, such as the index, backups and writes."""
+        return cls(view_private=True, full_birth_dates=True)
 
     @classmethod
     def from_permissions(cls, permissions: Collection[str]) -> AccessPolicy:
         """Return the policy for a user with these permissions."""
         view_private = PERM_VIEW_PRIVATE in permissions
-        return cls(view_private=view_private, referenced_only=not view_private)
+        return cls(
+            view_private=view_private,
+            referenced_only=not view_private,
+            full_birth_dates=PERM_EDIT_OBJ in permissions,
+        )
 
     @property
     def sees_everything(self) -> bool:
-        """Whether nothing is hidden from the user."""
+        """Whether no record is hidden from the user. Birth dates may still be short."""
         return self.view_private
+
+    @property
+    def is_unlimited(self) -> bool:
+        """Whether the user reads the tree exactly as it is stored."""
+        return self.view_private and self.full_birth_dates
 
     def is_visible(self, data: RawData) -> bool:
         """Whether a primary object, given as raw data, is visible on its own."""
@@ -69,6 +94,15 @@ class AccessPolicy:
             return "1 = 1"
         return "private = 0"
 
-    def cache_key(self) -> str:
-        """Part of cache keys for responses that depend on the policy."""
-        return f"{int(self.view_private)}{'r' if self.referenced_only else ''}"
+    def cache_key(self, with_reader: bool = True) -> str:
+        """Part of cache keys for responses that depend on the policy.
+
+        Without the reader, only for responses in which no birth date can occur.
+        """
+        key = f"{int(self.view_private)}{'r' if self.referenced_only else ''}"
+        if self.full_birth_dates:
+            return f"{key}:full"
+        # the living rule moves on with each year
+        rule = f"{self.living_years}:{current_year()}:{','.join(self.birth_types)}"
+        reader = self.reader.cache_key() if self.reader and with_reader else ""
+        return f"{key}:month-1:{rule}:{reader}"

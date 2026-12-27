@@ -16,6 +16,7 @@ import json
 from calendar import monthrange
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Callable, cast
 
 from flask import Response, request
@@ -38,6 +39,7 @@ from ...auth import (
 from ...auth.const import ACCESS_TOKEN_SCOPE_ANNIVERSARIES_ICS, PERM_VIEW_PRIVATE
 from ...const import GRAMPS_NAMESPACES
 from ...types import Handle
+from ..birth_date_access import feed_policy
 from ..blueprint import api_blueprint
 from ..cache import get_db_last_change_timestamp, request_cache
 from ..name_format import format_person_name, validate_name_format
@@ -80,6 +82,8 @@ class AnniversaryEvent:
     event: Event
     date_components: tuple[int, int, int]
     participants: dict[tuple[str, str], str] = field(default_factory=dict)
+    # the birth of a living relative, whose day the reader does not get
+    month_only: bool = False
 
 
 def _token_limit_key() -> str:
@@ -90,7 +94,7 @@ def _token_limit_key() -> str:
 def _calendar_etag(
     tree_id: str,
     tree_name: str,
-    view_private: bool,
+    view_private: bool | str,
     args: dict,
     timestamp,
     locale: GrampsLocale,
@@ -201,6 +205,18 @@ def _get_anniversary_date_components(event: Event) -> tuple[int, int, int] | Non
     return year, month, day
 
 
+def _get_birth_month(event: Event) -> tuple[int, int, int] | None:
+    """Return the first of the month for a birth whose day the reader does not get."""
+    if event.type != EventType.BIRTH or event.date is None:
+        return None
+    date = Date(event.date)
+    if date.is_compound() or not date.get_month() or date.get_day():
+        return None
+    date.set_yr_mon_day(date.get_year(), date.get_month(), 1)
+    components = _get_anniversary_date_components(SimpleNamespace(date=date))
+    return components and (*components[:2], 1)
+
+
 def _get_record(getter: Callable, handle: str):
     """Ignore dangling references and records hidden by the privacy proxy."""
     try:
@@ -297,6 +313,7 @@ def _collect_anniversaries(
     db_handle: DbReadBase, args: dict, locale: GrampsLocale
 ) -> list[AnniversaryEvent]:
     """Walk selected subjects and their event references once."""
+    hides_birth_day = getattr(db_handle, "hides_birth_day", lambda _: False)
     db_handle = cast(DbReadBase, CacheProxyDb(db_handle))
     if args.get("anchor_gramps_id"):
         person_handles = sorted(
@@ -312,6 +329,7 @@ def _collect_anniversaries(
 
     entries: dict[str, AnniversaryEvent] = {}
     date_components: dict[str, tuple[int, int, int] | None] = {}
+    month_only: set[str] = set()
     living: dict[str, bool] = {}
     people: list[Person] = []
     family_handles: set[str] = set()
@@ -325,7 +343,11 @@ def _collect_anniversaries(
 
     def anniversary_date(event: Event) -> tuple[int, int, int] | None:
         if event.handle not in date_components:
-            date_components[event.handle] = _get_anniversary_date_components(event)
+            components = _get_anniversary_date_components(event)
+            if components is None and hides_birth_day(event.handle):
+                components = _get_birth_month(event)
+                month_only.add(event.handle)
+            date_components[event.handle] = components
         return date_components[event.handle]
 
     def add_reference(
@@ -336,7 +358,8 @@ def _collect_anniversaries(
     ) -> None:
         object_type = "person" if isinstance(subject, Person) else "family"
         entries.setdefault(
-            event.handle, AnniversaryEvent(event, components)
+            event.handle,
+            AnniversaryEvent(event, components, month_only=event.handle in month_only),
         ).participants[(object_type, subject.gramps_id)] = participant
 
     allowed_types = {
@@ -473,6 +496,8 @@ def _build_ics(
         event_type = locale.translation.sgettext(event.type.xml_str())
         participants = ", ".join(sorted(entry.participants.values()))
         summary = f"{event_type} - {participants}" if participants else event_type
+        if entry.month_only:
+            summary = f"{translate('Birthday this month')}: {participants}"
         description_lines = [
             f"{translate('Gramps ID')}: {event.gramps_id or ''}",
             f"{translate('Type')}: {event_type}",
@@ -482,7 +507,9 @@ def _build_ics(
                 f"{translate('Date')}: {locale.date_displayer.display(event.date)}"
             )
         description = _escape_ics_text("\n".join(description_lines))
-        uid = _escape_ics_text(f"{event.handle}@{tree_id}.anniversaries.gramps-web")
+        # Another UID, so that a calendar replaces an entry that has the day.
+        uid_handle = f"{event.handle}-month" if entry.month_only else event.handle
+        uid = _escape_ics_text(f"{uid_handle}@{tree_id}.anniversaries.gramps-web")
         lines.extend(
             [
                 "BEGIN:VEVENT",
@@ -607,6 +634,7 @@ class AnniversariesIcsResource(Resource):
 
         permissions = get_permissions(username=user.name, tree=tree_id)
         view_private = PERM_VIEW_PRIVATE in permissions
+        policy = feed_policy(permissions)
         if not view_private:
             # a calendar lists everyone, which a Guest may not do
             abort_with_message(403, "Not authorized to use this calendar")
@@ -620,7 +648,7 @@ class AnniversariesIcsResource(Resource):
         etag = _calendar_etag(
             tree_id,
             tree_name,
-            view_private,
+            view_private if policy.full_birth_dates else policy.cache_key(),
             args,
             timestamp,
             locale,
@@ -636,7 +664,7 @@ class AnniversariesIcsResource(Resource):
                 return _calendar_response(cached, etag)
         db_handle = get_db_outside_request(
             tree=tree_id,
-            view_private=view_private,
+            policy=policy,
             readonly=True,
             user_id=str(user.id),
         )

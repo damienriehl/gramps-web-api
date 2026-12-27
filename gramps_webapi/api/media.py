@@ -39,6 +39,7 @@ from gramps.gen.utils.file import expand_media_path
 from ..auth import get_tree_usage, set_tree_usage
 from ..types import FilenameOrPath
 from ..util import get_extension
+from .access import AccessPolicy
 from .artifacts import (
     Audience,
     can_access_artifact,
@@ -608,7 +609,7 @@ def update_usage_media(
         user_id = get_jwt_identity()
     assert user_id is not None, "Unexpected error while looking up user ID."
     db_handle = get_db_outside_request(
-        tree=tree, view_private=True, readonly=True, user_id=user_id
+        tree=tree, policy=AccessPolicy.everything(), readonly=True, user_id=user_id
     )
     try:
         media_handler = get_media_handler(db_handle, tree=tree)

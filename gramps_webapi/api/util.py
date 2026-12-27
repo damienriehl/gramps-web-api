@@ -64,7 +64,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.security import safe_join
 
 from ..auth import config_get, get_tree, get_tree_usage, set_tree_usage
-from ..auth.const import PERM_VIEW_PRIVATE
+from ..auth.const import PERM_ADD_OBJ
 from ..config import DefaultConfig
 from ..const import DB_CONFIG_ALLOWED_KEYS, LOCALE_MAP, PRIMARY_GRAMPS_OBJECTS
 from ..dbmanager import WebDbManager
@@ -72,6 +72,7 @@ from ..single_tree import get_single_tree_id
 from ..util.task_state import progress_reporter
 from .access import AccessPolicy, RestrictedDb
 from .auth import has_permissions
+from .birth_date_access import StoredNotLiving, request_policy
 
 
 class Parser(FlaskParser):
@@ -285,17 +286,23 @@ def get_tree_from_jwt_or_fail() -> str:
 
 
 def get_db_outside_request(
-    tree: str, view_private: bool, readonly: bool, user_id: str
+    tree: str, policy: AccessPolicy, readonly: bool, user_id: str
 ) -> DbReadBase:
     """Open the database and get the current instance.
 
     Called before every request.
 
-    If a user is not authorized to view private records,
-    returns a `RestrictedDb` instance.
+    `policy` says what the reader may see. If that is less than everything,
+    returns a `RestrictedDb` instance. The server's own work names
+    `AccessPolicy.everything()`.
 
     If `readonly` is false, locks the database during the request.
     """
+    if not readonly and not policy.is_unlimited:
+        # write access to a restricted DB is impossible & forbidden!
+        abort_with_message(
+            HTTPStatus.FORBIDDEN, "Cannot write to a restricted database"
+        )
     dbmgr = get_db_manager(tree)
     try:
         dbstate = dbmgr.get_db(user_id=user_id, readonly=readonly)
@@ -304,18 +311,12 @@ def get_db_outside_request(
             HTTPStatus.INTERNAL_SERVER_ERROR,
             "The Gramps database needs a schema upgrade",
         )
-    if not view_private:
-        if not readonly:
-            # write access to a restricted DB is impossible & forbidden!
-            abort_with_message(
-                HTTPStatus.FORBIDDEN, "Cannot write to a restricted database"
-            )
-        # if we're not authorized to view private records,
-        # return a restricted DB instead of the real one
-        return RestrictedDb(
-            dbstate.db, AccessPolicy(view_private=False, referenced_only=True)
-        )
-    return dbstate.db
+    if policy.is_unlimited:
+        return dbstate.db
+    # if anything has to be hidden or shortened,
+    # return a restricted DB instead of the real one
+    not_living = None if policy.full_birth_dates else StoredNotLiving(tree, policy)
+    return RestrictedDb(dbstate.db, policy, not_living)
 
 
 def close_db(db_handle: DbReadBase, update: bool = True) -> None:
@@ -354,13 +355,16 @@ def get_db_handle(readonly: bool = True) -> DbReadBase:
 
     Called before every request.
 
-    If a user is not authorized to view private records,
-    returns a `RestrictedDb` instance.
+    If a user is not authorized to view private records, or gets living
+    people's birth dates without the day, returns a `RestrictedDb` instance.
 
     If `readonly` is false, locks the database during the request.
     """
-    view_private = has_permissions({PERM_VIEW_PRIVATE})
+    if readonly and "db" in g:
+        # asked for once per object of a list, and settled for this request
+        return g.db
     tree = get_tree_from_jwt_or_fail()
+    policy = request_policy(tree)
     user_id = get_jwt_identity()
 
     if readonly and "db" not in g:
@@ -368,19 +372,24 @@ def get_db_handle(readonly: bool = True) -> DbReadBase:
         # the request
         db = get_db_outside_request(
             tree=tree,
-            view_private=view_private,
+            policy=policy,
             readonly=True,
             user_id=user_id,
         )
         g.db = db
 
-    if not view_private:
+    if not policy.is_unlimited and (
+        readonly
+        # Whoever may only add records gets the tree to add them to. They can't
+        # save an existing record, so no shortened date can replace a full one.
+        or not (policy.view_private and has_permissions({PERM_ADD_OBJ}))
+    ):
         if not readonly:
             # write access to a restricted DB is impossible & forbidden!
             abort_with_message(
                 HTTPStatus.FORBIDDEN, "Cannot write to a restricted database"
             )
-        # g.db was opened with view_private=False, so it is a restricted
+        # g.db was opened with this policy, so it is a restricted
         # database already and must not be wrapped again
         return g.db
 
@@ -391,7 +400,7 @@ def get_db_handle(readonly: bool = True) -> DbReadBase:
         # the request
         db_write = get_db_outside_request(
             tree=tree,
-            view_private=view_private,
+            policy=AccessPolicy.everything(),
             readonly=False,
             user_id=user_id,
         )
@@ -631,7 +640,7 @@ def update_usage_people(tree: str | None = None, user_id: str | None = None) -> 
     assert user_id is not None, "Unexpected error while looking up user ID."
     db_handle = get_db_outside_request(
         tree=tree,
-        view_private=True,
+        policy=AccessPolicy.everything(),
         readonly=True,
         user_id=user_id,
     )

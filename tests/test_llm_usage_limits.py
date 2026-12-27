@@ -46,6 +46,7 @@ def fixture_app(monkeypatch):
     """A minimal app providing the LLM config."""
     monkeypatch.setenv("OPENAI_API_KEY", "key")
     app = Flask(__name__)
+    app.config["LIVING_BIRTH_DATES"] = "full"
     app.config.update(
         LLM_MODEL="gpt-4o-mini",
         LLM_BASE_URL=None,

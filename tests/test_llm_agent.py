@@ -27,6 +27,7 @@ from pydantic_ai.models.mistral import MistralModel
 from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.models.openai import OpenAIChatModel
 
+from gramps_webapi.api.access import AccessPolicy
 from gramps_webapi.api.llm import answer_with_agent
 from gramps_webapi.api.llm.agent import create_agent
 from gramps_webapi.api.llm.deps import AgentDeps
@@ -91,7 +92,7 @@ def test_response_tokens_are_capped(monkeypatch, config, max_tokens):
 
     monkeypatch.setattr("gramps_webapi.api.llm.create_agent", create)
     app = Flask(__name__)
-    app.config.update(LLM_MODEL="gpt-4o-mini", **config)
+    app.config.update(LLM_MODEL="gpt-4o-mini", LIVING_BIRTH_DATES="full", **config)
     with app.app_context():
         answer_with_agent(
             prompt="question", tree="tree", include_private=False, user_id="user"
@@ -114,7 +115,10 @@ def _tools_and_prompt() -> tuple[dict, str]:
 
     agent = create_agent("gpt-4o-mini")
     deps = AgentDeps(
-        tree="tree", include_private=False, max_context_length=1000, user_id="user"
+        tree="tree",
+        policy=AccessPolicy(view_private=False, referenced_only=True),
+        max_context_length=1000,
+        user_id="user",
     )
     with agent.override(model=FunctionModel(model_function)):
         agent.run_sync("question", deps=deps)
@@ -160,7 +164,7 @@ def test_agent_is_told_who_the_user_is(monkeypatch, system_prompt_override):
     agent = create_agent("gpt-4o-mini", system_prompt_override=system_prompt_override)
     deps = AgentDeps(
         tree="tree",
-        include_private=False,
+        policy=AccessPolicy(view_private=False, referenced_only=True),
         max_context_length=1000,
         user_id="user",
         user_person="The user is Jane Doe.",

@@ -64,7 +64,11 @@ def living_case(case):
         year = 0 if ago is None else YEAR - ago
         events[f"E{number}"] = {
             "type": {"value": kind, "string": name},
-            "date": {"calendar": 0, "modifier": modifier, "dateval": [0, 0, year, False]},
+            "date": {
+                "calendar": 0,
+                "modifier": modifier,
+                "dateval": [0, 0, year, False],
+            },
         }
         refs.append({"ref": f"E{number}", "role": {"value": role, "string": ""}})
     person = {
@@ -75,7 +79,9 @@ def living_case(case):
     return person, events
 
 
-@pytest.mark.parametrize("case", CASES["living"]["cases"], ids=lambda case: case["case"])
+@pytest.mark.parametrize(
+    "case", CASES["living"]["cases"], ids=lambda case: case["case"]
+)
 def test_living_rule(case):
     person, events = living_case(case)
     assert birth_dates.is_living(person, events.get, YEAR, 100) is case["living"]

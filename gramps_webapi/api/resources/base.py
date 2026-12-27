@@ -37,6 +37,7 @@ from gramps_webapi.types import ResponseReturnValue
 from ...auth.const import PERM_ADD_OBJ, PERM_DEL_OBJ, PERM_EDIT_OBJ
 from ...const import GRAMPS_OBJECT_PLURAL
 from ..auth import require_permissions
+from ..birth_date_wall import refuse_less_exact
 from ..blueprint import api_blueprint
 from ..cache import request_cache_decorator
 from ..name_format import validate_name_format
@@ -388,6 +389,7 @@ class GrampsObjectResource(GrampsObjectResourceHelper, Resource):
             abort_with_message(400, "Empty object")
         db_handle = self.db_handle_writable
         with DbTxn(f"Edit {self.gramps_class_name}", db_handle) as trans:
+            refuse_less_exact(db_handle, self.gramps_class_name, obj)
             try:
                 update_object(db_handle, obj, trans)
             except ValueError:

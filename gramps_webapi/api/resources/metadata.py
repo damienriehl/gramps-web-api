@@ -43,8 +43,10 @@ from gramps_webapi.single_tree import is_single_tree
 from ...auth import config_get_all
 from ...auth.const import PERM_EDIT_TREE, PERM_VIEW_PRIVATE, PERM_VIEW_SETTINGS
 from ...dbmanager import WebDbManager
+from ..access import RestrictedDb
 from ..auth import can_export, has_permissions, require_permissions
 from ..backup_store import backups_enabled
+from ..birth_date_access import shortening_is_on
 from ..blueprint import api_blueprint
 from ..deprecations import check_deprecations
 from ..search import get_search_indexer
@@ -359,6 +361,8 @@ class MetadataResource(ProtectedResource, GrampsJSONEncoder):
                 "building": building,
             },
         }
+        if shortening_is_on():
+            result["living_birth_dates_month"] = isinstance(db_handle, RestrictedDb)
         if args["surnames"]:
             result["surnames"] = db_handle.get_surname_list()
         data = db_handle.get_summary()
@@ -369,7 +373,7 @@ class MetadataResource(ProtectedResource, GrampsJSONEncoder):
                 result["database"]["module"] = data[item]
             elif item == "Schema version":
                 result["database"]["schema"] = data[item]
-        if isinstance(db_handle, DbGeneric):
+        if isinstance(db_handle, (DbGeneric, RestrictedDb)):
             result["database"]["actual_schema"] = db_handle.get_schema_version()
         return self.response(200, result)
 

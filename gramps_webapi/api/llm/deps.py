@@ -26,6 +26,7 @@ from gramps.gen.db import DbTxn
 from gramps.gen.db.base import DbWriteBase
 
 from ...types import TransactionJson
+from ..access import AccessPolicy
 
 # a change to the database, applied within a transaction
 Change = Callable[[DbWriteBase, DbTxn], None]
@@ -46,7 +47,8 @@ class AgentDeps:
     """Dependencies for the Pydantic AI agent."""
 
     tree: str
-    include_private: bool
+    # what the user may see, for every handle that a tool opens
+    policy: AccessPolicy
     max_context_length: int
     user_id: str
     progress_callback: Callable[[str, str], None] | None = field(default=None)
@@ -58,3 +60,8 @@ class AgentDeps:
     client: str | None = field(default=None)
     # instructions saying who in the tree the user is; None if unknown
     user_person: str | None = field(default=None)
+
+    @property
+    def include_private(self) -> bool:
+        """Whether the user may see private records."""
+        return self.policy.view_private

@@ -22,6 +22,7 @@ from gramps_webapi.api.util import (
     get_tree_from_jwt_or_fail,
 )
 from gramps_webapi.auth import get_all_user_details
+from gramps_webapi.api.birth_date_access import request_cache_part, shortening_is_on
 from gramps_webapi.auth.const import PERM_VIEW_PRIVATE
 from gramps_webapi.const import MIME_PDF
 from gramps_webapi.single_tree import get_single_tree_id
@@ -107,6 +108,9 @@ def make_cache_key_request(*args, **kwargs):
     permission_hash = "1" if has_permissions({PERM_VIEW_PRIVATE}) else "guest-2"
 
     tree_id = get_tree_from_jwt_or_fail()
+    if shortening_is_on():
+        # and on whether, and for whom, birth dates are shortened
+        permission_hash += f":{request_cache_part(tree_id)}"
     db_timestamp = get_db_last_change_timestamp(tree_id)
     if db_timestamp is None:
         raise ValueError("Database last change timestamp is None")
