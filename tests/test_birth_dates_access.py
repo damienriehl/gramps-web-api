@@ -622,9 +622,12 @@ def test_a_stale_page_can_not_save_the_short_date(site):
 
 def test_other_changes_of_the_date_are_not_held_up(site):
     page = site.get("editor", "/api/events/e-child").get_json()
-    for value in ([24, MONTH, YEAR, False], [0, 6, YEAR, False], [0, 0, YEAR, False]):
+    for value in ([24, MONTH, YEAR, False], [9, 6, YEAR + 1, False]):
         page["date"]["dateval"] = value
         assert put(site, "editor", "/api/events/e-child", page).status_code == 200
+    # a page from before the day was known, in another month
+    page["date"]["dateval"] = SHORT
+    assert put(site, "editor", "/api/events/e-child", page).status_code == 409
     # an event that is no birth
     page = site.get("editor", "/api/events/e-wedding").get_json()
     page["date"]["dateval"] = [0, 6, 2014, False]
@@ -796,3 +799,123 @@ def test_records_do_not_claim_ages_to_the_day(shared):
     exact = re.compile(r"years?, \d+ months?, \d+ days?")
     assert exact.search(owner.get_data(as_text=True))
     assert not exact.search(member.get_data(as_text=True))
+
+
+def _set_day(site, value):
+    with site.database() as db, DbTxn("day", db) as trans:
+        event = db.get_event_from_handle("e-child")
+        date = Date()
+        date.set(value=value, text="")
+        event.set_date_object(date)
+        db.commit_event(event, trans)
+
+
+def test_stale_transactions_and_undos_keep_a_newer_day(site):
+    """Gramps finds two dates equal if only their numbers differ."""
+    _set_day(site, (0, 6, YEAR, False))
+    month = json.loads(site.stored("event", "e-child"))
+    change = {
+        "type": "update",
+        "_class": "Event",
+        "handle": "e-child",
+        "old": month,
+        "new": {**month, "description": "changed"},
+    }
+    done = site.post("editor", "/api/transactions/", json=[change]).get_json()
+    _set_day(site, (21, 7, YEAR, False))
+    before = site.stored("event", "e-child")
+    again = site.post("editor", "/api/transactions/", json=[change])
+    assert again.status_code == 400
+    for query, status in (("", 400), ("?force=1", 409)):
+        assert (
+            site.post("editor", f"/api/transactions/{query}", json=[change]).status_code
+            == status
+        )
+    for query, status in (("?undo=1", 400), ("?undo=1&force=1", 409)):
+        assert (
+            site.post("editor", f"/api/transactions/{query}", json=done).status_code
+            == status
+        )
+    # an "add" for a record that is there by now
+    add = {**change, "type": "add", "old": {}}
+    for query, status in (("", 400), ("?force=1", 409)):
+        assert (
+            site.post("editor", f"/api/transactions/{query}", json=[add]).status_code
+            == status
+        )
+    assert site.stored("event", "e-child") == before
+
+
+def test_a_merge_keeps_the_day(site):
+    with site.database() as db, DbTxn("second", db) as trans:
+        event = Event(db.get_event_from_handle("e-child"))
+        event.set_handle("e-second")
+        event.set_gramps_id("E9999")
+        date = Date()
+        date.set(value=(0, MONTH, YEAR, False), text="")
+        event.set_date_object(date)
+        db.add_event(event, trans)
+    before = site.stored("event", "e-child")
+    url = "/api/events/{}/merge/{}"
+    answer = site.post("editor", url.format("e-second", "e-child"))
+    assert answer.status_code == 409
+    assert site.stored("event", "e-child") == before
+    assert site.post("editor", url.format("e-child", "e-second")).status_code == 200
+    assert day_of(site, "owner") == DAY
+
+
+def test_nobody_borrows_a_birth_to_read_its_day(site):
+    """Somebody who may add people could make an orphan birth that of an invented dead person."""
+    person = {
+        "_class": "Person",
+        "primary_name": {"_class": "Name", "first_name": "Nobody"},
+        "event_ref_list": [
+            {"_class": "EventRef", "ref": event, "role": "Primary"}
+            for event in ("e-orphan", "e-death")
+        ],
+        "death_ref_index": 1,
+    }
+    for url, body in (("/api/people/", person), ("/api/objects/", [person])):
+        answer = site.post("contributor", url, json=body)
+        assert answer.status_code == 403, answer.get_data(as_text=True)
+    assert day_of(site, "contributor", "e-orphan") == 0
+    person["event_ref_list"] = person["event_ref_list"][1:]
+    person["death_ref_index"] = 0
+    assert site.post("contributor", "/api/people/", json=person).status_code == 201
+
+
+def test_a_merge_does_not_free_a_blocked_link(site):
+    _add_child(site, "f-home", "p-cousin", "owner")
+    time.sleep(0.05)
+    # the parent added "p-new", whom an admin then merged into the cousin
+    site.list_readers(mother={"children": {"f-home": ["p-new"]}})
+    assert days(site, "mother", "e-cousin", "e-child", "e-mother") == {
+        "e-cousin": 0,
+        "e-child": 0,
+        "e-mother": DAY,
+    }
+    for gone in ({"families": ["f-gone"]}, {"children": {"f-gone": ["p-new"]}}):
+        site.list_readers(mother=gone)
+        assert day_of(site, "mother", "e-child") == 0
+        assert day_of(site, "mother", "e-mother") == DAY
+
+
+def test_ages_on_the_person_and_in_the_search(site):
+    from gramps.gen.lib import Attribute, AttributeType
+    from gramps_webapi.api.search import get_search_indexer
+
+    with site.database() as db:
+        with DbTxn("age", db) as trans:
+            person = db.get_person_from_handle("p-child")
+            attribute = Attribute()
+            attribute.set_type(AttributeType.AGE)
+            attribute.set_value("36 years, 7 months, 10 days")
+            person.add_attribute(attribute)
+            db.commit_person(person, trans)
+        with site.app.app_context():
+            get_search_indexer(site.tree_id).reindex_full(db)
+    found = site.get("member", "/api/people/p-child").get_json()["attribute_list"]
+    assert found[0]["value"] == "36"
+    owner = site.get("owner", "/api/people/p-child").get_json()["attribute_list"]
+    assert owner[0]["value"] == "36 years, 7 months, 10 days"
+    assert site.get("member", "/api/search/?query=7 months, 10 days").get_json() == []

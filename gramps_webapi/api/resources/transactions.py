@@ -133,6 +133,7 @@ class TransactionsResource(ProtectedResource):
                 message=args["message"],
                 token_version=get_jwt()[CLAIM_TOKEN_VERSION],
                 keep_days=keep_days,
+                less_exact=args["less_exact"],
             )
             if isinstance(task, AsyncResult):
                 return make_task_response(task)
@@ -146,6 +147,7 @@ class TransactionsResource(ProtectedResource):
                 message=args["message"],
                 guard_references=args["guard_references"],
                 keep_days=keep_days,
+                less_exact=args["less_exact"],
             )
         except ValueError as exc:
             abort_with_message(400, str(exc))

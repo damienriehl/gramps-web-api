@@ -8,16 +8,19 @@ is exactly the shortened form of the stored one needs an extra word: `less_exact
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from flask import request
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.db.dbconst import CLASS_TO_KEY_MAP
+from gramps.gen.lib import Family, Person
 from gramps.gen.lib.json_utils import object_to_data
 
 from .access.birth_date_gate import age_number, has_dated_name
 from .access.birth_dates import (
     is_birth_type,
+    is_less_exact,
     loses_the_day,
     says_the_same,
     shorten_age,
@@ -67,12 +70,15 @@ def loses_detail(
     new: dict[str, Any],
     extra_types: tuple[str, ...] = (),
 ) -> bool:
-    """Whether saving `new` would put a shortened value where a full one is stored."""
+    """Whether saving `new` would put a shortened value where a full one is stored.
+
+    A birth without its day is one in any month: a page can also be older than the day.
+    """
     if class_name == "Event":
         if (
             is_birth_type(stored.get("type"), extra_types)
             or is_birth_type(new.get("type"), extra_types)
-        ) and loses_the_day(stored.get("date"), new.get("date")):
+        ) and is_less_exact(stored.get("date"), new.get("date")):
             return True
     if class_name == "Person":
         after = _name_dates(new, dated_only=False)
@@ -120,7 +126,38 @@ def sender_missed_the_day(
     if not isinstance(old, dict) or not replaces_full_date(db_handle, class_name, obj):
         return False
     stored = db_handle._get_raw_data(CLASS_TO_KEY_MAP[class_name], obj.handle)
-    return loses_detail(class_name, stored, old, birth_types())
+    return stored is not None and loses_detail(class_name, stored, old, birth_types())
+
+
+def refuse_borrowed_births(db_handle: DbReadBase, objects: Iterable[Any]) -> None:
+    """Abort if a new person claims a stored birth whose day the user does not get.
+
+    Whoever may add people could otherwise add somebody long dead as its subject, and
+    then read the day. `db_handle` must be the database that the user reads from.
+    """
+    hides = getattr(db_handle, "hides_birth_day", None)
+    if hides is None:
+        return
+    for obj in objects:
+        if isinstance(obj, (Person, Family)) and any(
+            hides(ref.ref) for ref in obj.get_event_ref_list()
+        ):
+            abort_with_message(403, "Not allowed to use this birth for another record")
+
+
+def refuse_less_exact_merge(phoenix: Any, titanic: Any) -> None:
+    """Abort if a merge keeps a birth without a day and drops the one that has it."""
+    if confirmed_less_exact() or not shortening_is_on():
+        return
+    kept, dropped = object_to_data(phoenix), object_to_data(titanic)
+    if is_birth_type(dropped.get("type"), birth_types()) and is_less_exact(
+        dropped.get("date"), kept.get("date")
+    ):
+        abort_with_message(
+            409,
+            "The other record has the more exact date. Keep that one instead.",
+            extra={"reason": "less_exact"},
+        )
 
 
 def refuse_less_exact(db_handle: DbReadBase, class_name: str, obj: Any) -> None:

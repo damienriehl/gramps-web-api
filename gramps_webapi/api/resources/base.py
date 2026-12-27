@@ -37,7 +37,7 @@ from gramps_webapi.types import ResponseReturnValue
 from ...auth.const import PERM_ADD_OBJ, PERM_DEL_OBJ, PERM_EDIT_OBJ
 from ...const import GRAMPS_OBJECT_PLURAL
 from ..auth import require_permissions
-from ..birth_date_wall import refuse_less_exact
+from ..birth_date_wall import refuse_borrowed_births, refuse_less_exact
 from ..blueprint import api_blueprint
 from ..cache import request_cache_decorator
 from ..name_format import validate_name_format
@@ -733,6 +733,7 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
         obj = self._parse_object()
         if not obj:
             abort_with_message(400, "Empty object")
+        refuse_borrowed_births(self.db_handle, [obj])
         db_handle = self.db_handle_writable
         with DbTxn(f"New {self.gramps_class_name}", db_handle) as trans:
             try:

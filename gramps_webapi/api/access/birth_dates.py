@@ -17,13 +17,14 @@ from typing import Any
 RawDict = dict[str, Any]
 
 # Gramps' numbers
-BIRTH, DEATH, BAPTISM, CHRISTENING, STILLBIRTH = 12, 13, 15, 22, 45
+BIRTH, DEATH, BAPTISM, BLESSING, CHRISTENING, STILLBIRTH = 12, 13, 15, 18, 22, 45
 PRIMARY_ROLE = 1
 RANGE, SPAN, TEXT_ONLY = 4, 5, 6
 AGE_ATTRIBUTES = {10: "Age", 11: "Father's Age", 12: "Mother's Age"}
 
-# Gramps shows a baptism as the birth date of somebody without a birth event.
-BIRTH_TYPES = frozenset({BIRTH, BAPTISM, CHRISTENING, STILLBIRTH})
+# Gramps shows a baptism as the birth date of somebody without a birth event. A baby's
+# blessing comes as close to the birth.
+BIRTH_TYPES = frozenset({BIRTH, BAPTISM, BLESSING, CHRISTENING, STILLBIRTH})
 # A custom type counts if its name contains one of these. The site's setting adds more.
 BIRTH_WORDS = (
     "birth",
@@ -109,6 +110,24 @@ def shorten(date: Any) -> Any:
     return result
 
 
+def is_less_exact(stored: Any, new: Any) -> bool:
+    """Whether a stored day would give way to a date without one, in whatever month."""
+    if (
+        not isinstance(stored, dict)
+        or not has_day(stored)
+        or says_the_same(stored, new)
+    ):
+        return False
+    values = new.get("dateval") if isinstance(new, dict) else None
+    if not isinstance(values, (list, tuple)) or not any(values[::4]):
+        # words can say more than numbers
+        return not (isinstance(new, dict) and new.get("modifier") == TEXT_ONLY)
+    old = stored.get("dateval") or ()
+    return sum(map(bool, values[::4])) < sum(map(bool, old[::4])) and len(
+        values
+    ) >= len(old)
+
+
 def says_the_same(first: Any, second: Any) -> bool:
     """Whether two dates read the same, whatever Gramps stored beside them."""
 
@@ -143,7 +162,14 @@ def shorten_age(value: Any) -> str:
     text = value if isinstance(value, str) else str(value or "")
     if re.fullmatch(r"\s*\d{1,3}\s*", text):
         return text
-    years = re.search(r"(?<!\d)(\d{1,3})\s*(?:y|j|a)", text, re.IGNORECASE)
+    if re.search(r"\d{4}", text):
+        # a date, not an age
+        return ""
+    years = re.search(
+        r"(?<!\d)(\d{1,3})\s*(?:y|yrs?|years?|j|jahre?|a|ans?)(?![a-z])",
+        text,
+        re.IGNORECASE,
+    )
     return years.group(1) if years else ""
 
 
@@ -193,10 +219,11 @@ def is_living(
     A recorded death ends it, and so does a birth more than `living_years` ago. Without
     that number only a death does. A burial alone does not.
     """
-    if _designated(person, "death_ref_index"):
-        return False
     primary = primary_events(person)
     events = {handle: read_event(handle) for handle in primary}
+    died = _designated(person, "death_ref_index")
+    if died and died not in events:
+        events[died] = read_event(died)
     if any(
         event and _type_number(event.get("type")) == DEATH for event in events.values()
     ):

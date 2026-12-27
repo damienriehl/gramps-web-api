@@ -110,3 +110,10 @@ def test_more_birth_types():
 @pytest.mark.parametrize("stored,shown", CASES["ages"])
 def test_ages(stored, shown):
     assert birth_dates.shorten_age(stored) == shown
+
+
+@pytest.mark.parametrize("case,stored,new,expected", CASES["less_exact"])
+def test_less_exact(case, stored, new, expected):
+    dates = [as_date([0, 0, 0, 0, [*value, False], ""]) for value in (stored, new)]
+    assert birth_dates.is_less_exact(*dates) is expected
+    assert birth_dates.is_less_exact(dates[0], None) is bool(stored[0])

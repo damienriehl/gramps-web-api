@@ -41,6 +41,7 @@ from gramps_webapi.types import ResponseReturnValue
 from ...auth import move_person_links
 from ...auth.const import PERM_DEL_OBJ, PERM_EDIT_OBJ
 from ..auth import require_permissions
+from ..birth_date_wall import refuse_less_exact_merge
 from ..blueprint import api_blueprint
 from ..search import SearchIndexer, get_search_indexer
 from ..tasks import (
@@ -201,6 +202,8 @@ class _SimpleMergeResource(GrampsJSONEncoder, ProtectedResource):
             titanic = get_method(titanic_handle)
         except HandleError:
             abort_with_message(404, "Titanic handle not found")
+        if self.gramps_class_name == "Event":
+            refuse_less_exact_merge(phoenix, titanic)
         try:
             self._merge_query_class(
                 types.SimpleNamespace(db=db), phoenix, titanic

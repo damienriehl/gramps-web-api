@@ -45,14 +45,21 @@
       {"case": "a birth without a year", "events": [[12, "", 1, null, 0]], "birth": 0, "death": -1, "living": true},
       {"case": "a designated death", "events": [[12, "", 1, 30, 0], [13, "", 1, 2, 0]], "birth": 0, "death": 1, "living": false},
       {"case": "a death that Gramps does not designate", "events": [[12, "", 1, 30, 0], [13, "", 1, null, 0]], "birth": 0, "death": -1, "living": false},
+      {"case": "a birth that is designated as the death", "events": [[12, "", 1, 30, 0]], "birth": -1, "death": 0, "living": true},
       {"case": "a witness of a death", "events": [[12, "", 1, 30, 0], [13, "", 7, 2, 0]], "birth": 0, "death": -1, "living": true},
       {"case": "a burial only", "events": [[12, "", 1, 30, 0], [19, "", 1, 2, 0]], "birth": 0, "death": -1, "living": true}
     ]
   },
   "birth_types": [
-    [12, "", true], [15, "", true], [22, "", true], [45, "", true],
+    [12, "", true], [15, "", true], [22, "", true], [45, "", true], [18, "", true],
     [0, "Naming ceremony", true], [0, "Bris", true], [0, "Alternate Birth", true],
     [0, "Move to Brisbane", false], [13, "", false], [1, "", false], [16, "", false], [19, "", false], [0, "Graduation party", false]
   ],
-  "ages": [["34", "34"], ["34 years, 2 months, 16 days", "34"], ["34y 2m", "34"], ["2 months, 3 days", ""], ["", ""]]
+  "less_exact": [
+    ["to the month", [17, 5, 1990], [0, 5, 1990], true], ["to another month", [17, 5, 1990], [0, 6, 1990], true],
+    ["to the year", [17, 5, 1990], [0, 0, 1990], true], ["to nothing", [17, 5, 1990], [0, 0, 0], true],
+    ["to another day", [17, 5, 1990], [18, 5, 1990], false], ["nothing to lose", [0, 5, 1990], [0, 0, 1990], false],
+    ["no change", [17, 5, 1990], [17, 5, 1990], false]
+  ],
+  "ages": [["34", "34"], ["34 years, 2 months, 16 days", "34"], ["34y 2m", "34"], ["2 months, 3 days", ""], ["born 17 August 1990", ""], ["17 Jan", ""], ["17 Aug", ""], ["7 years old", "7"], ["12 J.", "12"], ["", ""]]
 }

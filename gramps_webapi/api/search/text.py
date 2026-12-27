@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from typing import Any, Generator, Optional, Sequence
 
 import gramps.gen.lib
+from flask import has_app_context
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.errors import HandleError
 from gramps.gen.lib import Family, Name, Person
@@ -40,6 +41,9 @@ from gramps.gen.lib.primaryobj import BasicPrimaryObject as GrampsObject
 from unidecode import unidecode
 
 from ...const import GRAMPS_OBJECT_PLURAL, PRIMARY_GRAMPS_OBJECTS
+from ..access.birth_date_gate import age_number
+from ..access.birth_dates import shorten_age
+from ..birth_date_access import shortening_is_on
 
 # document kinds
 KIND_OWN = "own"  # the object's own text
@@ -260,6 +264,11 @@ def own_strings(obj: GrampsObject) -> tuple[str, str]:
     data = object_to_dict(obj)
     # the object's own privacy is handled by the caller
     data["private"] = False
+    if has_app_context() and shortening_is_on():
+        # else a search would find somebody by an age that is exact to the day
+        for item in data.get("attribute_list") or ():
+            if age_number(item) is not None:
+                item["value"] = shorten_age(item.get("value"))
     _collect(data, public, private)
     public = [string for string in public if string]
     return process_strings(public), process_strings(

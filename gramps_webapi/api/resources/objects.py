@@ -42,6 +42,7 @@ from ...auth.const import (
 )
 from ...const import GRAMPS_OBJECT_PLURAL
 from ..auth import require_permissions
+from ..birth_date_wall import refuse_borrowed_births
 from ..blueprint import api_blueprint
 from ..tasks import (
     AsyncResult,
@@ -105,6 +106,7 @@ class CreateObjectsResource(ProtectedResource):
             abort_with_message(400, "Empty payload")
         number_new_people = sum(isinstance(obj, Person) for obj in objects)
         check_quota_people(to_add=number_new_people)
+        refuse_borrowed_births(get_db_handle(), objects)
         db_handle = get_db_handle(readonly=False)
         with DbTxn("Add multiple objects", db_handle) as trans:
             for obj in objects:

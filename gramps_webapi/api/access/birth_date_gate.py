@@ -221,12 +221,13 @@ def shorten_person(data: dict[str, Any]) -> dict[str, Any]:
     if not (
         has_dated_name(data.get("primary_name"))
         or (others and any(map(has_dated_name, others)))
+        or (data.get("attribute_list") and _has_exact_age(data))
         # hardly any reference has an attribute
         or any(ref.get("attribute_list") and _has_exact_age(ref) for ref in refs)
     ):
         return data
     return _bare(
-        data,
+        _with_short_ages(data),
         primary_name=_with_short_name(data.get("primary_name")),
         alternate_names=[
             _with_short_name(n) for n in data.get("alternate_names") or ()
@@ -238,9 +239,13 @@ def shorten_person(data: dict[str, Any]) -> dict[str, Any]:
 def shorten_family(data: dict[str, Any]) -> dict[str, Any]:
     """Shorten the recorded ages of the parents. Return `data` if there are none."""
     refs = data.get("event_ref_list") or ()
-    if not any(ref.get("attribute_list") and _has_exact_age(ref) for ref in refs):
+    if not (data.get("attribute_list") and _has_exact_age(data)) and not any(
+        ref.get("attribute_list") and _has_exact_age(ref) for ref in refs
+    ):
         return data
-    return _bare(data, event_ref_list=[_with_short_ages(ref) for ref in refs])
+    return _bare(
+        _with_short_ages(data), event_ref_list=[_with_short_ages(ref) for ref in refs]
+    )
 
 
 class BirthDateGate:
@@ -437,8 +442,22 @@ class BirthDateGate:
         person = self._raw(PERSON, reader.person)
         if person is None:
             return
+        # A merge gives a blocked record another handle. Then nobody can tell which link
+        # it was, so more is blocked rather than less.
+        merged = set()
+        for family_handle in reader.families:
+            if self._raw(FAMILY, family_handle) is None:
+                return
+        for family_handle, child in reader.children:
+            family = self._raw(FAMILY, family_handle)
+            if family is None:
+                return
+            if child not in {
+                ref.get("ref") for ref in family.get("child_ref_list") or ()
+            }:
+                merged.add(family_handle)
         for family_handle in person.get("family_list") or ():
-            if family_handle in reader.families:
+            if family_handle in reader.families or family_handle in merged:
                 continue
             family = self._raw(FAMILY, family_handle)
             if family is None or reader.person not in (

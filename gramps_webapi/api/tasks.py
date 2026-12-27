@@ -1184,6 +1184,7 @@ def process_transactions(
     message: str = "Raw transaction",
     token_version: int | None = None,
     keep_days: bool = False,
+    less_exact: bool = False,
 ):
     """Process a set of database transactions, updating search indices as needed."""
     _require_job_authorization(
@@ -1197,6 +1198,7 @@ def process_transactions(
             force=force,
             message=message,
             keep_days=keep_days,
+            less_exact=less_exact,
         )
     except ValueError as exc:
         # a rejected transaction is the client's error, as in the synchronous
@@ -1216,10 +1218,12 @@ def apply_transactions(
     message: str = "Raw transaction",
     guard_references: bool = False,
     keep_days: bool = False,
+    less_exact: bool = False,
 ) -> list[dict]:
     """Apply a set of database transactions without updating search indices.
 
-    With `keep_days`, a full birth date is not replaced with its shortened form.
+    With `keep_days`, a full birth date is not replaced with a less exact one. Without
+    it that needs an `old` that has the day, or `less_exact`.
     """
     num_people_deleted = sum(
         item["type"] == "delete" and item["_class"] == "Person" for item in payload
@@ -1268,10 +1272,14 @@ def apply_transactions(
                     new_data = item["new"]
                     if new_data:
                         new_obj = gramps_object_from_dict(new_data)
-                        if not force and sender_missed_the_day(
+                        if not less_exact and sender_missed_the_day(
                             db_handle, class_name, old_data, new_obj
                         ):
-                            raise ValueError("Object has changed")
+                            if not force:
+                                raise ValueError("Object has changed")
+                            abort_with_message(
+                                409, LESS_EXACT, extra={"reason": "less_exact"}
+                            )
                         if keep_days and replaces_full_date(
                             db_handle, class_name, new_obj
                         ):
