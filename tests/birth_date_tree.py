@@ -305,6 +305,7 @@ def write_readers(
             "families": [],
             "children": {},
             "parents": {},
+            "memberships": [],
         }
         for name in ("self", "mother")
     }

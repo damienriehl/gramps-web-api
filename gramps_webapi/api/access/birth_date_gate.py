@@ -76,8 +76,12 @@ class BirthDateReader:
     unproven_children: frozenset[tuple[str, str]] = frozenset()
     unproven_parents: frozenset[tuple[str, str]] = frozenset()
     # For each unproven change: the families that it named, and the children who came into
-    # one of them. If none of the families is left, somebody merged it.
-    memberships: tuple[tuple[frozenset[str], frozenset[str]], ...] = ()
+    # one of them, with the families that each had before. The children are closed in that
+    # family. If it is gone, somebody merged it, and they are closed in all but the ones
+    # from before.
+    memberships: tuple[tuple[frozenset[str], Mapping[str, frozenset[str]]], ...] = (
+        field(default=(), hash=False)
+    )
     as_of: float = 0.0
     # whether the tree has not changed since `as_of`
     current: bool = False
@@ -100,7 +104,15 @@ class BirthDateReader:
                     self.unproven_families,
                     map("/".join, self.unproven_children),
                     map("/".join, self.unproven_parents),
-                    *(part for pair in self.memberships for part in pair),
+                    [
+                        json.dumps(
+                            [
+                                sorted(families),
+                                sorted((c, sorted(b)) for c, b in children.items()),
+                            ]
+                        )
+                        for families, children in self.memberships
+                    ],
                 ),
             )
         )
@@ -688,12 +700,12 @@ class BirthDateGate:
                 ) in reader.children | reader.unproven_children:
                     continue
                 if any(
-                    handle in children
+                    family_handle in families
+                    or family_handle not in children[handle]
                     and all(self._raw(FAMILY, other) is None for other in families)
                     for families, children in reader.memberships
+                    if handle in children
                 ):
-                    # Somebody merged a family away in which nobody vouches for this
-                    # child. The link lives on in this one.
                     continue
                 child = self._raw(PERSON, handle)
                 # all three records have to agree about the link

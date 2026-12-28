@@ -629,16 +629,32 @@ def test_a_child_without_proof_stays_closed_after_a_merge(site):
     seen = ("e-child", "e-twins", "e-mother")
     whole = {"e-child": DAY, "e-twins": DAY, "e-mother": DAY}
     for memberships, closed in (
-        ([[["f-gone"], ["p-child", "p-new"]]], {"e-child": 0}),
-        # somebody else's child, and a family that still stands
-        ([[["f-gone"], ["p-new"]], [["f-home"], ["p-child"]]], {}),
+        ([[["f-gone"], {"p-child": [], "p-new": []}]], {"e-child": 0}),
+        # This family was theirs before, so the change is about another one.
+        ([[["f-gone"], {"p-child": ["f-home"]}]], {}),
+        ([[["f-gone"], {"p-child": ["f-other"]}]], {"e-child": 0}),
+        # In the family itself they are closed, and nobody else is.
+        ([[["f-home"], {"p-child": []}]], {"e-child": 0}),
+        # somebody else's child
+        ([[["f-gone"], {"p-new": []}]], {}),
         # one change that named two families: one of them never came to be
-        ([[["f-gone", "f-couple"], ["p-child"]]], {}),
-        ([[["f-gone", "f-gone-too"], ["p-child"]]], {"e-child": 0}),
+        ([[["f-gone", "f-couple"], {"p-child": []}]], {}),
+        ([[["f-gone", "f-gone-too"], {"p-child": []}]], {"e-child": 0}),
     ):
         site.list_readers(unproven={"memberships": memberships})
         assert days(site, "mother", *seen) == {**whole, **closed}, memberships
-    for broken in (None, [["f"]], [[["f"], "c"]], {"f": ["c"]}, "xy", [3]):
+        # the same for one reader alone
+        site.list_readers(mother={"memberships": memberships})
+        assert days(site, "mother", *seen) == {**whole, **closed}, memberships
+    for broken in (
+        None,
+        [["f"]],
+        [[["f"], ["c"]]],
+        [[["f"], {"c": "x"}]],
+        {"f": ["c"]},
+        "xy",
+        [3],
+    ):
         site.list_readers(unproven={"memberships": broken})
         assert day_of(site, "mother", "e-child") == 0, broken
         assert day_of(site, "mother", "e-mother") == 0, broken
@@ -688,7 +704,13 @@ def test_husbands_and_wives_with_confirmed_identities(site):
     # "claims" becomes the father, "self" is the wife in the other couple
     with site.app.app_context():
         modify_user(name="claims", person_handle="p-father")
-    father = {"person": "p-father", "families": [], "children": {}, "parents": {}}
+    father = {
+        "person": "p-father",
+        "families": [],
+        "children": {},
+        "parents": {},
+        "memberships": [],
+    }
 
     def write(spouses=True, both=True, **blocked):
         _next_list(site, spouses=spouses, **blocked)
@@ -1355,10 +1377,10 @@ def test_reader_keys_differ():
             BirthDateReader("u", "p", parents=frozenset({("f", "c")})),
             BirthDateReader("u", "p", unproven_parents=frozenset({("f", "c")})),
             BirthDateReader(
-                "u", "p", memberships=((frozenset({"f"}), frozenset({"c"})),)
+                "u", "p", memberships=((frozenset({"f"}), {"c": frozenset()}),)
             ),
             BirthDateReader(
-                "u", "p", memberships=((frozenset({"f2"}), frozenset({"c"})),)
+                "u", "p", memberships=((frozenset({"f"}), {"c": frozenset("g")}),)
             ),
         )
     }

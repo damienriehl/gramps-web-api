@@ -335,14 +335,20 @@ def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
             unproven_children=_pairs(unproven["children"]),
             unproven_parents=_pairs(unproven["parents"]),
             memberships=tuple(
-                (_names(families), _names(children))
-                for families, children in unproven["memberships"]
+                (
+                    _names(families),
+                    {child: _names(before) for child, before in children.items()},
+                )
+                for families, children in (
+                    *unproven["memberships"],
+                    *entry["memberships"],
+                )
             ),
             as_of=as_of,
             current=current,
             confirmed=_confirmed_people(document),
         )
-    except (TypeError, KeyError, ValueError):
+    except (TypeError, KeyError, ValueError, AttributeError):
         # a list from an older companion does not say which links count
         return None
 
