@@ -660,6 +660,74 @@ def test_a_child_without_proof_stays_closed_after_a_merge(site):
         assert day_of(site, "mother", "e-mother") == 0, broken
 
 
+def test_an_undo_removes_the_family_that_held_two_siblings(site):
+    """The child is in a second family without parents for a while. The first one never changes."""
+
+    def raw(table, handle):
+        return json.loads(site.stored(table, handle))
+
+    child, home = raw("person", "p-child"), raw("family", "f-home")
+    tie = {**home["child_ref_list"][0]}
+    both = {
+        **home,
+        "handle": "f-both",
+        "gramps_id": "F-both",
+        "father_handle": None,
+        "mother_handle": None,
+        "event_ref_list": [],
+        "child_ref_list": [{**tie, "ref": h} for h in ("p-child", "p-new")],
+    }
+    new = {
+        **raw("person", "p-cousin"),
+        "handle": "p-new",
+        "gramps_id": "I-new",
+        "event_ref_list": [],
+        "birth_ref_index": -1,
+        "family_list": [],
+        "parent_family_list": ["f-both"],
+    }
+    after = {**child, "parent_family_list": ["f-home", "f-both"]}
+    items = [
+        {"type": "add", "_class": "Person", "handle": "p-new", "old": None, "new": new},
+        {
+            "type": "add",
+            "_class": "Family",
+            "handle": "f-both",
+            "old": None,
+            "new": both,
+        },
+        {
+            "type": "update",
+            "_class": "Person",
+            "handle": "p-child",
+            "old": child,
+            "new": after,
+        },
+    ]
+    done = site.post("owner", "/api/transactions/?message=ft-apply-1", json=items)
+    assert done.status_code == 200, done.get_data(as_text=True)
+    assert raw("person", "p-child")["parent_family_list"] == ["f-home", "f-both"]
+    pair = [[["f-both"], {"p-child": ["f-home"], "p-new": []}]]
+    unproven = {"families": ["f-both"], "memberships": pair}
+    _next_list(site, unproven=unproven)
+    assert days(site, "mother", "e-child", "e-twins") == {
+        "e-child": DAY,
+        "e-twins": DAY,
+    }
+    (last,) = site.get(
+        "owner", "/api/transactions/history/?pagesize=1&page=1&sort=-id"
+    ).get_json()
+    undone = site.post("owner", f"/api/transactions/history/{last['id']}/undo", json={})
+    assert undone.status_code == 200, undone.get_data(as_text=True)
+    for url in ("/api/families/f-both", "/api/people/p-new"):
+        assert site.get("owner", url).status_code == 404
+    assert raw("person", "p-child")["parent_family_list"] == ["f-home"]
+    # before and after the companion knows of the undo
+    for part in (unproven, None):
+        _next_list(site, unproven=part)
+        assert day_of(site, "mother", "e-child") == DAY
+
+
 def test_old_births_and_the_owners_list_come_before_a_private_death(site):
     _record_death(site, private=True, person="p-old", handle="e-old-death")
     assert day_of(site, "member", "e-old") == 13
