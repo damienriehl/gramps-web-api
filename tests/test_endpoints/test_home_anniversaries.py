@@ -86,6 +86,7 @@ def site(tmp_path_factory):
         "families": [],
         "children": {},
         "parents": {},
+        "memberships": [],
     }
     with open(tree.readers_path, "w", encoding="utf-8") as file:
         json.dump(document, file)
