@@ -34,10 +34,9 @@ from .birth_dates import (
     is_living,
     only_spouse,
     primary_events,
-    says_the_same,
-    sets_the_day,
     shorten,
     shorten_age,
+    typed_day_stands,
 )
 
 LOG = logging.getLogger(__name__)
@@ -480,41 +479,36 @@ class BirthDateGate:
         return self._stands[handle]
 
     def _last_typed_by_reader(self, handle: str) -> bool:
+        """Ask the tree's own history. The companion asks it with the same function."""
         person, changes = self._typed[handle]
-        event = self._raw(EVENT, handle)
-        if event is None or [p["handle"] for p in self._subjects(handle)] != [person]:
-            return False
-        date, kind = event.get("date"), event.get("type")
         undodb = self._db.undodb
-        page = 0
-        while rows := undodb.get_object_changes(
-            "Event",
-            handle,
-            page=(page := page + 1),
-            pagesize=20,
-            ascending=False,
-            known_count=0,
-        )[0]:
-            for row in rows:
-                old, new = row["old_data"], row["new_data"]
-                if says_the_same(old.get("date"), new.get("date")) and (
-                    is_birth_type(old.get("type"), self._extra_types)
-                    == is_birth_type(new.get("type"), self._extra_types)
-                ):
-                    continue
-                # The last change of the date. Whatever stood there earlier is nobody's
-                # business, and neither is a day that somebody else made true again.
-                return (
-                    row["transaction_id"] is not None
-                    and undodb.get_transaction(
-                        row["transaction_id"], old_data=False, new_data=False
-                    )["description"]
-                    in changes
-                    and is_birth_type(kind, self._extra_types)
-                    and sets_the_day(old.get("date"), new.get("date"))
-                    and says_the_same(new.get("date"), date)
-                )
-        return False
+
+        def history() -> Iterable[tuple[Any, Any, Any]]:
+            page = 0
+            while rows := undodb.get_object_changes(
+                "Event",
+                handle,
+                page=(page := page + 1),
+                pagesize=20,
+                ascending=False,
+                known_count=0,
+            )[0]:
+                for row in rows:
+                    yield row["old_data"], row["new_data"], row["transaction_id"]
+
+        def describe(transaction: int) -> str | None:
+            found = undodb.get_transaction(transaction, old_data=False, new_data=False)
+            return found["description"] if found else None
+
+        return typed_day_stands(
+            self._raw(EVENT, handle),
+            [subject["handle"] for subject in self._subjects(handle)],
+            person,
+            changes,
+            history(),
+            describe,
+            self._extra_types,
+        )
 
     def _subjects(self, event_handle: str) -> list[Any]:
         """Return the people whose event this is."""

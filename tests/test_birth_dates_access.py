@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +25,7 @@ from gramps_webapi.api.access.birth_date_gate import (
 from gramps_webapi.auth import modify_user
 from gramps_webapi.auth.const import PERMISSIONS, ROLE_EDITOR, ROLE_MEMBER
 
+from . import typed_days
 from .birth_date_tree import MONTH, YEAR, open_site
 
 DAY = 23
@@ -531,6 +533,94 @@ def test_a_typed_day_needs_the_same_person_and_a_fresh_list(site):
         ref.set_reference_handle("e-cousin")
         twin.add_event_ref(ref)
         db.commit_person(twin, trans)
+    assert day_of(site, "claims", "e-cousin") == 0
+
+
+def test_the_gate_follows_the_rule_for_typed_days():
+    """6,000 invented histories. The companion goes through the same ones."""
+    answers = []
+    for history in typed_days.histories():
+        rows = [
+            {
+                "old_data": typed_days.event(row[0]),
+                "new_data": typed_days.event(row[1]),
+                "transaction_id": row,
+            }
+            for row in reversed(history["rows"])
+        ]
+        people = {
+            handle: {
+                "handle": handle,
+                "event_ref_list": [{"ref": "e", "role": {"value": 1}}],
+            }
+            for handle in history["subjects"]
+        }
+        current = typed_days.event(history["current"])
+        db = SimpleNamespace(
+            undodb=SimpleNamespace(
+                get_object_changes=lambda *_, page, pagesize, **__: (
+                    rows[(page - 1) * pagesize : page * pagesize],
+                    0,
+                ),
+                get_transaction=lambda row, **_: {"description": typed_days.name(row)},
+            ),
+            find_backlink_handles=lambda *_: [("Person", handle) for handle in people],
+            _get_raw_data=lambda _, handle: people.get(handle, current),
+        )
+        own = {typed_days.name(row) for row in history["rows"] if row[3] == "me"}
+        typed = TypedBirths({"e": ("p", frozenset(own))})
+        gate = BirthDateGate(db, living_years=100, typed=typed)
+        answers.append(gate._typed_day_stands("e"))
+        assert answers[-1] is typed_days.sees(history), history
+    with open(
+        os.path.join(os.path.dirname(__file__), "birth_dates.json"), encoding="utf-8"
+    ) as file:
+        assert typed_days.fingerprint(answers) == json.load(file)["typed_days"]
+
+
+def test_the_companion_can_ask_the_history_the_same_question(site):
+    """It needs these fields to use the same rule. Nobody below editor may ask."""
+    _write_day(site, 4, "")
+    _write_day(site, 5, "ft-apply-1")
+    url = "/api/transactions/history/objects/Event/e-cousin"
+    query = "?old=1&new=1&sort=-id&page=1&pagesize=20"
+    rows = site.get("editor", url + query).get_json()
+    days_ = [
+        (row["old_data"]["date"]["dateval"][0], row["new_data"]["date"]["dateval"][0])
+        for row in rows[:2]
+    ]
+    assert days_ == [(4, 5), (DAY, 4)]
+    url = "/api/transactions/history/{}?old=0&new=0"
+    names = [
+        site.get("editor", url.format(row["transaction_id"])).get_json()["description"]
+        for row in rows[:2]
+    ]
+    assert names == ["ft-apply-1", ""]
+    assert site.get("claims", url.format(rows[0]["transaction_id"])).status_code == 403
+
+
+def test_the_author_corrects_the_month_and_keeps_the_day(site):
+    """The day that stands there is still the one that they typed."""
+    _write_day(site, 4, "ft-apply-1")
+    _write_day(site, 4, "ft-apply-2", year=YEAR + 1)
+    site.list_readers(typed=_typed(changes=("ft-apply-1", "ft-apply-2")))
+    assert day_of(site, "claims", "e-cousin") == 4
+    # In between, somebody else wrote it. The author's last change kept that day.
+    _write_day(site, 4, "somebody else", year=YEAR)
+    _write_day(site, 4, "ft-apply-3", year=YEAR + 1)
+    site.list_readers(typed=_typed(changes=("ft-apply-1", "ft-apply-2", "ft-apply-3")))
+    assert day_of(site, "claims", "e-cousin") == 0
+
+
+def test_a_change_without_a_name_is_nobodys(site):
+    """An import or a direct edit has an empty description."""
+    _write_day(site, 4, "")
+    site.list_readers(typed=_typed(changes=("",)))
+    assert day_of(site, "claims", "e-cousin") == 0
+    _write_day(site, 5, "ft-apply-1")
+    site.list_readers(typed=_typed(changes=("", "ft-apply-1")))
+    assert day_of(site, "claims", "e-cousin") == 5
+    _write_day(site, 6, "")
     assert day_of(site, "claims", "e-cousin") == 0
 
 

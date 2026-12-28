@@ -96,6 +96,7 @@
     ["a day without a date before", null, [17, 5, 1990], true], ["words for the day", [17, 5, 1990], "17 May 1990", false],
     ["a day for the words", "17 May 1990", [17, 5, 1990], false], ["words without a day before", [0, 5, 1990], "17 May 1990", true]
   ],
+  "typed_days": "93defd97dcfb0e7a297037cff1fb44378ae5fd90ff20055badd43b8cb217ce35",
   "less_exact": [
     ["to the month", [17, 5, 1990], [0, 5, 1990], true], ["to another month", [17, 5, 1990], [0, 6, 1990], true],
     ["to the year", [17, 5, 1990], [0, 0, 1990], true], ["to nothing", [17, 5, 1990], [0, 0, 0], true],

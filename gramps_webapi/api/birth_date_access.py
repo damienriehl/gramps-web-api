@@ -350,7 +350,8 @@ def find_typed(tree: str, user_id: str | None) -> TypedBirths | None:
         return None
     try:
         births = {
-            event: (birth["person"], _names(birth["changes"]))
+            # most changes that people make themselves have no name in the history
+            event: (birth["person"], _names(birth["changes"]) - {""})
             for user, found in document["typed"].items()
             if _plain_id(user) == _plain_id(user_id)
             for event, birth in found.items()
