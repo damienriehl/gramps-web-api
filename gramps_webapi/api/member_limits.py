@@ -22,6 +22,11 @@
 Light lists and news cost one chart unit per 1,000 rows or changes, rounded
 up per answer. News costs at least one unit and counts empty transactions
 as one change. A list of stories costs one chart unit per event.
+
+Sync reads count against the signed-in account's limits. On Member GETs,
+a verified companion can move full tree records (including media records)
+and search hits to chart units, one per row with a minimum of one. This
+doesn't use the search allowance or change the caller's access.
 """
 
 from __future__ import annotations
@@ -32,18 +37,25 @@ import time
 from uuid import UUID
 
 from flask import Flask, Response, current_app, g, request
-from flask_jwt_extended import get_jwt, get_jwt_identity, verify_jwt_in_request
+from flask_jwt_extended import (
+    decode_token,
+    get_jwt,
+    get_jwt_identity,
+    verify_jwt_in_request,
+)
 from flask_jwt_extended.exceptions import JWTExtendedException
 from jwt.exceptions import PyJWTError
 from limits.storage import RedisStorage, storage_from_string
 
 from ..auth.const import (
-    ACCESS_TOKEN_SCOPE_SYNC,
     CLAIM_LIMITED_SCOPE,
+    CLAIM_TOKEN_VERSION,
     PERM_EDIT_OBJ,
+    PERM_EDIT_OTHER_USER,
     PERM_VIEW_PRIVATE,
 )
 from . import reading_state
+from .auth import account_authorizes
 from .guest import APP_ROUTES, chart_rules
 from .guest_limits import DAY, WINDOWS, clear_guest, list_units, parse_limits
 from .ratelimiter import limiter
@@ -149,12 +161,15 @@ LISTS = {
     "api.media_objects",
     "api.tags",
 }
+SINGLES = {f"api.{name}" for name in """
+    person family event place note source citation repository media_object tag
+""".split()}
+COMPANION_READS = LISTS | SINGLES | {"api.search"}
 CHART_MAX = 1000
 
 # Only these endpoints can change data. Other POSTs, including queries
 # and chat, can still have their answers withheld.
-WRITES = LISTS | {f"api.{name}" for name in """
-        person family event place note source citation repository media_object tag
+WRITES = LISTS | SINGLES | {f"api.{name}" for name in """
         media_file objects transactions delete_objects delete_objects_by_handle
         edit_objects_by_handle transaction_undo bookmark_edit filters-namespace
         filter set-name-group metadata_researcher config tree trees disable_tree
@@ -567,13 +582,11 @@ def _before() -> Response | None:
     claims = get_jwt()
     if claims.get(CLAIM_LIMITED_SCOPE):
         return None
-    g.member_sync = claims.get("scope") == ACCESS_TOKEN_SCOPE_SYNC
     return check_reader(get_jwt_identity(), set(claims.get("permissions", [])))
 
 
 def check_metadata(surnames: bool) -> Response | None:
     """Use the validated query flag after the protected view authenticates."""
-    g.member_sync = get_jwt().get("scope") == ACCESS_TOKEN_SCOPE_SYNC
     return check_reader(
         get_jwt_identity(), set(get_jwt().get("permissions", [])), startup=not surnames
     )
@@ -704,11 +717,7 @@ def _measure(response: Response) -> Response:
     """Measure the uncompressed answer before Flask-Compress handles validators."""
     if g.get("member_reader") and 200 <= response.status_code < 300:
         try:
-            # A device token can read with the user's permissions without a sign-in.
-            if g.get("member_sync"):
-                g.member_charge = ("records", 0)
-            else:
-                g.member_charge = _price(response)
+            g.member_charge = _price(response)
         except Exception:  # pylint: disable=broad-except
             _LOG.warning("Member reading measurement unavailable", exc_info=True)
     return response
@@ -749,6 +758,39 @@ def _calendar_response(response: Response, account: str, limited: bool) -> Respo
     return response
 
 
+def _valid_companion() -> bool:
+    """Check the second token without installing it as the request JWT."""
+    try:
+        scheme, token = request.headers["X-Companion-Authorization"].split()
+        if scheme.lower() != "bearer":
+            return False
+        claims = decode_token(token)
+        fresh = claims["fresh"]
+        tree = get_jwt().get("tree")
+        if (
+            claims["type"] != "access"
+            or "exp" not in claims
+            or not (fresh is True or fresh >= time.time())
+            or CLAIM_LIMITED_SCOPE in claims
+            or "scope" in claims
+            or not tree
+            or claims.get("tree") != tree
+            or PERM_EDIT_OTHER_USER not in claims["permissions"]
+        ):
+            return False
+        # Check revocation (token version), tree and the Owner/Admin permission
+        # together in a fresh database read.
+        return account_authorizes(
+            claims[current_app.config["JWT_IDENTITY_CLAIM"]],
+            tree,
+            claims.get(CLAIM_TOKEN_VERSION),
+            {PERM_EDIT_OTHER_USER},
+        )
+    except Exception:  # pylint: disable=broad-except
+        # An optional credential must never affect delivery or appear in logs.
+        return False
+
+
 def charge_response(response: Response) -> Response:
     """Apply the charge only after conditional handling determines delivery."""
     calendar = g.pop("calendar_reader", None)
@@ -759,6 +801,15 @@ def charge_response(response: Response) -> Response:
         return response
     account = g.pop("member_reader")
     kind, amount = charge
+    companion = (
+        request.method == "GET"
+        and response.status_code != 204
+        and kind in ("records", "images")
+        and request.endpoint in COMPANION_READS
+        and "X-Companion-Authorization" in request.headers
+        # Look the account up before the reading store is locked.
+        and _valid_companion()
+    )
     writing = request.endpoint in WRITES and request.method in (
         "POST",
         "PUT",
@@ -766,11 +817,18 @@ def charge_response(response: Response) -> Response:
         "DELETE",
     )
     try:
-        with reading_state.connection(write=bool(amount)) as db:
+        with reading_state.connection(write=bool(amount or companion)) as db:
             state = reading_state.read(db, account)
             blocked = _blocked(account, state)
-            if blocked is None and state.state != "free" and amount:
-                hits = amount if request.endpoint == "api.search" else 0
+            chargeable = blocked is None and state.state != "free"
+            if chargeable and companion:
+                kind, amount = "chart", max(1, amount)
+            if chargeable and amount:
+                hits = (
+                    amount
+                    if request.endpoint == "api.search" and kind == "records"
+                    else 0
+                )
                 if hits:
                     key = _key(account, "search:day")
                     total = storage().incr(key, DAY, amount=hits)

@@ -19,9 +19,8 @@ from ipaddress import ip_address, ip_network
 from typing import Iterator, NamedTuple, Optional
 
 from flask import Flask, Response, current_app, g, request
-from flask_jwt_extended import get_jwt, get_jwt_identity
+from flask_jwt_extended import get_jwt_identity
 
-from ..auth.const import ACCESS_TOKEN_SCOPE_SYNC
 from .guest import APP_ROUTES, is_guest_request
 from .ratelimiter import limiter
 
@@ -131,17 +130,11 @@ def _key(scope: str, subject: str, kind: str, window: str) -> str:
     return f"guest-reading:{scope}:{subject}:{kind}:{window}"
 
 
-def _subject() -> str:
-    """A sync device can still take a break without stopping the signed-in Guest."""
-    user = get_jwt_identity()
-    return f"sync:{user}" if get_jwt().get("scope") == ACCESS_TOKEN_SCOPE_SYNC else user
-
-
 def _meters() -> Iterator[Meter]:
     kind = _kind()
     limits = current_app.config["GUEST_READING_LIMITS"][kind]
     factor = current_app.config["GUEST_READING_LIMITS"]["factor"]
-    user, network = _subject(), _network()
+    user, network = get_jwt_identity(), _network()
     for (window, seconds), maximum in zip(WINDOWS, limits):
         yield Meter(_key("user", user, kind, window), seconds, maximum)
         if network:
@@ -178,7 +171,7 @@ def _pause() -> Optional[Response]:
         ends = max(storage.get_expiry(meter.key) for meter in reached)
         wait = max(1, int(ends - time.time()) + 1)
         # One break counts once, however often the browser asks meanwhile.
-        user = _subject()
+        user = get_jwt_identity()
         if any(meter.key.startswith("guest-reading:user:") for meter in reached) and (
             storage.incr(f"guest-reading:break:{user}", wait) == 1
         ):
@@ -239,12 +232,11 @@ def reading_today(user_id: str) -> dict:
 
 def clear_guest(account: str) -> None:
     """Leave shared network totals alone when an account goes away."""
-    for subject in (account, f"sync:{account}"):
-        for window, _ in WINDOWS:
-            for kind in ("pages", "images"):
-                limiter.storage.clear(_key("user", subject, kind, window))
-        for suffix in ("break", "breaks"):
-            limiter.storage.clear(f"guest-reading:{suffix}:{subject}")
+    for window, _ in WINDOWS:
+        for kind in ("pages", "images"):
+            limiter.storage.clear(_key("user", account, kind, window))
+    for suffix in ("break", "breaks"):
+        limiter.storage.clear(f"guest-reading:{suffix}:{account}")
 
 
 def init_guest_limits(app: Flask) -> None:

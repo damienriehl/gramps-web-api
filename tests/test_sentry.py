@@ -76,6 +76,13 @@ class TestSentry:
         create_test_app(SENTRY_DSN=DSN)
         assert fake_sdk.calls[0]["environment"] is None
 
+    @pytest.mark.parametrize("hook", ["before_send", "before_send_transaction"])
+    def test_companion_header_removed(self, fake_sdk, hook):
+        create_test_app(SENTRY_DSN=DSN, SENTRY_SEND_DEFAULT_PII=True)
+        headers = {"X-Companion-Authorization": "synthetic", "Accept": "text/plain"}
+        event = fake_sdk.calls[0][hook]({"request": {"headers": headers}}, {})
+        assert event["request"]["headers"] == {"Accept": "text/plain"}
+
     def test_missing_package_warns_and_disables(self, missing_sdk, caplog):
         with caplog.at_level(logging.WARNING, logger="gramps_webapi.sentry"):
             create_test_app(SENTRY_DSN=DSN)
