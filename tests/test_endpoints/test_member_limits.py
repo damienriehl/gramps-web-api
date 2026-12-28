@@ -1241,7 +1241,9 @@ def test_decision_clears_delivered(site):
     assert limiter.storage.get(key) == 2
     assert decision(site, "open").status_code == 200
     assert key not in limiter.storage.storage
-    assert not limiter.storage.get(f"member-reading:{site.ids['member']}:crossed:records")
+    assert not limiter.storage.get(
+        f"member-reading:{site.ids['member']}:crossed:records"
+    )
 
 
 def test_delivered_steps(site, monkeypatch):
@@ -1463,3 +1465,387 @@ def test_batch_pipeline(site, monkeypatch):
     assert row["until"] is not None
     pipe.execute.assert_called_once()
     cache.get.assert_not_called()
+
+
+def calendar_link(site, name="member"):
+    token = site("/users/-/access-tokens/anniversaries_ics/", name, method="POST").json[
+        "token"
+    ]
+    return f"/api/anniversaries.ics?token={token}"
+
+
+@pytest.mark.parametrize("mode", ["extreme", "full"])
+def test_calendar_isolated(site, monkeypatch, mode):
+    import time
+
+    site.app = site.start(MEMBER_LIMIT_MODE=mode, MEMBER_EXTREME_RECORDS="2,4,8")
+    link = calendar_link(site)
+    client = site.app.test_client()
+    cache = limiter.storage
+    cache.reset()
+    before = states(site)
+    steps = site("/users/reading/steps/", "owner").json
+    disk = site.path.read_bytes()
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    for i in range(30):
+        if i in (10, 20):
+            now += 61
+        answer = client.get(link + ("&event_types=all" if i % 2 else ""))
+        assert answer.status_code == (200 if i < 20 else 429)
+        if i < 20:
+            assert answer.data.startswith(b"BEGIN:VCALENDAR")
+        else:
+            assert answer.headers["Retry-After"] == "3478"
+            assert answer.headers["Cache-Control"] == "no-store"
+    assert states(site) == before
+    assert site("/users/reading/steps/", "owner").json == steps
+    assert site.path.read_bytes() == disk
+    assert not any("member-reading:" in key for key in cache.storage)
+    assert site(f"/people/{site.handles[0]}").status_code == 200
+
+
+def test_calendar_windows(site, monkeypatch):
+    import time
+
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    client = site.app.test_client()
+    link = calendar_link(site)
+    first = client.get(link)
+    assert first.status_code == 200
+    assert (
+        client.get(link, headers={"If-None-Match": first.headers["ETag"]}).status_code
+        == 304
+    )
+    assert client.head(link).status_code == 200
+    assert client.get(link + "&generation_depth=0").status_code == 422
+    assert client.get("/api/anniversaries.ics?token=invalid").status_code == 401
+    assert [client.get(link).status_code for _ in range(5)] == [200] * 5
+    assert client.head(link).status_code == 200
+    assert (
+        client.get(link).status_code == 429
+    )  # Ten requests per link, including free ones.
+    old, link = link, calendar_link(site)
+    now += 61
+    assert client.get(old).status_code == 401
+    assert [client.get(link).status_code for _ in range(10)] == [200] * 10
+    now += 61
+    assert [client.get(link).status_code for _ in range(4)] == [200] * 4
+    assert client.get(link).headers["Retry-After"] == "3478"
+    assert (
+        client.get(link, headers={"If-None-Match": first.headers["ETag"]}).status_code
+        == 304
+    )
+    assert client.head(link).status_code == 200
+    assert client.get(calendar_link(site, "contributor")).status_code == 200
+    now += 3477
+    assert client.get(link).headers["Retry-After"] == "1"
+    now += 61
+    for _ in range(2):
+        assert [client.get(link).status_code for _ in range(10)] == [200] * 10
+        now += 61
+        assert [client.get(link).status_code for _ in range(10)] == [200] * 10
+        now += 3539
+    assert client.get(link).headers["Retry-After"] == "75540"
+    now += 75539
+    assert client.get(link).headers["Retry-After"] == "1"
+    now += 1
+    assert client.get(link).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "state,code", [("paused", 403), ("closed", 403), ("break", 429)]
+)
+def test_calendar_stops(site, state, code):
+    site.app = site.start(MEMBER_LIMIT_MODE="full", MEMBER_BREAK_RECORDS="2,20,200")
+    link = calendar_link(site)
+    limiter.storage.reset()
+    if state == "break":
+        assert site(f"/people/{site.handles[0]}").status_code == 200
+        assert site(f"/people/{site.handles[0]}").status_code == 200
+    else:
+        assert decision(site, state).status_code == 200
+    before = states(site)
+    answer = site.app.test_client().get(link)
+    assert answer.status_code == code
+    assert states(site) == before
+
+
+def test_calendar_cache_down(site, monkeypatch):
+    from unittest.mock import Mock
+
+    link = calendar_link(site)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("unavailable")
+
+    cache = Mock()
+    cache.get.side_effect = unavailable
+    monkeypatch.setitem(site.app.extensions, "member_reading_storage", cache)
+    assert site.app.test_client().get(link).status_code == 200
+    monkeypatch.setitem(site.app.extensions, "member_reading_storage", limiter.storage)
+    assert decision(site, "closed").status_code == 200
+    monkeypatch.setitem(site.app.extensions, "member_reading_storage", cache)
+    assert site.app.test_client().get(link).status_code == 403
+
+
+def test_sync_and_mail_links(site):
+    from datetime import timedelta
+    from gramps_webapi.api.auth import create_reset_password_token
+    from gramps_webapi.auth import get_token_user
+
+    token = site(
+        "/users/-/access-tokens/sync/tokens/", method="POST", json={"label": "device"}
+    ).json["token"]
+    client = site.app.test_client()
+    sync = client.post("/api/token/sync/", json={"token": token}).json["access_token"]
+    with site.app.app_context():
+        reset = create_reset_password_token(
+            get_token_user(site.ids["member"]), timedelta(hours=1)
+        )
+    limiter.storage.reset()
+    path = f"/api/people/{site.handles[0]}"
+    assert client.get(path + "?jwt=" + reset).status_code in (401, 422)
+    headers = {"Authorization": f"Bearer {sync}"}
+    assert client.get(path, headers=headers).status_code == 200
+    assert (
+        client.get("/api/metadata/?surnames=true", headers=headers).status_code == 200
+    )
+    assert not any("member-reading:" in key for key in limiter.storage.storage)
+    assert decision(site, "paused").status_code == 200
+    assert client.get(path, headers=headers).status_code == 403
+
+
+@pytest.fixture
+def cleanup_time(site):
+    import time
+    from gramps_webapi.api import reading_state
+
+    with site.app.app_context(), reading_state.connection() as db:
+        last = db.execute("SELECT last_run FROM cleanup").fetchone()[0]
+    return max(last, int(time.time())) + 86400
+
+
+@pytest.mark.parametrize("mode", ["extreme", "off"])
+def test_retention(site, monkeypatch, mode, cleanup_time):
+    import time
+    from gramps_webapi.api import reading_state
+
+    now = cleanup_time
+    monkeypatch.setattr(time, "time", lambda: now)
+    cutoff = now - 365 * 86400
+    ids = site.ids
+    with site.app.app_context(), reading_state.connection(write=True) as db:
+        for name, state in {
+            "member": reading_state.State("open", since=cutoff - 1, decided=cutoff),
+            "contributor": reading_state.State(
+                "open", since=cutoff + 1, decided=cutoff - 1
+            ),
+            "editor": reading_state.State(
+                "free", until=cutoff + 1, decided=cutoff - 20
+            ),
+            "owner": reading_state.State("free", until=cutoff - 1, decided=cutoff - 20),
+            "service": reading_state.State("closed", since=now - 730 * 86400),
+        }.items():
+            reading_state.save(db, ids[name], state)
+        reading_state.raise_steps(db, "chart", [500])
+    before = site("/users/reading/steps/", "owner").json
+    site.app = site.start(MEMBER_LIMIT_MODE=mode)
+    with site.app.app_context(), reading_state.connection() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert set(row[0] for row in db.execute("SELECT account FROM reading")) == {
+            ids["contributor"],
+            ids["editor"],
+            ids["service"],
+        }
+        if mode != "off":
+            assert reading_state.read(db, ids["service"]).state == "closed"
+            assert reading_state.read(db, ids["editor"]).state == "open"
+    assert ids["member"].encode() not in site.path.read_bytes()
+    assert ids["owner"].encode() not in site.path.read_bytes()
+    assert site("/users/reading/steps/", "owner").json == before
+    if mode != "off":
+        expected = {"state": "open", "since": None, "decided": None}
+        assert decision(site, "paused", expected=expected).status_code == 200
+        assert decision(site, "open", expected=expected).status_code == 412
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_removed_account(site, merge):
+    from gramps_webapi.api import reading_state
+    from gramps_webapi.auth import delete_user, merge_users, get_token_user
+
+    with site.app.app_context():
+        tree = get_token_user(site.ids["member"]).tree
+        add_user("removed", PASSWORD, role=1, tree=tree)
+        uid = str(get_guid("removed"))
+        with reading_state.connection(write=True) as db:
+            reading_state.save(db, uid, reading_state.State("closed"))
+        cache = limiter.storage
+        keys = [
+            f"member-reading:{uid}:{suffix}"
+            for suffix in (
+                "records:day",
+                "crossed:chart",
+                "delivered:images",
+                "amount:hour",
+                "break",
+                "breaks",
+                "paused",
+                "search:day",
+            )
+        ] + [
+            f"guest-reading:user:{uid}:pages:day",
+            f"guest-reading:breaks:{uid}",
+            f"calendar-reading:{uid}:hour",
+            f"calendar-reading:{uid}:day",
+        ]
+        for key in keys:
+            cache.incr(key, 86400)
+        if merge:
+            merge_users(uid, site.ids["member"], tree, tree)
+        else:
+            delete_user("removed")
+        with pytest.raises(ValueError):
+            get_token_user(uid)
+        assert all(not cache.get(key) for key in keys)
+        assert uid.encode() not in site.path.read_bytes()
+
+
+def test_orphan_recovery(site, monkeypatch, cleanup_time):
+    import time
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from gramps_webapi.api import reading_state
+    from gramps_webapi.auth import delete_user
+
+    now = cleanup_time
+    monkeypatch.setattr(time, "time", lambda: now)
+    with site.app.app_context():
+        add_user("removed", PASSWORD, role=1)
+        uid = str(get_guid("removed"))
+        with reading_state.connection(write=True) as db:
+            reading_state.save(db, uid, reading_state.State("paused"))
+            reading_state.save(db, site.ids["member"], reading_state.State("closed"))
+        with patch.object(
+            reading_state, "_connect", side_effect=OSError("unavailable")
+        ):
+            delete_user("removed")
+        with pytest.raises(ValueError):
+            get_guid("removed")
+
+    def fail_read(conn, cursor, sql, *args):
+        if "FROM users" in sql:
+            raise OSError("unavailable")
+
+    event.listen(Engine, "before_cursor_execute", fail_read)
+    try:
+        site.app = site.start()
+    finally:
+        event.remove(Engine, "before_cursor_execute", fail_read)
+    assert uid.encode() in site.path.read_bytes()
+    assert site.ids["member"].encode() in site.path.read_bytes()
+    now += 86400
+    site.app = site.start()
+    assert uid.encode() not in site.path.read_bytes()
+    assert site.ids["member"].encode() in site.path.read_bytes()
+
+
+def test_daily_retention(site, monkeypatch, cleanup_time):
+    import time
+    from gramps_webapi.api import reading_state
+
+    now = cleanup_time
+    monkeypatch.setattr(time, "time", lambda: now)
+    site.app = site.start(MEMBER_LIMIT_MODE="off")
+    uid = site.ids["member"]
+    with site.app.app_context(), reading_state.connection(write=True) as db:
+        reading_state.save(
+            db, uid, reading_state.State("open", since=now - 364 * 86400)
+        )
+    monkeypatch.setattr(reading_state.Thread, "start", reading_state.Thread.run)
+    now += 86400 - 1
+    assert site("/users/-/reading/").status_code == 200
+    assert uid.encode() in site.path.read_bytes()
+    now += 1
+    assert site("/users/-/reading/").status_code == 200
+    assert uid.encode() not in site.path.read_bytes()
+
+
+def test_two_processes_clean_once(site, monkeypatch, cleanup_time):
+    import multiprocessing
+    import time
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from gramps_webapi.api import reading_state
+
+    ctx = multiprocessing.get_context("fork")
+    barrier = ctx.Barrier(2)
+    scans = ctx.Value("i", 0)
+    now = cleanup_time
+    monkeypatch.setattr(time, "time", lambda: now)
+    with site.app.app_context(), reading_state.connection(write=True) as db:
+        reading_state.save(db, site.ids["member"], reading_state.State("closed"))
+        reading_state.save(
+            db, site.ids["editor"], reading_state.State("open", decided=1)
+        )
+
+    def count(conn, cursor, sql, *args):
+        if "FROM users" in sql:
+            with scans.get_lock():
+                scans.value += 1
+
+    def start():
+        event.listen(Engine, "before_cursor_execute", count)
+        barrier.wait(timeout=10)
+        site.start()
+
+    processes = [ctx.Process(target=start) for _ in range(2)]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=30)
+        assert process.exitcode == 0
+    assert scans.value == 1
+    assert site.ids["editor"].encode() not in site.path.read_bytes()
+    assert site.ids["member"].encode() in site.path.read_bytes()
+
+
+def test_guest_sync_keeps_its_own_break(site):
+    from gramps_webapi.auth import create_user_access_token, delete_user
+
+    site.app = site.start(GUEST_LIMIT_PAGES="2,4,8")
+    with site.app.app_context():
+        tree = WebDbManager(name=TREE).dirname
+        add_user("reader", PASSWORD, role=0, tree=tree)
+        uid = str(get_guid("reader"))
+        _, token = create_user_access_token("reader", "sync", "device")
+    client = site.app.test_client()
+    try:
+        sync = client.post("/api/token/sync/", json={"token": token}).json[
+            "access_token"
+        ]
+        headers = {"Authorization": f"Bearer {sync}"}
+        path = f"/api/people/{site.handles[0]}"
+        assert [client.get(path, headers=headers).status_code for _ in range(3)] == [
+            200,
+            200,
+            429,
+        ]
+        assert not limiter.storage.get(f"guest-reading:user:{uid}:pages:day")
+        assert not limiter.storage.get(f"guest-reading:breaks:{uid}")
+    finally:
+        with site.app.app_context():
+            delete_user("reader")
+    assert not any(uid in key for key in limiter.storage.storage)
+
+
+def test_calendar_cache_outage(site, monkeypatch):
+    link = calendar_link(site)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(limiter.storage, "get", unavailable)
+    assert site.app.test_client().get(link).status_code == 200

@@ -32,15 +32,19 @@ import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Callable, Iterator, NamedTuple
 
 from flask import Flask, current_app
 from sqlalchemy.engine import make_url
 
+from ..auth import User, user_db
+
 _LOG = logging.getLogger(__name__)
 _VERSION = 2
 _LOCAL_LOCK = Lock()
+# Keep a year's decisions for review after the account can read normally again.
+RETENTION = 365 * 86400
 
 
 class State(NamedTuple):
@@ -70,10 +74,16 @@ def _path(app: Flask) -> Path | None:
 
 
 def _connect(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=3)
+    db = sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=3)
+    db.execute("PRAGMA secure_delete=ON")
+    return db
 
 
-def init_state(app: Flask, clear: Callable[[str], None] | None = None) -> None:
+def init_state(
+    app: Flask,
+    forget: Callable[[str], None],
+    clear: Callable[[str], None] | None = None,
+) -> None:
     """Keep a failed initialization visible to callers as a storage failure."""
     path = _path(app)
     app.extensions["member_reading_path"] = path
@@ -121,12 +131,16 @@ def init_state(app: Flask, clear: Callable[[str], None] | None = None) -> None:
                 db.execute(f"PRAGMA user_version={_VERSION}")
             elif version != _VERSION:
                 raise sqlite3.DatabaseError("Unsupported reading state version")
+            # Older releases ignore this shared clock and can still read version 2.
+            db.execute("CREATE TABLE IF NOT EXISTS cleanup (last_run INTEGER NOT NULL)")
             if not off:
                 db.execute(
                     "INSERT INTO measuring SELECT ? WHERE NOT EXISTS (SELECT 1 FROM measuring)",
                     (datetime.now(timezone.utc).date().isoformat(),),
                 )
-            if off:
+        _schedule_cleanup(app, forget)
+        if off:
+            with connection(write=True) as db:
                 if clear is not None:
                     for (account,) in db.execute(
                         "SELECT account FROM reading WHERE state != 'open'"
@@ -142,6 +156,49 @@ def init_state(app: Flask, clear: Callable[[str], None] | None = None) -> None:
     except (OSError, sqlite3.Error):
         _LOG.warning("Member reading state is unavailable", exc_info=True)
         app.extensions["member_reading_failed"] = True
+
+
+def _schedule_cleanup(app: Flask, forget: Callable[[str], None]) -> None:
+    """Only the first request after a day starts a background check."""
+    next_run = time.time() + 86400
+    lock = Lock()
+    _cleanup(app, forget)
+
+    @app.before_request
+    def schedule() -> None:
+        nonlocal next_run
+        if time.time() < next_run:
+            return
+        with lock:
+            if time.time() >= next_run:
+                next_run = time.time() + 86400
+                Thread(target=_cleanup, args=(app, forget), daemon=True).start()
+
+
+def _cleanup(app: Flask, forget: Callable[[str], None]) -> None:
+    """Claim the day across workers before looking up users outside the write lock."""
+    try:
+        with app.app_context():
+            now = int(time.time())
+            with connection(write=True) as db:
+                last = db.execute("SELECT last_run FROM cleanup").fetchone()
+                if last and now < last[0] + 86400:
+                    return
+                db.execute("DELETE FROM cleanup")
+                db.execute("INSERT INTO cleanup VALUES (?)", (now,))
+                db.execute(
+                    """DELETE FROM reading WHERE
+                    (state='open' AND max(coalesce(since, 0), coalesce(decided, 0)) <= ?)
+                    OR (state='free' AND max(until, coalesce(decided, 0)) <= ?)""",
+                    (now - RETENTION, now - RETENTION),
+                )
+                accounts = {row[0] for row in db.execute("SELECT account FROM reading")}
+            if accounts:
+                live = {str(uid) for (uid,) in user_db.session.query(User.id)}
+                for account in accounts - live:
+                    forget(account)
+    except Exception:  # pylint: disable=broad-except
+        _LOG.warning("Unable to clean up reading state", exc_info=True)
 
 
 @contextmanager

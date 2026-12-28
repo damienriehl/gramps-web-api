@@ -37,10 +37,15 @@ from flask_jwt_extended.exceptions import JWTExtendedException
 from jwt.exceptions import PyJWTError
 from limits.storage import RedisStorage, storage_from_string
 
-from ..auth.const import CLAIM_LIMITED_SCOPE, PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
+from ..auth.const import (
+    ACCESS_TOKEN_SCOPE_SYNC,
+    CLAIM_LIMITED_SCOPE,
+    PERM_EDIT_OBJ,
+    PERM_VIEW_PRIVATE,
+)
 from . import reading_state
 from .guest import APP_ROUTES, chart_rules
-from .guest_limits import DAY, WINDOWS, list_units, parse_limits
+from .guest_limits import DAY, WINDOWS, clear_guest, list_units, parse_limits
 from .ratelimiter import limiter
 
 _LOG = logging.getLogger(__name__)
@@ -57,6 +62,9 @@ DEFAULTS = {
 }
 DISCOUNTED_SEARCH_HITS = 600
 LIGHT_ROWS_PER_UNIT = 1000
+# Calendar programs refresh every few hours and several devices can share a link.
+CALENDAR_PER_HOUR = 20
+CALENDAR_PER_DAY = 60
 STEPS = {
     "records": (50, 100, 180, 240, 600, 1000, 1250, 2000),
     "chart": (500, 1000, 3000, 9000, 15000, 30000),
@@ -236,18 +244,16 @@ def init_member_limits(app: Flask) -> None:
     config["MEMBER_LIST_CAP"] = min(
         100, min(pair[0][0] for pair in limits.values()) // 2
     )
+    if limiter.enabled:
+        app.extensions["member_reading_storage"] = limiter.storage
+    elif mode != "off":
+        app.extensions["member_reading_storage"] = storage_from_string(
+            config.get("RATELIMIT_STORAGE_URI", "memory://")
+        )
+    with app.app_context():
+        reading_state.init_state(app, forget, _clear if limiter.enabled else None)
     if mode == "off":
-        with app.app_context():
-            if limiter.enabled:
-                app.extensions["member_reading_storage"] = limiter.storage
-            reading_state.init_state(app, _clear if limiter.enabled else None)
         return
-    reading_state.init_state(app)
-    app.extensions["member_reading_storage"] = (
-        limiter.storage
-        if limiter.enabled
-        else storage_from_string(config.get("RATELIMIT_STORAGE_URI", "memory://"))
-    )
     app.before_request(_before)
     app.after_request(_measure)
 
@@ -404,15 +410,39 @@ def _clear_delivered(account: str, kind: str) -> None:
     cache.clear(key)
 
 
-def _clear(account: str) -> None:
+def _clear(account: str, deleting: bool = False) -> None:
     for kind in DEFAULTS:
-        _clear_delivered(account, kind)
+        if deleting:
+            storage().clear(_key(account, f"delivered:{kind}"))
+            storage().clear(_key(account, f"crossed:{kind}"))
+        else:
+            _clear_delivered(account, kind)
     for window, _ in WINDOWS:
         for kind in DEFAULTS:
             storage().clear(_key(account, f"{kind}:{window}"))
         storage().clear(_key(account, f"amount:{window}"))
     for suffix in ("break", "breaks", "paused", "search:day"):
         storage().clear(_key(account, suffix))
+    if deleting:
+        for window in ("hour", "day"):
+            storage().clear(f"calendar-reading:{account}:{window}")
+
+
+def forget(account: str) -> None:
+    """A committed account deletion must survive either store being unavailable."""
+    try:
+        with reading_state.connection(write=True) as db:
+            if db is not None:
+                db.execute("DELETE FROM reading WHERE account=?", (account,))
+    except Exception:  # pylint: disable=broad-except
+        _LOG.warning("Unable to remove reading state", exc_info=True)
+    try:
+        if "member_reading_storage" in current_app.extensions:
+            _clear(account, deleting=True)
+        if limiter.enabled:
+            clear_guest(account)
+    except Exception:  # pylint: disable=broad-except
+        _LOG.warning("Unable to remove reading totals", exc_info=True)
 
 
 def decide(
@@ -537,11 +567,13 @@ def _before() -> Response | None:
     claims = get_jwt()
     if claims.get(CLAIM_LIMITED_SCOPE):
         return None
+    g.member_sync = claims.get("scope") == ACCESS_TOKEN_SCOPE_SYNC
     return check_reader(get_jwt_identity(), set(claims.get("permissions", [])))
 
 
 def check_metadata(surnames: bool) -> Response | None:
     """Use the validated query flag after the protected view authenticates."""
+    g.member_sync = get_jwt().get("scope") == ACCESS_TOKEN_SCOPE_SYNC
     return check_reader(
         get_jwt_identity(), set(get_jwt().get("permissions", [])), startup=not surnames
     )
@@ -551,9 +583,12 @@ def check_reader(
     account: str, permissions: set[str], startup: bool = False
 ) -> Response | None:
     """Also used by the calendar, which authenticates with its own token."""
-    if current_app.config["MEMBER_LIMIT_MODE"] == "off" or not relative(
-        account, permissions
-    ):
+    if mode() == "off":
+        return None
+    limited = relative(account, permissions)
+    if request.endpoint == "api.anniversaries_ics":
+        g.calendar_reader = (account, limited)
+    if not limited:
         return None
     try:
         with reading_state.connection() as db:
@@ -562,7 +597,7 @@ def check_reader(
         if startup:
             g.member_startup = blocked is not None
             return None
-        if blocked is None:
+        if blocked is None and request.endpoint != "api.anniversaries_ics":
             g.member_reader = account
         return blocked
     except Exception:  # pylint: disable=broad-except
@@ -587,9 +622,6 @@ def _price(response: Response) -> tuple[str, int]:
     counter = "chart" if kind in ("light", "overview", "home") else kind
     if request.method == "HEAD" or response.status_code in (204, 304):
         return counter, 0
-    if response.mimetype == "text/calendar":
-        # An annual feed is indivisible and lists event summaries.
-        return counter, list_units(response.get_data().count(b"BEGIN:VEVENT"), 50)
     if not response.is_json or response.direct_passthrough or response.is_streamed:
         return counter, 1
     data = response.get_json(silent=True)
@@ -672,14 +704,56 @@ def _measure(response: Response) -> Response:
     """Measure the uncompressed answer before Flask-Compress handles validators."""
     if g.get("member_reader") and 200 <= response.status_code < 300:
         try:
-            g.member_charge = _price(response)
+            # A device token can read with the user's permissions without a sign-in.
+            if g.get("member_sync"):
+                g.member_charge = ("records", 0)
+            else:
+                g.member_charge = _price(response)
         except Exception:  # pylint: disable=broad-except
             _LOG.warning("Member reading measurement unavailable", exc_info=True)
     return response
 
 
+def _calendar_response(response: Response, account: str, limited: bool) -> Response:
+    """Recheck access and count only a calendar that will actually leave the API."""
+    if (
+        request.method != "GET"
+        or response.status_code != 200
+        or not response.get_data()
+    ):
+        return response
+    try:
+        with reading_state.connection(write=True) as db:
+            blocked = (
+                _blocked(account, reading_state.read(db, account)) if limited else None
+            )
+            if blocked is not None:
+                return blocked
+            cache = storage()
+            windows = (
+                (f"calendar-reading:{account}:hour", 3600, CALENDAR_PER_HOUR),
+                (f"calendar-reading:{account}:day", DAY, CALENDAR_PER_DAY),
+            )
+            ends = [
+                cache.get_expiry(key)
+                for key, _, limit in windows
+                if cache.get(key) >= limit
+            ]
+            if ends:
+                wait = max(1, math.ceil(max(ends) - time.time()))
+                return _error(429, "calendar_limit", "Please try again later.", wait)
+            for key, seconds, _ in windows:
+                cache.incr(key, seconds)
+    except Exception:  # pylint: disable=broad-except
+        _LOG.warning("Calendar counter unavailable", exc_info=True)
+    return response
+
+
 def charge_response(response: Response) -> Response:
     """Apply the charge only after conditional handling determines delivery."""
+    calendar = g.pop("calendar_reader", None)
+    if calendar:
+        return _calendar_response(response, *calendar)
     charge = g.pop("member_charge", None)
     if not charge or not 200 <= response.status_code < 300:
         return response

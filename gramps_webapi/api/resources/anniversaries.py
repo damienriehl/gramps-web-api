@@ -13,13 +13,17 @@
 
 import hashlib
 import json
+import logging
+import math
+import time
 from calendar import monthrange
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Callable, cast
 
-from flask import Response, request
+from flask import Response, current_app, request
+from flask_limiter.util import get_remote_address
 from gramps.gen import filters as gramps_filters
 from gramps.gen.const import GRAMPS_LOCALE as glocale
 from gramps.gen.db.base import DbReadBase
@@ -29,6 +33,7 @@ from gramps.gen.lib.date import gregorian
 from gramps.gen.proxy.cache import CacheProxyDb
 from gramps.gen.utils.alive import probably_alive
 from gramps.gen.utils.grampslocale import GrampsLocale
+from limits import RateLimitItemPerMinute
 from marshmallow import Schema, ValidationError
 from webargs import fields, validate
 
@@ -58,6 +63,8 @@ from .access_tokens import get_active_user_from_access_token
 from .filters import apply_filter, get_custom_filters
 from .schemas import DateFormatQueryArgs
 from .util import get_family_name_localized
+
+_LOG = logging.getLogger(__name__)
 
 # Bump this when the ICS representation changes so old server cache entries expire.
 ICS_FORMAT_VERSION = 4
@@ -614,10 +621,36 @@ class AnniversariesIcsQueryArgs(DateFormatQueryArgs):
 class AnniversariesIcsResource(Resource):
     """Public anniversaries ICS feed resource."""
 
+    def dispatch_request(self, *args, **kwargs):
+        # Keep the usual limiter keys and strategy, but let a failed cache
+        # reach the feed's access checks even when the HTTP limiter is enabled.
+        if limiter.enabled:
+            prefix = current_app.config.get("RATELIMIT_KEY_PREFIX")
+            try:
+                for amount, key in (
+                    (10, _token_limit_key()),
+                    (300, get_remote_address()),
+                ):
+                    limit = RateLimitItemPerMinute(amount)
+                    keys = (
+                        [prefix, key, request.endpoint]
+                        if prefix
+                        else [key, request.endpoint]
+                    )
+                    if not limiter.limiter.hit(limit, *keys):
+                        reset = limiter.limiter.get_window_stats(
+                            limit, *keys
+                        ).reset_time
+                        wait = max(1, math.ceil(reset - time.time()))
+                        return Response(
+                            "Too many requests.", 429, {"Retry-After": str(wait)}
+                        )
+            except Exception:  # pylint: disable=broad-except
+                _LOG.warning("Calendar request limits unavailable", exc_info=True)
+        return super().dispatch_request(*args, **kwargs)
+
     @api_blueprint.response(200, {"type": "string"}, content_type="text/calendar")
     @api_blueprint.alt_response(304, description="Calendar unchanged", success=True)
-    @limiter.limit("300/minute")
-    @limiter.limit("10/minute", key_func=_token_limit_key)
     @api_blueprint.arguments(AnniversariesIcsQueryArgs, location="query")
     def get(self, args: dict) -> Response:
         """Return exact anniversaries recurring from last year onward.
