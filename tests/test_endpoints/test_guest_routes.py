@@ -323,6 +323,7 @@ def test_new_route_is_refused():
         '/people/?rules={"invert":true,"rules":[{"name":"DegreesOfSeparation","values":["I1","1"]}]}',
         "/families/",
         "/events/?dates=1990/*/*",
+        "/anniversaries/home/?date=2026-05-23&locale=en",
         '/events/?handles=x&rules={"rules":[]}',
         "/notes/?page=1",
         "/citations/",

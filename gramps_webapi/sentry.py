@@ -26,6 +26,15 @@ from .util.celery import TaskRejection
 _LOG = logging.getLogger(__name__)
 
 
+def _strip_companion_header(event, hint):
+    """Keep the service token out of error reports and performance traces."""
+    headers = event.get("request", {}).get("headers", {})
+    for name in list(headers):
+        if name.lower() == "x-companion-authorization":
+            del headers[name]
+    return event
+
+
 def init_sentry(app) -> bool:
     """Initialize Sentry if a DSN is configured. Returns True if enabled."""
     dsn = app.config.get("SENTRY_DSN")
@@ -46,6 +55,8 @@ def init_sentry(app) -> bool:
         release=app.config.get("API_VERSION"),
         environment=app.config.get("SENTRY_ENVIRONMENT") or None,
         traces_sample_rate=app.config["SENTRY_TRACES_SAMPLE_RATE"],
+        before_send=_strip_companion_header,
+        before_send_transaction=_strip_companion_header,
         # a rejected request is not a defect; the client is told about it
         ignore_errors=[TaskRejection],
         # off by default: family tree data is sensitive

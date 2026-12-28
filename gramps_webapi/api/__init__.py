@@ -38,6 +38,7 @@ from .resources.access_tokens import (
     UserAccessTokenResource,
 )
 from .resources.anniversaries import AnniversariesIcsResource
+from .resources.home_anniversaries import HomeAnniversariesResource
 from .resources.base import Resource, object_request_body
 from .resources.backups import (
     BackupResource,
@@ -890,6 +891,12 @@ register_endpt(
     tags=["Metadata"],
 )
 # Anniversaries
+register_endpt(
+    HomeAnniversariesResource,
+    "/anniversaries/home/",
+    "home_anniversaries",
+    tags=["Anniversaries"],
+)
 register_endpt(
     AnniversariesIcsResource,
     "/anniversaries.ics",

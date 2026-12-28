@@ -437,6 +437,74 @@ class AddressProfileSchema(_Base):
     )
 
 
+class HomeAnniversariesQueryArgs(Schema):
+    """The reader's local day and language."""
+
+    date = fields.Str(
+        required=True,
+        validate=validate.Regexp(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z"),
+        metadata={
+            "description": "Local date today, YYYY-MM-DD, from UTC-12 to UTC+14."
+        },
+    )
+    locale = fields.Str(
+        required=True,
+        validate=validate.Length(min=1, max=5),
+        metadata={"description": "Language code for event profiles and name order."},
+    )
+    birthdays = fields.Str(
+        validate=validate.OneOf(["all"]),
+        metadata={
+            "description": "Use all for the entire month instead of ten birthdays."
+        },
+    )
+    jwt = fields.Str(metadata={"description": "Access token for URL authentication."})
+
+
+class HomeBirthdaySchema(_Base):
+    """A birth without a visible day."""
+
+    gramps_id = fields.Str(metadata={"description": "Event Gramps ID."})
+    name = fields.Str(metadata={"description": "Names of the living participants."})
+    date = fields.Str(
+        metadata={"description": "Date as displayed in the event profile."}
+    )
+
+
+class HomeAnniversarySchema(_Base):
+    """An event on the reader's day and month."""
+
+    gramps_id = fields.Str(metadata={"description": "Event Gramps ID."})
+    title = fields.Str(metadata={"description": "Localized event summary."})
+    date = fields.Str(
+        metadata={"description": "Date as displayed in the event profile."}
+    )
+    year = fields.Int(metadata={"description": "Event year for calculating the age."})
+    place = fields.Str(
+        allow_none=True, metadata={"description": "Place name, if known."}
+    )
+
+
+class HomeAnniversariesSchema(_Base):
+    """The two lists shown on Home."""
+
+    today = fields.List(
+        fields.Nested(HomeAnniversarySchema),
+        metadata={"description": "Up to ten anniversaries, newest first."},
+    )
+    birthdays = fields.List(
+        fields.Nested(HomeBirthdaySchema),
+        allow_none=True,
+        metadata={
+            "description": "Birthdays this month, or null with full birth dates."
+        },
+    )
+    birthdays_total = fields.Int(
+        allow_none=True,
+        metadata={"description": "Number in the month, or null with full birth dates."},
+    )
+
+
 class EventProfileSchema(_Base):
     """A summary of a Gramps event, used within profile responses."""
 

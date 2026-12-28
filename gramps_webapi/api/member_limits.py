@@ -22,6 +22,11 @@
 Light lists and news cost one chart unit per 1,000 rows or changes, rounded
 up per answer. News costs at least one unit and counts empty transactions
 as one change. A list of stories costs one chart unit per event.
+
+Sync reads count against the signed-in account's limits. On Member GETs,
+a verified companion can move full tree records (including media records)
+and search hits to chart units, one per row with a minimum of one. This
+doesn't use the search allowance or change the caller's access.
 """
 
 from __future__ import annotations
@@ -32,15 +37,27 @@ import time
 from uuid import UUID
 
 from flask import Flask, Response, current_app, g, request
-from flask_jwt_extended import get_jwt, get_jwt_identity, verify_jwt_in_request
+from flask_jwt_extended import (
+    decode_token,
+    get_jwt,
+    get_jwt_identity,
+    verify_jwt_in_request,
+)
 from flask_jwt_extended.exceptions import JWTExtendedException
 from jwt.exceptions import PyJWTError
 from limits.storage import RedisStorage, storage_from_string
 
-from ..auth.const import CLAIM_LIMITED_SCOPE, PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
+from ..auth.const import (
+    CLAIM_LIMITED_SCOPE,
+    CLAIM_TOKEN_VERSION,
+    PERM_EDIT_OBJ,
+    PERM_EDIT_OTHER_USER,
+    PERM_VIEW_PRIVATE,
+)
 from . import reading_state
+from .auth import account_authorizes
 from .guest import APP_ROUTES, chart_rules
-from .guest_limits import DAY, WINDOWS, list_units, parse_limits
+from .guest_limits import DAY, WINDOWS, clear_guest, list_units, parse_limits
 from .ratelimiter import limiter
 
 _LOG = logging.getLogger(__name__)
@@ -57,6 +74,9 @@ DEFAULTS = {
 }
 DISCOUNTED_SEARCH_HITS = 600
 LIGHT_ROWS_PER_UNIT = 1000
+# Calendar programs refresh every few hours and several devices can share a link.
+CALENDAR_PER_HOUR = 20
+CALENDAR_PER_DAY = 60
 STEPS = {
     "records": (50, 100, 180, 240, 600, 1000, 1250, 2000),
     "chart": (500, 1000, 3000, 9000, 15000, 30000),
@@ -141,12 +161,15 @@ LISTS = {
     "api.media_objects",
     "api.tags",
 }
+SINGLES = {f"api.{name}" for name in """
+    person family event place note source citation repository media_object tag
+""".split()}
+COMPANION_READS = LISTS | SINGLES | {"api.search"}
 CHART_MAX = 1000
 
 # Only these endpoints can change data. Other POSTs, including queries
 # and chat, can still have their answers withheld.
-WRITES = LISTS | {f"api.{name}" for name in """
-        person family event place note source citation repository media_object tag
+WRITES = LISTS | SINGLES | {f"api.{name}" for name in """
         media_file objects transactions delete_objects delete_objects_by_handle
         edit_objects_by_handle transaction_undo bookmark_edit filters-namespace
         filter set-name-group metadata_researcher config tree trees disable_tree
@@ -182,6 +205,7 @@ for kind, names in {
         exporter-file-result report-file report-file-result backup
     """,
     "chart": "relation-paths news",
+    "home": "home_anniversaries",
     "overview": "person-timeline family-timeline",
     "records": """
         person people people-query family families families-query event events
@@ -235,18 +259,16 @@ def init_member_limits(app: Flask) -> None:
     config["MEMBER_LIST_CAP"] = min(
         100, min(pair[0][0] for pair in limits.values()) // 2
     )
+    if limiter.enabled:
+        app.extensions["member_reading_storage"] = limiter.storage
+    elif mode != "off":
+        app.extensions["member_reading_storage"] = storage_from_string(
+            config.get("RATELIMIT_STORAGE_URI", "memory://")
+        )
+    with app.app_context():
+        reading_state.init_state(app, forget, _clear if limiter.enabled else None)
     if mode == "off":
-        with app.app_context():
-            if limiter.enabled:
-                app.extensions["member_reading_storage"] = limiter.storage
-            reading_state.init_state(app, _clear if limiter.enabled else None)
         return
-    reading_state.init_state(app)
-    app.extensions["member_reading_storage"] = (
-        limiter.storage
-        if limiter.enabled
-        else storage_from_string(config.get("RATELIMIT_STORAGE_URI", "memory://"))
-    )
     app.before_request(_before)
     app.after_request(_measure)
 
@@ -328,7 +350,7 @@ def _kind() -> str:
 def list_cap() -> int | None:
     """Cap full lists, overviews and news even when the request omits a page."""
     if g.get("member_reader") and (
-        request.endpoint == "api.news" or _kind() not in ("light", "chart")
+        request.endpoint == "api.news" or _kind() not in ("light", "chart", "home")
     ):
         return current_app.config["MEMBER_LIST_CAP"]
     return None
@@ -403,15 +425,43 @@ def _clear_delivered(account: str, kind: str) -> None:
     cache.clear(key)
 
 
-def _clear(account: str) -> None:
+def _clear(account: str, deleting: bool = False) -> None:
     for kind in DEFAULTS:
-        _clear_delivered(account, kind)
+        if deleting:
+            storage().clear(_key(account, f"delivered:{kind}"))
+            storage().clear(_key(account, f"crossed:{kind}"))
+        else:
+            _clear_delivered(account, kind)
     for window, _ in WINDOWS:
         for kind in DEFAULTS:
             storage().clear(_key(account, f"{kind}:{window}"))
         storage().clear(_key(account, f"amount:{window}"))
     for suffix in ("break", "breaks", "paused", "search:day"):
         storage().clear(_key(account, suffix))
+    if deleting:
+        for window in ("hour", "day"):
+            storage().clear(f"calendar-reading:{account}:{window}")
+
+
+def forget(account: str) -> None:
+    """A committed account deletion must survive either store being unavailable."""
+    try:
+        with reading_state.connection(write=True) as db:
+            if db is not None:
+                db.execute("DELETE FROM reading WHERE account=?", (account,))
+    except Exception:  # pylint: disable=broad-except
+        _LOG.warning("Unable to remove reading state", exc_info=True)
+    try:
+        if "member_reading_storage" in current_app.extensions:
+            _clear(account, deleting=True)
+    except Exception:  # pylint: disable=broad-except
+        # Whatever stays behind expires by itself within a day.
+        _LOG.warning("Unable to remove reading totals", exc_info=True)
+    try:
+        if limiter.enabled:
+            clear_guest(account)
+    except Exception:  # pylint: disable=broad-except
+        _LOG.warning("Unable to remove Guest reading totals", exc_info=True)
 
 
 def decide(
@@ -550,9 +600,12 @@ def check_reader(
     account: str, permissions: set[str], startup: bool = False
 ) -> Response | None:
     """Also used by the calendar, which authenticates with its own token."""
-    if current_app.config["MEMBER_LIMIT_MODE"] == "off" or not relative(
-        account, permissions
-    ):
+    if mode() == "off":
+        return None
+    limited = relative(account, permissions)
+    if request.endpoint == "api.anniversaries_ics":
+        g.calendar_reader = (account, limited)
+    if not limited:
         return None
     try:
         with reading_state.connection() as db:
@@ -561,7 +614,7 @@ def check_reader(
         if startup:
             g.member_startup = blocked is not None
             return None
-        if blocked is None:
+        if blocked is None and request.endpoint != "api.anniversaries_ics":
             g.member_reader = account
         return blocked
     except Exception:  # pylint: disable=broad-except
@@ -583,12 +636,9 @@ def _story(event: dict) -> bool:
 def _price(response: Response) -> tuple[str, int]:
     """Choose the counter and count the rows sent, including aggregates."""
     kind = _kind()
-    counter = "chart" if kind in ("light", "overview") else kind
+    counter = "chart" if kind in ("light", "overview", "home") else kind
     if request.method == "HEAD" or response.status_code in (204, 304):
         return counter, 0
-    if response.mimetype == "text/calendar":
-        # An annual feed is indivisible and lists event summaries.
-        return counter, list_units(response.get_data().count(b"BEGIN:VEVENT"), 50)
     if not response.is_json or response.direct_passthrough or response.is_streamed:
         return counter, 1
     data = response.get_json(silent=True)
@@ -608,6 +658,8 @@ def _price(response: Response) -> tuple[str, int]:
             return counter, sum(max(1, len(item.get("changes", []))) for item in data)
         return counter, len(data)
     if isinstance(data, dict):
+        if kind == "home":
+            return counter, max(1, len(data["today"]) + len(data["birthdays"] or []))
         if request.endpoint == "api.bookmarks":
             return counter, sum(len(values) for values in data.values())
         if request.endpoint and request.endpoint.endswith("-query"):
@@ -675,13 +727,93 @@ def _measure(response: Response) -> Response:
     return response
 
 
+def _calendar_response(response: Response, account: str, limited: bool) -> Response:
+    """Recheck access and count only a calendar that will actually leave the API."""
+    if (
+        request.method != "GET"
+        or response.status_code != 200
+        or not response.get_data()
+    ):
+        return response
+    try:
+        with reading_state.connection(write=True) as db:
+            blocked = (
+                _blocked(account, reading_state.read(db, account)) if limited else None
+            )
+            if blocked is not None:
+                return blocked
+            cache = storage()
+            windows = (
+                (f"calendar-reading:{account}:hour", 3600, CALENDAR_PER_HOUR),
+                (f"calendar-reading:{account}:day", DAY, CALENDAR_PER_DAY),
+            )
+            ends = [
+                cache.get_expiry(key)
+                for key, _, limit in windows
+                if cache.get(key) >= limit
+            ]
+            if ends:
+                wait = max(1, math.ceil(max(ends) - time.time()))
+                return _error(429, "calendar_limit", "Please try again later.", wait)
+            for key, seconds, _ in windows:
+                cache.incr(key, seconds)
+    except Exception:  # pylint: disable=broad-except
+        _LOG.warning("Calendar counter unavailable", exc_info=True)
+    return response
+
+
+def _valid_companion() -> bool:
+    """Check the second token without installing it as the request JWT."""
+    try:
+        scheme, token = request.headers["X-Companion-Authorization"].split()
+        if scheme.lower() != "bearer":
+            return False
+        claims = decode_token(token)
+        fresh = claims["fresh"]
+        tree = get_jwt().get("tree")
+        if (
+            claims["type"] != "access"
+            or "exp" not in claims
+            or not (fresh is True or fresh >= time.time())
+            or CLAIM_LIMITED_SCOPE in claims
+            or "scope" in claims
+            or not tree
+            or claims.get("tree") != tree
+            or PERM_EDIT_OTHER_USER not in claims["permissions"]
+        ):
+            return False
+        # Check revocation (token version), tree and the Owner/Admin permission
+        # together in a fresh database read.
+        return account_authorizes(
+            claims[current_app.config["JWT_IDENTITY_CLAIM"]],
+            tree,
+            claims.get(CLAIM_TOKEN_VERSION),
+            {PERM_EDIT_OTHER_USER},
+        )
+    except Exception:  # pylint: disable=broad-except
+        # An optional credential must never affect delivery or appear in logs.
+        return False
+
+
 def charge_response(response: Response) -> Response:
     """Apply the charge only after conditional handling determines delivery."""
+    calendar = g.pop("calendar_reader", None)
+    if calendar:
+        return _calendar_response(response, *calendar)
     charge = g.pop("member_charge", None)
     if not charge or not 200 <= response.status_code < 300:
         return response
     account = g.pop("member_reader")
     kind, amount = charge
+    companion = (
+        request.method == "GET"
+        and response.status_code != 204
+        and kind in ("records", "images")
+        and request.endpoint in COMPANION_READS
+        and "X-Companion-Authorization" in request.headers
+        # Look the account up before the reading store is locked.
+        and _valid_companion()
+    )
     writing = request.endpoint in WRITES and request.method in (
         "POST",
         "PUT",
@@ -689,11 +821,18 @@ def charge_response(response: Response) -> Response:
         "DELETE",
     )
     try:
-        with reading_state.connection(write=bool(amount)) as db:
+        with reading_state.connection(write=bool(amount or companion)) as db:
             state = reading_state.read(db, account)
             blocked = _blocked(account, state)
-            if blocked is None and state.state != "free" and amount:
-                hits = amount if request.endpoint == "api.search" else 0
+            chargeable = blocked is None and state.state != "free"
+            if chargeable and companion:
+                kind, amount = "chart", max(1, amount)
+            if chargeable and amount:
+                hits = (
+                    amount
+                    if request.endpoint == "api.search" and kind == "records"
+                    else 0
+                )
                 if hits:
                     key = _key(account, "search:day")
                     total = storage().incr(key, DAY, amount=hits)

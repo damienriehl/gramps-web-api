@@ -230,6 +230,15 @@ def reading_today(user_id: str) -> dict:
     }
 
 
+def clear_guest(account: str) -> None:
+    """Leave shared network totals alone when an account goes away."""
+    for window, _ in WINDOWS:
+        for kind in ("pages", "images"):
+            limiter.storage.clear(_key("user", account, kind, window))
+    for suffix in ("break", "breaks"):
+        limiter.storage.clear(f"guest-reading:{suffix}:{account}")
+
+
 def init_guest_limits(app: Flask) -> None:
     """Count what Guests read. Call this after the check of the Guest routes."""
     factor = int(app.config.get("GUEST_LIMIT_NETWORK_FACTOR") or DEFAULT_NETWORK_FACTOR)

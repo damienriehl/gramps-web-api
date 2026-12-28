@@ -17,7 +17,10 @@ from urllib.parse import quote
 import pytest
 from gramps.gen.lib import Date
 
+from gramps_webapi.api.cache import request_cache
+
 from .birth_date_tree import MONTH, YEAR, open_site
+from .test_endpoints.test_member_limits import companion  # noqa: F401
 
 DAY, OTHER_DAY = 23, 11
 PLURALS = (
@@ -159,6 +162,8 @@ def list_urls(day):
         yield f"/api/{plural}/?page=1&pagesize=7"
     yield "/api/people/?gramps_id=I9002&profile=all"
     yield "/api/events/?gramps_id=E9000&profile=all"
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    yield f"/api/anniversaries/home/?date={today}&locale=en&birthdays=all"
     yield "/api/events/?handles=e-child,e-twins,e-words"
     for order in ("birth", "-birth", "death", "name", "change"):
         yield f"/api/people/?sort={order}&keys=handle"
@@ -363,6 +368,54 @@ def test_etags_do_not_tell_the_day(site, twin):
             for user in ("member", "guest")
         ]
         assert all(len(tag) == 1 for tag in tags), handle
+
+
+class TestCompanion:
+    @pytest.fixture(scope="class")
+    @classmethod
+    def site(cls, tmp_path_factory):
+        return open_site(
+            "birthdays_companion",
+            DAY,
+            tmp_path_factory.mktemp("companion"),
+            MEMBER_LIMIT_MODE="extreme",
+        )
+
+    @pytest.mark.parametrize(
+        "user,url,status",
+        [
+            ("member", "/api/people/p-child", 200),
+            ("member", "/api/events/e-child", 200),
+            ("member", "/api/events/?handles=e-child,e-twins", 200),
+            ("member", "/api/events/e-child?backlinks=true", 200),
+            ("member", "/api/people/p-child?profile=all", 200),
+            ("member", "/api/search/?query=Carla&profile=all", 200),
+            ("guest", "/api/events/e-orphan", 404),
+        ],
+    )
+    def test_companion_same_answers(self, site, companion, user, url, status):
+        storage = site.app.extensions["member_reading_storage"]
+        chart = f"member-reading:{site.user_ids[user]}:chart:day"
+        before = storage.get(chart)
+        first = site.get(user, url, headers=companion)
+        charged = storage.get(chart)
+        # Give the plain read its own response while preserving cache-based ETags.
+        with site.app.app_context():
+            request_cache.clear()
+        second = site.get(user, url)
+
+        assert first.status_code == second.status_code == status
+        assert first.data == second.data
+        assert first.headers.get("ETag") == second.headers.get("ETag")
+        if status == 200:
+            assert first.headers["ETag"]
+            assert charged > before
+            assert storage.get(chart) == charged
+            body = first.get_data(as_text=True)
+            assert not found(body)
+            assert f'"dateval":[0,{MONTH},{YEAR},false]' in re.sub(r"\s+", "", body)
+        else:
+            assert site.get("owner", url).status_code == 200
 
 
 def test_every_route_is_known(site):

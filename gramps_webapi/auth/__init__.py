@@ -276,8 +276,12 @@ def delete_user(name: str) -> None:
         user_id=user.id
     ).delete()  # pylint: disable=no-member
 
+    account = str(user.id)
     user_db.session.delete(user)  # pylint: disable=no-member
     user_db.session.commit()  # pylint: disable=no-member
+    from ..api.member_limits import forget
+
+    forget(account)
 
 
 def modify_user(
@@ -1265,6 +1269,9 @@ def merge_users(
     except Exception:
         session.rollback()
         raise
+    from ..api.member_limits import forget
+
+    forget(str(source_id))
 
 
 class User(user_db.Model):  # type: ignore

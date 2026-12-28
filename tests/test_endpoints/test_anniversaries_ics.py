@@ -79,6 +79,8 @@ class TestAnniversariesIcs(unittest.TestCase):
         header = fetch_header(self.client, role=role)
         rv = self.client.post(TOKEN_URL, headers=header)
         self.assertEqual(rv.status_code, 200)
+        # The token lifecycle tests share this client and expect a fresh account.
+        self.addCleanup(self.client.delete, TOKEN_URL, headers=header)
         self.assertTrue(rv.json["active"])
         token = rv.json["token"]
         self.assertIsNotNone(token)
@@ -395,8 +397,7 @@ class TestAnniversariesIcs(unittest.TestCase):
 
     def test_event_types_match_case_and_requested_locale_with_shared_cache_key(self):
         """Case variants share content and translated names select the same events."""
-        header, token = self._create_token()
-        self.addCleanup(self.client.delete, TOKEN_URL, headers=header)
+        _, token = self._create_token()
         for first, second in (("birth", "Birth"), ("Birth", "birth")):
             with self.subTest(first=first):
                 with self.client.application.app_context():

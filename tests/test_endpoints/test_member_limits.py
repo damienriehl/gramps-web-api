@@ -1,6 +1,7 @@
 """Reading limits for accounts that may see private records."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
@@ -74,9 +75,12 @@ def site(tmp_path_factory):
         )
         tokens[name] = answer.json["access_token"]
 
+    auth_headers = {
+        name: {"Authorization": f"Bearer {token}"} for name, token in tokens.items()
+    }
+
     def call(path, name="member", method="GET", **kwargs):
-        headers = {"Authorization": f"Bearer {tokens[name]}"}
-        headers.update(kwargs.pop("headers", {}))
+        headers = {**auth_headers[name], **kwargs.pop("headers", {})}
         return call.app.test_client().open(
             f"/api{path}",
             method=method,
@@ -84,7 +88,8 @@ def site(tmp_path_factory):
             **kwargs,
         )
 
-    call.app, call.start, call.ids = app, start, ids
+    call.app, call.start, call.ids, call.tokens = app, start, ids, tokens
+    call.headers = auth_headers
     call.handles, call.path = handles, root / "member_reading.sqlite3"
     call.search_handles = search_handles
     yield call
@@ -534,6 +539,215 @@ def test_search(site, search_index, size, hits, units):
 
 def search_key(site, name="member"):
     return f"member-reading:{site.ids[name]}:search:day"
+
+
+@pytest.fixture
+def companion(site):
+    return {"X-Companion-Authorization": site.headers["owner"]["Authorization"]}
+
+
+def daily(site, kind):
+    return limiter.storage.get(f"member-reading:{site.ids['member']}:{kind}:day")
+
+
+@pytest.mark.parametrize(
+    "collection",
+    "people families events places sources citations repositories media notes tags".split(),
+)
+def test_companion_records(site, companion, collection):
+    path = f"/{collection}/?page=1&pagesize=2"
+    rows = site(path, headers=companion).json
+    assert rows
+    handle = rows[0]["handle"]
+    single = site(f"/{collection}/{handle}", headers=companion)
+    assert single.json["handle"] == handle
+    assert daily(site, "chart") == len(rows) + 1
+    assert daily(site, "records") == daily(site, "images") == 0
+    assert site(path).json == rows
+    assert daily(site, "images" if collection == "media" else "records") == len(rows)
+
+
+def test_companion_batch(site, companion):
+    path = f"/people/?handles={','.join(site.handles[:105])}&backlinks=true"
+    rows = site(path, headers=companion).json
+    assert len(rows) == 100
+    assert "backlinks" in rows[0]
+    assert site("/people/?handles=missing", headers=companion).json == []
+    assert daily(site, "chart") == 101
+    assert daily(site, "records") == 0
+
+
+def test_companion_search(site, companion, search_index):
+    path = "/search/?query=Sample&pagesize=8"
+    assert len(site(path).json) == 8
+    assert len(site(path, headers=companion).json) == 8
+    assert site(path + "&page=999", headers=companion).json == []
+    assert daily(site, "chart") == 9
+    assert daily(site, "records") == 2
+    assert daily(site, "search") == 8
+
+
+def test_companion_invalid(site, caplog):
+    from datetime import timedelta
+    from flask_jwt_extended import (
+        create_access_token,
+        create_refresh_token,
+        decode_token,
+    )
+
+    with site.app.app_context():
+        owner = decode_token(site.tokens["owner"])
+        claims = {key: owner[key] for key in ("permissions", "tree", "token_version")}
+
+        def issue(**extra):
+            return create_access_token(
+                identity=owner["sub"], fresh=True, additional_claims={**claims, **extra}
+            )
+
+        tokens = {
+            "garbled": "invalid.companion.token",
+            "signature": site.tokens["owner"].rsplit(".", 1)[0] + ".AAAA",
+            "expired": create_access_token(
+                identity=owner["sub"],
+                fresh=True,
+                expires_delta=timedelta(minutes=-1),
+                additional_claims=claims,
+            ),
+            "refresh": create_refresh_token(
+                identity=owner["sub"], additional_claims=claims
+            ),
+            "limited": issue(limited_scope="reset_password"),
+            "sync": issue(scope="sync"),
+            "stale": issue(fresh=False),
+            "wrong tree": issue(tree="elsewhere"),
+            "member": site.tokens["member"],
+            "editor": site.tokens["editor"],
+        }
+    path = f"/people/{site.handles[0]}"
+    normal = site(path)
+    assert normal.status_code == 200
+    for case, token in tokens.items():
+        answer = site(path, headers={"X-Companion-Authorization": f"Bearer {token}"})
+        assert answer.data == normal.data, case
+        assert token not in caplog.text, case
+    assert daily(site, "records") == 1 + len(tokens)
+    assert daily(site, "chart") == 0
+
+
+@pytest.mark.parametrize(
+    "change", [{"role": -1}, {"role": 3}, {"tree": "other"}, {"token_version": 1}, None]
+)
+def test_companion_live_admin(site, change):
+    from gramps_webapi.auth import User, delete_user
+    from gramps_webapi.auth.const import ROLE_ADMIN
+
+    with site.app.app_context():
+        add_user(
+            "companion", PASSWORD, role=ROLE_ADMIN, tree=WebDbManager(name=TREE).dirname
+        )
+    try:
+        login = site.app.test_client().post(
+            "/api/token/", json={"username": "companion", "password": PASSWORD}
+        )
+        headers = {"X-Companion-Authorization": f"Bearer {login.json['access_token']}"}
+        path = f"/people/{site.handles[0]}"
+        assert site(path, headers=headers).status_code == 200
+        assert daily(site, "chart") == 1
+        with site.app.app_context():
+            if change is None:
+                delete_user("companion")
+            else:
+                # Change just one field, so a version bump can't mask a missing role check.
+                user_db.session.query(User).filter_by(name="companion").update(change)
+                user_db.session.commit()
+        assert site(path, headers=headers).status_code == 200
+        assert daily(site, "records") == 1
+    finally:
+        if change is not None:
+            with site.app.app_context():
+                delete_user("companion")
+
+
+def test_companion_caller(site, companion, monkeypatch):
+    from flask_jwt_extended import current_user, get_jwt, get_jwt_identity
+    from gramps_webapi.api import member_limits
+
+    site.app.extensions["flask-jwt-extended"].user_lookup_loader(
+        lambda _, claims: claims["sub"]
+    )
+    seen = []
+
+    def observe():
+        seen.append(
+            (get_jwt()["sub"], get_jwt_identity(), current_user._get_current_object())
+        )
+
+    check = member_limits.account_authorizes
+
+    def during(*args):
+        observe()
+        return check(*args)
+
+    monkeypatch.setattr(member_limits, "account_authorizes", during)
+    site.app.after_request(lambda response: observe() or response)
+    with site.app.test_client() as client:
+        headers = {**companion, "Authorization": f"Bearer {site.tokens['member']}"}
+        response = client.get(f"/api/people/{site.handles[0]}", headers=headers)
+        assert response.status_code == 200
+        observe()
+    assert seen == [(site.ids["member"],) * 3] * 3
+    assert daily(site, "chart") == 1
+
+
+def test_companion_only_on_delivery(site, companion):
+    from gramps_webapi.api import member_limits
+
+    companion["Accept-Encoding"] = "gzip"
+    path = "/people/?page=1&pagesize=10"
+    answer = site(path, headers=companion)
+    assert "X-Companion-Authorization" not in answer.vary
+    assert daily(site, "chart") == 10
+    with patch.object(member_limits, "decode_token") as decode:
+        headers = {**companion, "If-None-Match": answer.headers["ETag"]}
+        assert site(path, headers=headers).status_code == 304
+        assert site(path, headers=companion, method="HEAD").status_code == 200
+        assert daily(site, "chart") == 10
+        assert daily(site, "records") == 0
+        assert decision(site, "paused").status_code == 200
+        assert site(path, headers=companion).status_code == 403
+        site.app = site.start(MEMBER_LIMIT_MODE="off")
+        assert site(path, headers=companion).status_code == 200
+        decode.assert_not_called()
+
+
+def test_companion_other_prices(site, companion, monkeypatch):
+    from gramps_webapi.api import member_limits
+
+    for endpoint in ("media_file", "get_thumbnail", "search_suggestions"):
+        monkeypatch.setitem(
+            site.app.view_functions, f"api.{endpoint}", lambda **kwargs: ["result"]
+        )
+    with patch.object(member_limits, "decode_token") as decode:
+        for path in (
+            "/media/example/file",
+            "/media/example/thumbnail/20",
+            "/search/suggestions/?query=Sample",
+        ):
+            assert site(path, headers=companion).status_code == 200
+        assert (
+            site(
+                "/people/query/",
+                method="POST",
+                headers=companion,
+                json={"select": ["handle"], "limit": 2},
+            ).status_code
+            == 200
+        )
+        assert len(site("/people/?keys=handle", headers=companion).json) == SIZE
+        decode.assert_not_called()
+    assert daily(site, "images") == daily(site, "originals") == 1
+    assert daily(site, "records") == 3
+    assert daily(site, "chart") == 3
 
 
 def test_search_allowance(site, search_index, monkeypatch):
@@ -1190,6 +1404,7 @@ def test_fresh_get_routes(site):
     ]
     queries = {
         "anniversaries_ics": f"?token={token}",
+        "home_anniversaries": f"?date={datetime.now(timezone.utc).date()}&locale=en",
         "metadata": "?surnames=true",
         "search": "?query=Sample",
         "search_suggestions": "?query=Sample",
@@ -1214,7 +1429,14 @@ def test_fresh_get_routes(site):
             continue
         answer = site(path + queries.get(name, ""))
         assert answer.status_code < 500, (name, answer.status_code)
-        if name in ("anniversaries_ics", "metadata", "news", "people", "sources"):
+        if name in (
+            "anniversaries_ics",
+            "home_anniversaries",
+            "metadata",
+            "news",
+            "people",
+            "sources",
+        ):
             assert answer.status_code == 200, name
         if name == "anniversaries_ics":
             assert answer.data.count(b"BEGIN:VEVENT") > 200
@@ -1232,7 +1454,9 @@ def test_decision_clears_delivered(site):
     assert limiter.storage.get(key) == 2
     assert decision(site, "open").status_code == 200
     assert key not in limiter.storage.storage
-    assert not limiter.storage.get(f"member-reading:{site.ids['member']}:crossed:records")
+    assert not limiter.storage.get(
+        f"member-reading:{site.ids['member']}:crossed:records"
+    )
 
 
 def test_delivered_steps(site, monkeypatch):
@@ -1454,3 +1678,397 @@ def test_batch_pipeline(site, monkeypatch):
     assert row["until"] is not None
     pipe.execute.assert_called_once()
     cache.get.assert_not_called()
+
+
+def calendar_link(site, name="member"):
+    token = site("/users/-/access-tokens/anniversaries_ics/", name, method="POST").json[
+        "token"
+    ]
+    return f"/api/anniversaries.ics?token={token}"
+
+
+@pytest.mark.parametrize("mode", ["extreme", "full"])
+def test_calendar_isolated(site, monkeypatch, mode):
+    import time
+
+    site.app = site.start(MEMBER_LIMIT_MODE=mode, MEMBER_EXTREME_RECORDS="2,4,8")
+    link = calendar_link(site)
+    client = site.app.test_client()
+    cache = limiter.storage
+    cache.reset()
+    before = states(site)
+    steps = site("/users/reading/steps/", "owner").json
+    disk = site.path.read_bytes()
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    for i in range(30):
+        if i in (10, 20):
+            now += 61
+        answer = client.get(link + ("&event_types=all" if i % 2 else ""))
+        assert answer.status_code == (200 if i < 20 else 429)
+        if i < 20:
+            assert answer.data.startswith(b"BEGIN:VCALENDAR")
+        else:
+            assert answer.headers["Retry-After"] == "3478"
+            assert answer.headers["Cache-Control"] == "no-store"
+    assert states(site) == before
+    assert site("/users/reading/steps/", "owner").json == steps
+    assert site.path.read_bytes() == disk
+    assert not any("member-reading:" in key for key in cache.storage)
+    assert site(f"/people/{site.handles[0]}").status_code == 200
+
+
+def test_calendar_windows(site, monkeypatch):
+    import time
+
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    client = site.app.test_client()
+    link = calendar_link(site)
+    first = client.get(link)
+    assert first.status_code == 200
+    assert (
+        client.get(link, headers={"If-None-Match": first.headers["ETag"]}).status_code
+        == 304
+    )
+    assert client.head(link).status_code == 200
+    assert client.get(link + "&generation_depth=0").status_code == 422
+    assert client.get("/api/anniversaries.ics?token=invalid").status_code == 401
+    assert [client.get(link).status_code for _ in range(5)] == [200] * 5
+    assert client.head(link).status_code == 200
+    assert (
+        client.get(link).status_code == 429
+    )  # Ten requests per link, including free ones.
+    old, link = link, calendar_link(site)
+    now += 61
+    assert client.get(old).status_code == 401
+    assert [client.get(link).status_code for _ in range(10)] == [200] * 10
+    now += 61
+    assert [client.get(link).status_code for _ in range(4)] == [200] * 4
+    assert client.get(link).headers["Retry-After"] == "3478"
+    assert (
+        client.get(link, headers={"If-None-Match": first.headers["ETag"]}).status_code
+        == 304
+    )
+    assert client.head(link).status_code == 200
+    assert client.get(calendar_link(site, "contributor")).status_code == 200
+    now += 3477
+    assert client.get(link).headers["Retry-After"] == "1"
+    now += 61
+    for _ in range(2):
+        assert [client.get(link).status_code for _ in range(10)] == [200] * 10
+        now += 61
+        assert [client.get(link).status_code for _ in range(10)] == [200] * 10
+        now += 3539
+    assert client.get(link).headers["Retry-After"] == "75540"
+    now += 75539
+    assert client.get(link).headers["Retry-After"] == "1"
+    now += 1
+    assert client.get(link).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "state,code", [("paused", 403), ("closed", 403), ("break", 429)]
+)
+def test_calendar_stops(site, state, code):
+    site.app = site.start(MEMBER_LIMIT_MODE="full", MEMBER_BREAK_RECORDS="2,20,200")
+    link = calendar_link(site)
+    limiter.storage.reset()
+    if state == "break":
+        assert site(f"/people/{site.handles[0]}").status_code == 200
+        assert site(f"/people/{site.handles[0]}").status_code == 200
+    else:
+        assert decision(site, state).status_code == 200
+    before = states(site)
+    answer = site.app.test_client().get(link)
+    assert answer.status_code == code
+    assert states(site) == before
+
+
+def test_calendar_cache_down(site, monkeypatch):
+    from unittest.mock import Mock
+
+    link = calendar_link(site)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("unavailable")
+
+    cache = Mock()
+    cache.get.side_effect = unavailable
+    monkeypatch.setitem(site.app.extensions, "member_reading_storage", cache)
+    assert site.app.test_client().get(link).status_code == 200
+    monkeypatch.setitem(site.app.extensions, "member_reading_storage", limiter.storage)
+    assert decision(site, "closed").status_code == 200
+    monkeypatch.setitem(site.app.extensions, "member_reading_storage", cache)
+    assert site.app.test_client().get(link).status_code == 403
+
+
+def test_member_sync_shares_budget(site):
+    from datetime import timedelta
+    from gramps_webapi.api.auth import create_reset_password_token
+    from gramps_webapi.auth import get_token_user
+
+    token = site(
+        "/users/-/access-tokens/sync/tokens/", method="POST", json={"label": "device"}
+    ).json["token"]
+    client = site.app.test_client()
+    sync = client.post("/api/token/sync/", json={"token": token}).json["access_token"]
+    with site.app.app_context():
+        reset = create_reset_password_token(
+            get_token_user(site.ids["member"]), timedelta(hours=1)
+        )
+    limiter.storage.reset()
+    path = f"/api/people/{site.handles[0]}"
+    assert client.get(path + "?jwt=" + reset).status_code in (401, 422)
+    headers = {"Authorization": f"Bearer {sync}"}
+    answer = client.get("/api/metadata/?surnames=true", headers=headers)
+    assert answer.status_code == 200
+    records = f"member-reading:{site.ids['member']}:records:day"
+    assert limiter.storage.get(records) == (len(answer.json["surnames"]) + 49) // 50
+    site.app = site.start(MEMBER_EXTREME_RECORDS="2,4,8")
+    path = f"/people/{site.handles[0]}"
+    assert site(path, headers=headers).status_code == 200
+    assert site(path).status_code == 200
+    assert limiter.storage.get(records) == 2
+    assert site(path, headers=headers).json["error"]["type"] == "member_paused"
+    assert site(path).status_code == 403
+
+
+@pytest.fixture
+def cleanup_time(site):
+    import time
+    from gramps_webapi.api import reading_state
+
+    with site.app.app_context(), reading_state.connection() as db:
+        last = db.execute("SELECT last_run FROM cleanup").fetchone()[0]
+    return max(last, int(time.time())) + 86400
+
+
+@pytest.mark.parametrize("mode", ["extreme", "off"])
+def test_retention(site, monkeypatch, mode, cleanup_time):
+    import time
+    from gramps_webapi.api import reading_state
+
+    now = cleanup_time
+    monkeypatch.setattr(time, "time", lambda: now)
+    cutoff = now - 365 * 86400
+    ids = site.ids
+    with site.app.app_context(), reading_state.connection(write=True) as db:
+        for name, state in {
+            "member": reading_state.State("open", since=cutoff - 1, decided=cutoff),
+            "contributor": reading_state.State(
+                "open", since=cutoff + 1, decided=cutoff - 1
+            ),
+            "editor": reading_state.State(
+                "free", until=cutoff + 1, decided=cutoff - 20
+            ),
+            "owner": reading_state.State("free", until=cutoff - 1, decided=cutoff - 20),
+            "service": reading_state.State("closed", since=now - 730 * 86400),
+        }.items():
+            reading_state.save(db, ids[name], state)
+        reading_state.raise_steps(db, "chart", [500])
+    before = site("/users/reading/steps/", "owner").json
+    site.app = site.start(MEMBER_LIMIT_MODE=mode)
+    with site.app.app_context(), reading_state.connection() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert set(row[0] for row in db.execute("SELECT account FROM reading")) == {
+            ids["contributor"],
+            ids["editor"],
+            ids["service"],
+        }
+        if mode != "off":
+            assert reading_state.read(db, ids["service"]).state == "closed"
+            assert reading_state.read(db, ids["editor"]).state == "open"
+    assert ids["member"].encode() not in site.path.read_bytes()
+    assert ids["owner"].encode() not in site.path.read_bytes()
+    assert site("/users/reading/steps/", "owner").json == before
+    if mode != "off":
+        expected = {"state": "open", "since": None, "decided": None}
+        assert decision(site, "paused", expected=expected).status_code == 200
+        assert decision(site, "open", expected=expected).status_code == 412
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_removed_account(site, merge):
+    from gramps_webapi.api import reading_state
+    from gramps_webapi.auth import delete_user, merge_users, get_token_user
+
+    with site.app.app_context():
+        tree = get_token_user(site.ids["member"]).tree
+        add_user("removed", PASSWORD, role=1, tree=tree)
+        uid = str(get_guid("removed"))
+        with reading_state.connection(write=True) as db:
+            reading_state.save(db, uid, reading_state.State("closed"))
+        cache = limiter.storage
+        keys = [
+            f"member-reading:{uid}:{suffix}"
+            for suffix in (
+                "records:day",
+                "crossed:chart",
+                "delivered:images",
+                "amount:hour",
+                "break",
+                "breaks",
+                "paused",
+                "search:day",
+            )
+        ] + [
+            f"guest-reading:user:{uid}:pages:day",
+            f"guest-reading:breaks:{uid}",
+            f"calendar-reading:{uid}:hour",
+            f"calendar-reading:{uid}:day",
+        ]
+        for key in keys:
+            cache.incr(key, 86400)
+        if merge:
+            merge_users(uid, site.ids["member"], tree, tree)
+        else:
+            delete_user("removed")
+        with pytest.raises(ValueError):
+            get_token_user(uid)
+        assert all(not cache.get(key) for key in keys)
+        assert uid.encode() not in site.path.read_bytes()
+
+
+def test_orphan_recovery(site, monkeypatch, cleanup_time):
+    import time
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from gramps_webapi.api import reading_state
+    from gramps_webapi.auth import delete_user
+
+    now = cleanup_time
+    monkeypatch.setattr(time, "time", lambda: now)
+    with site.app.app_context():
+        add_user("removed", PASSWORD, role=1)
+        uid = str(get_guid("removed"))
+        with reading_state.connection(write=True) as db:
+            reading_state.save(db, uid, reading_state.State("paused"))
+            reading_state.save(db, site.ids["member"], reading_state.State("closed"))
+        with patch.object(
+            reading_state, "_connect", side_effect=OSError("unavailable")
+        ):
+            delete_user("removed")
+        with pytest.raises(ValueError):
+            get_guid("removed")
+
+    def fail_read(conn, cursor, sql, *args):
+        if "FROM users" in sql:
+            raise OSError("unavailable")
+
+    event.listen(Engine, "before_cursor_execute", fail_read)
+    try:
+        site.app = site.start()
+    finally:
+        event.remove(Engine, "before_cursor_execute", fail_read)
+    assert uid.encode() in site.path.read_bytes()
+    assert site.ids["member"].encode() in site.path.read_bytes()
+    now += 86400
+    site.app = site.start()
+    assert uid.encode() not in site.path.read_bytes()
+    assert site.ids["member"].encode() in site.path.read_bytes()
+
+
+def test_daily_retention(site, monkeypatch, cleanup_time):
+    import time
+    from gramps_webapi.api import reading_state
+
+    now = cleanup_time
+    monkeypatch.setattr(time, "time", lambda: now)
+    site.app = site.start(MEMBER_LIMIT_MODE="off")
+    uid = site.ids["member"]
+    with site.app.app_context(), reading_state.connection(write=True) as db:
+        reading_state.save(
+            db, uid, reading_state.State("open", since=now - 364 * 86400)
+        )
+    monkeypatch.setattr(reading_state.Thread, "start", reading_state.Thread.run)
+    now += 86400 - 1
+    assert site("/users/-/reading/").status_code == 200
+    assert uid.encode() in site.path.read_bytes()
+    now += 1
+    assert site("/users/-/reading/").status_code == 200
+    assert uid.encode() not in site.path.read_bytes()
+
+
+def test_two_processes_clean_once(site, monkeypatch, cleanup_time):
+    import multiprocessing
+    import time
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from gramps_webapi.api import reading_state
+
+    ctx = multiprocessing.get_context("fork")
+    barrier = ctx.Barrier(2)
+    scans = ctx.Value("i", 0)
+    now = cleanup_time
+    monkeypatch.setattr(time, "time", lambda: now)
+    with site.app.app_context(), reading_state.connection(write=True) as db:
+        reading_state.save(db, site.ids["member"], reading_state.State("closed"))
+        reading_state.save(
+            db, site.ids["editor"], reading_state.State("open", decided=1)
+        )
+
+    def count(conn, cursor, sql, *args):
+        if "FROM users" in sql:
+            with scans.get_lock():
+                scans.value += 1
+
+    def start():
+        event.listen(Engine, "before_cursor_execute", count)
+        barrier.wait(timeout=10)
+        site.start()
+
+    processes = [ctx.Process(target=start) for _ in range(2)]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=30)
+        assert process.exitcode == 0
+    assert scans.value == 1
+    assert site.ids["editor"].encode() not in site.path.read_bytes()
+    assert site.ids["member"].encode() in site.path.read_bytes()
+
+
+def test_guest_sync_shares_budget(site, companion):
+    from gramps_webapi.auth import create_user_access_token, delete_user
+
+    site.app = site.start(GUEST_LIMIT_PAGES="2,4,8")
+    with site.app.app_context():
+        tree = WebDbManager(name=TREE).dirname
+        add_user("reader", PASSWORD, role=0, tree=tree)
+        uid = str(get_guid("reader"))
+        _, token = create_user_access_token("reader", "sync", "device")
+    client = site.app.test_client()
+    try:
+        sync = client.post("/api/token/sync/", json={"token": token}).json[
+            "access_token"
+        ]
+        headers = {"Authorization": f"Bearer {sync}"}
+        path = f"/api/people/{site.handles[0]}"
+        login = client.post(
+            "/api/token/", json={"username": "reader", "password": PASSWORD}
+        )
+        signed_in = {
+            **companion,
+            "Authorization": f"Bearer {login.json['access_token']}",
+        }
+        assert client.get(path, headers=headers).status_code == 200
+        assert client.get(path, headers=signed_in).status_code == 200
+        assert client.get(path, headers=headers).status_code == 429
+        assert client.get(path, headers=signed_in).status_code == 429
+        assert limiter.storage.get(f"guest-reading:user:{uid}:pages:day") == 2
+        assert limiter.storage.get(f"guest-reading:breaks:{uid}") == 1
+    finally:
+        with site.app.app_context():
+            delete_user("reader")
+    assert not any(uid in key for key in limiter.storage.storage)
+
+
+def test_calendar_cache_outage(site, monkeypatch):
+    link = calendar_link(site)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(limiter.storage, "get", unavailable)
+    assert site.app.test_client().get(link).status_code == 200
