@@ -793,8 +793,14 @@ def test_transactions_can_not_lose_the_day(site):
     answer = site.post("editor", "/api/transactions/?force=1", json=add)
     assert answer.status_code == 409
     assert site.stored("event", "e-child") == before
-    # the sender knows it, as the companion does after an admin's decision
-    done = site.post("editor", "/api/transactions/", json=item(full))
+    # An older companion knows the day, but it would write whatever a relative typed.
+    for query in ("", "?background=1", "?guard_references=1"):
+        answer = site.post("editor", f"/api/transactions/{query}", json=item(full))
+        assert answer.status_code == 409, query
+        assert answer.get_json()["error"]["reason"] == "less_exact"
+    assert site.stored("event", "e-child") == before
+    # the companion says so after an admin's decision
+    done = site.post("editor", "/api/transactions/?less_exact=1", json=item(full))
     assert done.status_code == 200
     assert day_of(site, "owner") == 0
     # and the way back restores the day

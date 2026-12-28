@@ -67,7 +67,7 @@ class TransactionsQueryArgs(Schema):
     less_exact = fields.Boolean(
         load_default=False,
         metadata={
-            "description": "Also replace a full birth date with a less exact one if `old` does not have the full date."
+            "description": "Also replace a full birth date with a less exact one. Without it such a change is refused with HTTP 409, except for an undo or, if `old` has the full date, with `force`."
         },
     )
     guard_references = fields.Boolean(
@@ -121,6 +121,9 @@ class TransactionsResource(ProtectedResource):
             payload = reverse_transaction(payload)
         tree = get_tree_from_jwt_or_fail()
         user_id = get_jwt_identity()
+        # An undo puts back what was there, and `force` comes from desktop sync, where
+        # somebody has looked at both versions.
+        ask_less_exact = not args["force"] and not is_undo
         if args["background"] and not args["guard_references"]:
             task = run_task(
                 process_transactions,
@@ -131,6 +134,7 @@ class TransactionsResource(ProtectedResource):
                 message=args["message"],
                 token_version=get_jwt()[CLAIM_TOKEN_VERSION],
                 less_exact=args["less_exact"],
+                ask_less_exact=ask_less_exact,
             )
             if isinstance(task, AsyncResult):
                 return make_task_response(task)
@@ -144,6 +148,7 @@ class TransactionsResource(ProtectedResource):
                 message=args["message"],
                 guard_references=args["guard_references"],
                 less_exact=args["less_exact"],
+                ask_less_exact=ask_less_exact,
             )
         except ValueError as exc:
             abort_with_message(400, str(exc))

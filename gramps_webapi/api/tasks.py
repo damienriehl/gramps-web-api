@@ -91,7 +91,7 @@ from .backup import (
 from .backup_store import get_backup_store
 from .birth_date_access import user_policy
 from .birth_date_wall import MESSAGE as LESS_EXACT
-from .birth_date_wall import sender_missed_the_day
+from .birth_date_wall import replaces_full_date, sender_missed_the_day
 from .check import check_database
 from .emails import (
     email_confirm_email,
@@ -1184,6 +1184,7 @@ def process_transactions(
     message: str = "Raw transaction",
     token_version: int | None = None,
     less_exact: bool = False,
+    ask_less_exact: bool = False,
 ):
     """Process a set of database transactions, updating search indices as needed."""
     _require_job_authorization(
@@ -1197,6 +1198,7 @@ def process_transactions(
             force=force,
             message=message,
             less_exact=less_exact,
+            ask_less_exact=ask_less_exact,
         )
     except ValueError as exc:
         # a rejected transaction is the client's error, as in the synchronous
@@ -1216,12 +1218,15 @@ def apply_transactions(
     message: str = "Raw transaction",
     guard_references: bool = False,
     less_exact: bool = False,
+    ask_less_exact: bool = False,
 ) -> list[dict]:
     """Apply a set of database transactions without updating search indices.
 
     A full birth date gives way to a less exact one only if `old` has the day, so that
     the sender knew it, or with `less_exact`. This holds with `force`, too: Gramps Web
     Sync always sends it, together with the records that it has just downloaded.
+    With `ask_less_exact`, only `less_exact` will do, whatever `old` says. A service that
+    writes for others knows the day, but the relative who asked for the change may not.
     """
     num_people_deleted = sum(
         item["type"] == "delete" and item["_class"] == "Person" for item in payload
@@ -1270,10 +1275,15 @@ def apply_transactions(
                     new_data = item["new"]
                     if new_data:
                         new_obj = gramps_object_from_dict(new_data)
-                        if not less_exact and sender_missed_the_day(
+                        missed = not less_exact and sender_missed_the_day(
                             db_handle, class_name, old_data, new_obj
+                        )
+                        if missed or (
+                            ask_less_exact
+                            and not less_exact
+                            and replaces_full_date(db_handle, class_name, new_obj)
                         ):
-                            if not force:
+                            if missed and not force:
                                 raise ValueError("Object has changed")
                             abort_with_message(
                                 409, LESS_EXACT, extra={"reason": "less_exact"}
