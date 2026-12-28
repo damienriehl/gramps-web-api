@@ -454,10 +454,14 @@ def forget(account: str) -> None:
     try:
         if "member_reading_storage" in current_app.extensions:
             _clear(account, deleting=True)
+    except Exception:  # pylint: disable=broad-except
+        # Whatever stays behind expires by itself within a day.
+        _LOG.warning("Unable to remove reading totals", exc_info=True)
+    try:
         if limiter.enabled:
             clear_guest(account)
     except Exception:  # pylint: disable=broad-except
-        _LOG.warning("Unable to remove reading totals", exc_info=True)
+        _LOG.warning("Unable to remove Guest reading totals", exc_info=True)
 
 
 def decide(
