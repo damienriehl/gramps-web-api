@@ -75,6 +75,9 @@ class BirthDateReader:
     unproven_families: frozenset[str] = frozenset()
     unproven_children: frozenset[tuple[str, str]] = frozenset()
     unproven_parents: frozenset[tuple[str, str]] = frozenset()
+    # For each unproven change: the families that it named, and the children who came into
+    # one of them. If none of the families is left, somebody merged it.
+    memberships: tuple[tuple[frozenset[str], frozenset[str]], ...] = ()
     as_of: float = 0.0
     # whether the tree has not changed since `as_of`
     current: bool = False
@@ -97,6 +100,7 @@ class BirthDateReader:
                     self.unproven_families,
                     map("/".join, self.unproven_children),
                     map("/".join, self.unproven_parents),
+                    *(part for pair in self.memberships for part in pair),
                 ),
             )
         )
@@ -682,6 +686,14 @@ class BirthDateGate:
                     family_handle,
                     handle,
                 ) in reader.children | reader.unproven_children:
+                    continue
+                if any(
+                    handle in children
+                    and all(self._raw(FAMILY, other) is None for other in families)
+                    for families, children in reader.memberships
+                ):
+                    # Somebody merged a family away in which nobody vouches for this
+                    # child. The link lives on in this one.
                     continue
                 child = self._raw(PERSON, handle)
                 # all three records have to agree about the link

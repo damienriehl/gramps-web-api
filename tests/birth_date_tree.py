@@ -323,6 +323,7 @@ def write_readers(
             "families": [],
             "children": {},
             "parents": {},
+            "memberships": [],
             **(unproven or {}),
         }
     if spouses is not None:

@@ -624,6 +624,26 @@ def test_a_change_without_a_name_is_nobodys(site):
     assert day_of(site, "claims", "e-cousin") == 0
 
 
+def test_a_child_without_proof_stays_closed_after_a_merge(site):
+    """The family in which nobody vouched for the child is gone. The link lives on."""
+    seen = ("e-child", "e-twins", "e-mother")
+    whole = {"e-child": DAY, "e-twins": DAY, "e-mother": DAY}
+    for memberships, closed in (
+        ([[["f-gone"], ["p-child", "p-new"]]], {"e-child": 0}),
+        # somebody else's child, and a family that still stands
+        ([[["f-gone"], ["p-new"]], [["f-home"], ["p-child"]]], {}),
+        # one change that named two families: one of them never came to be
+        ([[["f-gone", "f-couple"], ["p-child"]]], {}),
+        ([[["f-gone", "f-gone-too"], ["p-child"]]], {"e-child": 0}),
+    ):
+        site.list_readers(unproven={"memberships": memberships})
+        assert days(site, "mother", *seen) == {**whole, **closed}, memberships
+    for broken in (None, [["f"]], [[["f"], "c"]], {"f": ["c"]}, "xy", [3]):
+        site.list_readers(unproven={"memberships": broken})
+        assert day_of(site, "mother", "e-child") == 0, broken
+        assert day_of(site, "mother", "e-mother") == 0, broken
+
+
 def test_old_births_and_the_owners_list_come_before_a_private_death(site):
     _record_death(site, private=True, person="p-old", handle="e-old-death")
     assert day_of(site, "member", "e-old") == 13
@@ -1334,9 +1354,15 @@ def test_reader_keys_differ():
             BirthDateReader("u", "p", unproven_children=frozenset({("f", "c")})),
             BirthDateReader("u", "p", parents=frozenset({("f", "c")})),
             BirthDateReader("u", "p", unproven_parents=frozenset({("f", "c")})),
+            BirthDateReader(
+                "u", "p", memberships=((frozenset({"f"}), frozenset({"c"})),)
+            ),
+            BirthDateReader(
+                "u", "p", memberships=((frozenset({"f2"}), frozenset({"c"})),)
+            ),
         )
     }
-    assert len(keys) == 10
+    assert len(keys) == 12
     keys = {
         TypedBirths(events).cache_key()
         for events in (

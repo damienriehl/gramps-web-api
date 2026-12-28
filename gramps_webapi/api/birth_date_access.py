@@ -334,11 +334,15 @@ def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
             unproven_families=_names(unproven["families"]),
             unproven_children=_pairs(unproven["children"]),
             unproven_parents=_pairs(unproven["parents"]),
+            memberships=tuple(
+                (_names(families), _names(children))
+                for families, children in unproven["memberships"]
+            ),
             as_of=as_of,
             current=current,
             confirmed=_confirmed_people(document),
         )
-    except (TypeError, KeyError):
+    except (TypeError, KeyError, ValueError):
         # a list from an older companion does not say which links count
         return None
 
