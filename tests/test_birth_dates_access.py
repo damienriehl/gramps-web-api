@@ -19,6 +19,7 @@ from gramps_webapi.api.access.birth_date_gate import (
     BirthDateGate,
     BirthDateReader,
     KnownDeaths,
+    TypedBirths,
 )
 from gramps_webapi.auth import modify_user
 from gramps_webapi.auth.const import PERMISSIONS, ROLE_EDITOR, ROLE_MEMBER
@@ -150,7 +151,7 @@ def test_nobody_is_confirmed_without_a_fresh_list(shared):
             os.remove(shared.readers_path)
         assert day_of(shared, "self") == 0
         assert day_of(shared, "mother") == 0
-    for content in ("", "{", "[]", '{"version": 2}', '{"version": 1, "readers": []}'):
+    for content in ("", "{", "[]", '{"version": 1}', '{"version": 2, "readers": []}'):
         with open(shared.readers_path, "w", encoding="utf-8") as file:
             file.write(content)
         assert day_of(shared, "self") == 0
@@ -434,6 +435,105 @@ def test_links_that_nobody_vouches_for_count_for_nobody(site):
     assert day_of(site, "mother") == DAY
 
 
+def _write_day(site, day, message, year=YEAR, handle="e-cousin", **parts):
+    """Let the server write a birth date, as it does for the companion's suggestion."""
+    with site.database() as db, DbTxn(message, db) as trans:
+        event = db.get_event_from_handle(handle)
+        date = Date()
+        date.set(value=(day, MONTH, year, False), **parts)
+        event.set_date_object(date)
+        db.commit_event(event, trans)
+
+
+def _typed(event="e-cousin", person="p-cousin", changes=("ft-apply-1",)):
+    return {"claims": {event: {"person": person, "changes": list(changes)}}}
+
+
+def test_whoever_typed_a_day_sees_it_until_somebody_changes_it(site):
+    """Nobody has confirmed who the author is. The companion's list alone opens nothing."""
+    others = ("member", "self", "mother", "guest", "contributor")
+    _next_list(site, typed=_typed())
+    assert day_of(site, "claims", "e-cousin") == 0, "not in the history"
+    _write_day(site, 4, "ft-apply-1")
+    assert day_of(site, "claims", "e-cousin") == 4
+    assert all(day_of(site, user, "e-cousin") == 0 for user in others)
+    # the day alone, not the person, and no other event
+    assert days(site, "claims", "e-child", "e-twins") == {"e-child": 0, "e-twins": 0}
+    listed = site.get("claims", "/api/events/?keys=handle,date").get_json()
+    seen = {e["handle"]: e["date"]["dateval"][0] for e in listed if e["date"]}
+    assert seen["e-cousin"] == 4 and seen["e-child"] == 0
+    # a change of anything but the date is no correction
+    with site.database() as db, DbTxn("a place", db) as trans:
+        event = db.get_event_from_handle("e-cousin")
+        event.set_description("at home")
+        db.commit_event(event, trans)
+    assert day_of(site, "claims", "e-cousin") == 4
+    # somebody corrects it, and nobody waits for the next list
+    _write_day(site, 9, "a correction")
+    assert day_of(site, "claims", "e-cousin") == 0
+    # somebody else makes the author's day true again
+    _write_day(site, 4, "back again")
+    assert day_of(site, "claims", "e-cousin") == 0
+    _next_list(site, typed=_typed())
+    assert day_of(site, "claims", "e-cousin") == 0
+    # and the author once more
+    _write_day(site, 5, "ft-apply-2")
+    assert day_of(site, "claims", "e-cousin") == 0
+    site.list_readers(typed=_typed(changes=("ft-apply-1", "ft-apply-2")))
+    assert day_of(site, "claims", "e-cousin") == 5
+
+
+def test_a_typed_day_opens_nothing_that_stood_there_before(site):
+    """The day that stood there, with another year or another certainty, or as words."""
+    day = site.tree.day
+    for number, parts in enumerate(
+        (
+            {"year": YEAR},
+            {"year": YEAR + 9},
+            {"modifier": Date.MOD_ABOUT},
+            {"text": f"the {day}th of May"},
+        )
+    ):
+        _write_day(site, day, f"ft-apply-{number}", handle="e-child", **parts)
+        site.list_readers(
+            typed=_typed("e-child", "p-child", [f"ft-apply-{n}" for n in range(9)])
+        )
+        assert day_of(site, "claims") == 0, parts
+        assert day_of(site, "owner") == day
+
+
+def test_a_typed_day_needs_the_same_person_and_a_fresh_list(site):
+    _write_day(site, 4, "ft-apply-1")
+    site.list_readers(typed=_typed())
+    assert day_of(site, "claims", "e-cousin") == 4
+    for typed in (
+        _typed(person="p-child"),
+        _typed(changes=("ft-apply-9",)),
+        _typed(changes=()),
+        {"claims": []},
+        {"claims": {"e-cousin": None}},
+        {"member": {}},
+    ):
+        site.list_readers(typed=typed)
+        assert day_of(site, "claims", "e-cousin") == 0, typed
+    site.list_readers(typed=_typed(), written_at=time.time() - 301)
+    assert day_of(site, "claims", "e-cousin") == 0
+    site.list_readers(typed=_typed())
+    with patch(
+        "gramps_webapi.undodb.DbUndoSQLWeb.get_object_changes", side_effect=OSError
+    ):
+        # another address, because the answer to the first one is kept
+        assert day_of(site, "claims", "e-cousin?profile=all") == 0
+    # the birth belongs to somebody else, too
+    with site.database() as db, DbTxn("a twin", db) as trans:
+        twin = db.get_person_from_handle("p-about")
+        ref = EventRef()
+        ref.set_reference_handle("e-cousin")
+        twin.add_event_ref(ref)
+        db.commit_person(twin, trans)
+    assert day_of(site, "claims", "e-cousin") == 0
+
+
 def test_old_births_and_the_owners_list_come_before_a_private_death(site):
     _record_death(site, private=True, person="p-old", handle="e-old-death")
     assert day_of(site, "member", "e-old") == 13
@@ -478,7 +578,7 @@ def test_husbands_and_wives_with_confirmed_identities(site):
     # "claims" becomes the father, "self" is the wife in the other couple
     with site.app.app_context():
         modify_user(name="claims", person_handle="p-father")
-    father = {"person": "p-father", "families": [], "children": {}}
+    father = {"person": "p-father", "families": [], "children": {}, "parents": {}}
 
     def write(spouses=True, both=True, **blocked):
         _next_list(site, spouses=spouses, **blocked)
@@ -520,6 +620,44 @@ def test_husbands_and_wives_with_confirmed_identities(site):
     write(mother={"families": ["f-home"]})
     assert day_of(site, "mother", "e-father") == 0
     assert day_of(site, "claims", "e-mother") == DAY
+
+    # One of the two is new in the family, and nobody vouches for that. The other one, who
+    # was there before, keeps the children. They are no couple, seen from either side.
+    for new, stays, out in (
+        ("p-father", "mother", "claims"),
+        ("p-mother", "claims", "mother"),
+    ):
+        partner = {"mother": "e-father", "claims": "e-mother"}
+        write(unproven={"parents": {"f-home": [new]}})
+        assert days(site, stays, "e-child", "e-twins", partner[stays]) == {
+            "e-child": DAY,
+            "e-twins": DAY,
+            partner[stays]: 0,
+        }
+        assert days(site, out, "e-child", "e-twins", partner[out]) == {
+            "e-child": 0,
+            "e-twins": 0,
+            partner[out]: 0,
+        }
+    # The same for one reader alone, who suggested it. The other one keeps everything.
+    write(mother={"parents": {"f-home": ["p-father"]}})
+    assert days(site, "mother", "e-child", "e-father") == {
+        "e-child": DAY,
+        "e-father": 0,
+    }
+    assert day_of(site, "claims", "e-mother") == DAY
+    # Somebody merged that parent into another person: nobody can tell which one it was.
+    for blocked in (
+        {"mother": {"parents": {"f-home": ["p-gone"]}}},
+        {"unproven": {"parents": {"f-home": ["p-gone"]}}},
+        {"mother": {"parents": {"f-gone": ["p-father"]}}},
+    ):
+        write(**blocked)
+        assert days(site, "mother", "e-child", "e-father", "e-mother") == {
+            "e-child": 0,
+            "e-father": 0,
+            "e-mother": DAY,
+        }
 
     def change(action):
         with site.database() as db, DbTxn("change", db) as trans:
@@ -1104,9 +1242,22 @@ def test_reader_keys_differ():
             BirthDateReader("u", "p", current=True),
             BirthDateReader("u", "p", unproven_families=frozenset({"f"})),
             BirthDateReader("u", "p", unproven_children=frozenset({("f", "c")})),
+            BirthDateReader("u", "p", parents=frozenset({("f", "c")})),
+            BirthDateReader("u", "p", unproven_parents=frozenset({("f", "c")})),
         )
     }
-    assert len(keys) == 8
+    assert len(keys) == 10
+    keys = {
+        TypedBirths(events).cache_key()
+        for events in (
+            {},
+            {"e": ("p", frozenset({"a"}))},
+            {"e": ("p2", frozenset({"a"}))},
+            {"e": ("p", frozenset({"b"}))},
+            {"e2": ("p", frozenset({"a"}))},
+        )
+    }
+    assert len(keys) == 5
     keys = {
         deaths.cache_key()
         for deaths in (

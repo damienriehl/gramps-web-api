@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import Collection
 
 from ...auth.const import PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
-from .birth_date_gate import BirthDateReader, KnownDeaths, current_year
+from .birth_date_gate import BirthDateReader, KnownDeaths, TypedBirths, current_year
 from .sanitize import RawData
 
 
@@ -56,6 +56,8 @@ class AccessPolicy:
     deaths: KnownDeaths = KnownDeaths()
     # who reads, if somebody has confirmed that. Only for policies with shortened dates.
     reader: BirthDateReader | None = None
+    # births whose day the reader typed, whether or not anybody has confirmed who it is
+    typed: TypedBirths | None = None
 
     @classmethod
     def everything(cls) -> AccessPolicy:
@@ -110,4 +112,5 @@ class AccessPolicy:
             f":{self.deaths.cache_key()}"
         )
         reader = self.reader.cache_key() if self.reader and with_reader else ""
-        return f"{key}:month-1:{rule}:{reader}"
+        typed = self.typed.cache_key() if self.typed and with_reader else ""
+        return f"{key}:month-2:{rule}:{reader}:{typed}"

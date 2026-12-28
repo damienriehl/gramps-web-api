@@ -166,6 +166,22 @@ def loses_the_day(stored: Any, new: Any) -> bool:
     return not says_the_same(stored, new) and says_the_same(short, new)
 
 
+def sets_the_day(stored: Any, new: Any) -> bool:
+    """Whether saving `new` puts a day there that did not stand there before.
+
+    Words and numbers can name the same day, so a change from one to the other sets none.
+    """
+    if not isinstance(new, dict) or not has_day(new):
+        return False
+    if not has_day(stored):
+        return True
+    dates = (stored, new)
+    if any(not isinstance(d, dict) or d.get("modifier") == TEXT_ONLY for d in dates):
+        return False
+    before, after = ({day for day in d.get("dateval", [])[::4] if day} for d in dates)
+    return bool(before) and bool(after) and before.isdisjoint(after)
+
+
 def shorten_age(value: Any) -> str:
     """Cut a recorded age such as "34 years, 2 months" to whole years."""
     text = value if isinstance(value, str) else str(value or "")

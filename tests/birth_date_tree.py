@@ -291,6 +291,7 @@ def write_readers(
     deaths=None,
     spouses=None,
     unproven=None,
+    typed=None,
     **blocked,
 ):
     """Write the companion's list with `self` and `mother` as confirmed relatives.
@@ -299,15 +300,21 @@ def write_readers(
     no such part, as in the list of an older companion.
     """
     readers = {
-        user_ids[name]: {"person": LINKS[name], "families": [], "children": {}}
+        user_ids[name]: {
+            "person": LINKS[name],
+            "families": [],
+            "children": {},
+            "parents": {},
+        }
         for name in ("self", "mother")
     }
     for name, entry in blocked.items():
         readers[user_ids[name]].update(entry)
     document = {
-        "version": 1,
+        "version": 2,
         "written_at": time.time() if written_at is None else written_at,
         "readers": readers,
+        "typed": {user_ids[name]: births for name, births in (typed or {}).items()},
         "deaths": {"events": [], "people": []} if deaths is None else deaths,
     }
     if unproven is not False:
@@ -315,6 +322,7 @@ def write_readers(
             "events": {},
             "families": [],
             "children": {},
+            "parents": {},
             **(unproven or {}),
         }
     if spouses is not None:

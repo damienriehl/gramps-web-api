@@ -184,3 +184,15 @@ def test_only_spouse(case, records, expected):
         )
     found = birth_dates.only_spouse("P", families, events.get, lambda h: h == "D")
     assert found == expected, case
+
+
+@pytest.mark.parametrize(
+    "case,stored,new,sets", CASES["sets_the_day"], ids=lambda value: str(value)[:30]
+)
+def test_sets_the_day(case, stored, new, sets):
+    def date(value):
+        if isinstance(value, str):
+            return {"modifier": 6, "text": value, "dateval": [0, 0, 0, False]}
+        return value and {"modifier": 0, "dateval": [*value, False], "text": ""}
+
+    assert birth_dates.sets_the_day(date(stored), date(new)) is sets, case

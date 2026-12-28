@@ -35,11 +35,12 @@ from .access.birth_date_gate import (
     KnownDeaths,
     NotLiving,
     OwnPeople,
+    TypedBirths,
     current_year,
 )
 
 READERS_MAX_AGE = 300  # seconds
-READERS_VERSION = 1
+READERS_VERSION = 2
 # keys of people and families whose values never depend on a birth date
 DATELESS_KEYS = frozenset(
     {
@@ -92,7 +93,10 @@ def birth_types() -> tuple[str, ...]:
 
 
 def make_policy(
-    permissions: Collection[str], tree: str, reader: BirthDateReader | None = None
+    permissions: Collection[str],
+    tree: str,
+    reader: BirthDateReader | None = None,
+    typed: TypedBirths | None = None,
 ) -> AccessPolicy:
     """Return the policy for a user with these permissions."""
     view_private = PERM_VIEW_PRIVATE in permissions
@@ -111,6 +115,7 @@ def make_policy(
         deaths=known_deaths(tree),
         # an unconfirmed visitor is nobody's parent
         reader=reader if view_private else None,
+        typed=typed if view_private else None,
     )
 
 
@@ -118,14 +123,15 @@ def request_policy(tree: str) -> AccessPolicy:
     """Return the policy for the user of this request, worked out once."""
     if "access_policy" not in g:
         permissions = get_jwt().get("permissions", [])
-        reader = None
+        reader = typed = None
         if (
             shortening_is_on()
             and PERM_VIEW_PRIVATE in permissions
             and PERM_EDIT_OBJ not in permissions
         ):
             reader = find_reader(tree, get_jwt_identity())
-        g.access_policy = make_policy(permissions, tree, reader)
+            typed = find_typed(tree, get_jwt_identity())
+        g.access_policy = make_policy(permissions, tree, reader, typed)
     return g.access_policy
 
 
@@ -166,7 +172,7 @@ def user_policy(tree: str, user_id: str, view_private: bool) -> AccessPolicy:
         permissions = set()
     elif PERM_VIEW_PRIVATE not in permissions:
         permissions = {PERM_VIEW_PRIVATE}
-    reader = None
+    reader = typed = None
     if (
         view_private
         and role is not None
@@ -174,7 +180,8 @@ def user_policy(tree: str, user_id: str, view_private: bool) -> AccessPolicy:
         and PERM_EDIT_OBJ not in permissions
     ):
         reader = find_reader(tree, user_id)
-    return make_policy(permissions, tree, reader)
+        typed = find_typed(tree, user_id)
+    return make_policy(permissions, tree, reader, typed)
 
 
 def feed_policy(permissions: Collection[str], tree: str) -> AccessPolicy:
@@ -323,8 +330,10 @@ def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
             person=person,
             families=_names(entry["families"]),
             children=_pairs(entry["children"]),
+            parents=_pairs(entry["parents"]),
             unproven_families=_names(unproven["families"]),
             unproven_children=_pairs(unproven["children"]),
+            unproven_parents=_pairs(unproven["parents"]),
             as_of=as_of,
             current=current,
             confirmed=_confirmed_people(document),
@@ -332,6 +341,26 @@ def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
     except (TypeError, KeyError):
         # a list from an older companion does not say which links count
         return None
+
+
+def find_typed(tree: str, user_id: str | None) -> TypedBirths | None:
+    """Return the births whose day this account typed, by the companion's list."""
+    document = _read_readers() if user_id else None
+    if document is None:
+        return None
+    try:
+        births = {
+            event: (birth["person"], _names(birth["changes"]))
+            for user, found in document["typed"].items()
+            if _plain_id(user) == _plain_id(user_id)
+            for event, birth in found.items()
+            if isinstance(birth["person"], str)
+        }
+    except (TypeError, KeyError, AttributeError):
+        return None
+    if not births or (get_person_link(user_id)[0] or get_single_tree_id()) != tree:
+        return None
+    return TypedBirths(births)
 
 
 def _last_change(tree: str) -> int | float | None:
