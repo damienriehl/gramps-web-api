@@ -1407,7 +1407,18 @@ def old_unchanged(db: DbReadBase, class_name: str, handle: str, old_data: Dict) 
     obj_dict = object_to_dict(obj)  # json.loads(to_json(obj))
     if diff_items(class_name, old_data, obj_dict):
         return False
-    return True
+    return _date_numbers(old_data) == _date_numbers(obj_dict)
+
+
+def _date_numbers(value):
+    """Every date's numbers. Gramps finds two dates equal if only these differ."""
+    if isinstance(value, dict):
+        if value.get("_class") == "Date":
+            return [int(part or 0) for part in value.get("dateval") or ()] or [0] * 4
+        return {k: d for k, v in value.items() if (d := _date_numbers(v))}
+    if isinstance(value, (list, tuple)):
+        return [d for v in value if (d := _date_numbers(v))]
+    return None
 
 
 def _index_objects(
