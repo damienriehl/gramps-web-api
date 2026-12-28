@@ -249,6 +249,22 @@ def _pairs(children: Any) -> frozenset[tuple[str, str]]:
     )
 
 
+def _groups(memberships: Any) -> tuple[Any, ...]:
+    """Check the unproven changes that `merged_without_proof` reads."""
+    if not isinstance(memberships, list):
+        raise TypeError
+    for named, *people in memberships:
+        for family, children in named:
+            if not isinstance(family, str) or not isinstance(children, list):
+                raise TypeError
+        if len(people) != 2 or not all(isinstance(group, dict) for group in people):
+            raise TypeError
+        for group in people:
+            for before in group.values():
+                _names(before)
+    return tuple(memberships)
+
+
 def known_deaths(tree: str) -> KnownDeaths:
     """Return which deaths and births count.
 
@@ -334,16 +350,8 @@ def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
             unproven_families=_names(unproven["families"]),
             unproven_children=_pairs(unproven["children"]),
             unproven_parents=_pairs(unproven["parents"]),
-            memberships=tuple(
-                (
-                    _names(families),
-                    {child: _names(before) for child, before in children.items()},
-                )
-                for families, children in (
-                    *unproven["memberships"],
-                    *entry["memberships"],
-                )
-            ),
+            memberships=_groups(unproven["memberships"]),
+            own_memberships=_groups(entry["memberships"]),
             as_of=as_of,
             current=current,
             confirmed=_confirmed_people(document),

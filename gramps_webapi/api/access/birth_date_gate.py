@@ -27,11 +27,14 @@ from gramps.gen.lib.date import Date, DateError
 from .birth_dates import (
     AGE_ATTRIBUTES,
     BIRTH_TYPES,
+    children_of,
     counts_as_parent,
     has_day,
     is_birth_type,
     is_couple,
     is_living,
+    lost_after_merge,
+    merged_without_proof,
     only_spouse,
     primary_events,
     shorten,
@@ -75,13 +78,10 @@ class BirthDateReader:
     unproven_families: frozenset[str] = frozenset()
     unproven_children: frozenset[tuple[str, str]] = frozenset()
     unproven_parents: frozenset[tuple[str, str]] = frozenset()
-    # For each unproven change: the families that it named, and the children who came into
-    # one of them, with the families that each had before. The children are closed in that
-    # family. If it is gone, somebody merged it, and they are closed in all but the ones
-    # from before.
-    memberships: tuple[tuple[frozenset[str], Mapping[str, frozenset[str]]], ...] = (
-        field(default=(), hash=False)
-    )
+    # Each unproven change for `merged_without_proof`, those of everybody and those that
+    # only this reader can't count.
+    memberships: tuple[Any, ...] = field(default=(), hash=False)
+    own_memberships: tuple[Any, ...] = field(default=(), hash=False)
     as_of: float = 0.0
     # whether the tree has not changed since `as_of`
     current: bool = False
@@ -105,13 +105,11 @@ class BirthDateReader:
                     map("/".join, self.unproven_children),
                     map("/".join, self.unproven_parents),
                     [
-                        json.dumps(
-                            [
-                                sorted(families),
-                                sorted((c, sorted(b)) for c, b in children.items()),
-                            ]
+                        json.dumps([whose, group], sort_keys=True)
+                        for whose, groups in enumerate(
+                            (self.memberships, self.own_memberships)
                         )
-                        for families, children in self.memberships
+                        for group in groups
                     ],
                 ),
             )
@@ -637,23 +635,30 @@ class BirthDateGate:
         person = self._raw(PERSON, reader.person)
         if person is None:
             return
-        # A merge gives a blocked record another handle. Then nobody can tell which link
+        groups = (*reader.memberships, *reader.own_memberships)
+
+        def read_family(handle: str) -> Any:
+            return self._raw(FAMILY, handle)
+
+        def exists(handle: str) -> bool:
+            return self._raw(PERSON, handle) is not None
+
+        def merged_away(handle: str, parent: str, child: str | None = None) -> bool:
+            return merged_without_proof(
+                groups, handle, parent, child, read_family, exists
+            )
+
+        if lost_after_merge(reader.own_memberships, reader.person, read_family, exists):
+            return
+        # Somebody merged a blocked child into another one. Then nobody can tell which link
         # it was, so more is blocked rather than less.
-        merged = set()
-        for family_handle in reader.families:
-            if self._raw(FAMILY, family_handle) is None:
-                return
-        for family_handle, child in reader.children:
-            family = self._raw(FAMILY, family_handle)
-            if family is None:
-                return
-            if child not in {
-                ref.get("ref") for ref in family.get("child_ref_list") or ()
-            }:
-                merged.add(family_handle)
-        for family_handle, _ in reader.parents:
-            if self._raw(FAMILY, family_handle) is None:
-                return
+        merged = {
+            handle
+            for handle, child in reader.children
+            if (record := read_family(handle))
+            and child not in children_of(record)
+            and not exists(child)
+        }
         newcomers = reader.parents | reader.unproven_parents
         for family_handle in person.get("family_list") or ():
             if (
@@ -683,6 +688,8 @@ class BirthDateGate:
             if (
                 spouse in reader.confirmed
                 and spouse not in new
+                and not merged_away(family_handle, reader.person)
+                and not merged_away(family_handle, spouse)
                 and is_couple(family, lambda handle: self._raw(EVENT, handle))
                 and self._only_spouse(reader.person) == spouse
                 and self._only_spouse(spouse) == reader.person
@@ -699,13 +706,7 @@ class BirthDateGate:
                     handle,
                 ) in reader.children | reader.unproven_children:
                     continue
-                if any(
-                    family_handle in families
-                    or family_handle not in children[handle]
-                    and all(self._raw(FAMILY, other) is None for other in families)
-                    for families, children in reader.memberships
-                    if handle in children
-                ):
+                if merged_away(family_handle, reader.person, handle):
                     continue
                 child = self._raw(PERSON, handle)
                 # all three records have to agree about the link

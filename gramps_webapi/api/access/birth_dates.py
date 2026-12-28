@@ -366,6 +366,76 @@ def only_spouse(
     return None if spouse.startswith("\0") else spouse
 
 
+def merged_without_proof(
+    groups: Iterable[Any],
+    family: str,
+    parent: str,
+    child: str | None,
+    read_family: Callable[[str], RawDict | None],
+    exists: Callable[[str], bool],
+) -> bool:
+    """Whether a link in this family may be an unproven one that somebody's merge moved there.
+
+    A group is one change without proof: the families that it named, each with the children
+    who came into it, then the children and the parents whom it made, each with the
+    families that they had before. Two attempts at one change can name two families, and
+    only one of them came to be.
+
+    If none of the families is left, the links live on in another one. So these people
+    count only in the families from before. If the family is there and one of its new
+    children is no longer anybody, that child was merged into another person, and nobody
+    can tell who it is now.
+    """
+    for named, children, parents in groups:
+        here = any(handle == family for handle, _ in named)
+        if not here and child not in children and parent not in parents:
+            continue
+        standing = [
+            (handle, kids, record)
+            for handle, kids in named
+            if (record := read_family(handle)) is not None
+        ]
+        if standing:
+            missing = [
+                [kid for kid in kids if kid not in children_of(record)]
+                for _, kids, record in standing
+            ]
+            if here and all(missing) and not all(map(exists, sum(missing, []))):
+                return True
+        elif (child in children and family not in children[child]) or (
+            parent in parents and family not in parents[parent]
+        ):
+            return True
+    return False
+
+
+def lost_after_merge(
+    groups: Iterable[Any],
+    reader: str,
+    read_family: Callable[[str], RawDict | None],
+    exists: Callable[[str], bool],
+) -> bool:
+    """Whether nobody can tell what became of a reader's own changes without proof.
+
+    The family is gone, and so is one of the people in it. That person may be anybody now.
+    A change that only gave the reader parents of their own can't make them a parent.
+    """
+    return any(
+        all(read_family(handle) is None for handle, _ in named)
+        and not all(map(exists, [*children, *(() if reader in children else parents)]))
+        for named, children, parents in groups
+    )
+
+
+def children_of(family: RawDict) -> set[Any]:
+    """The handles of a family's children."""
+    return {
+        ref.get("ref")
+        for ref in family.get("child_ref_list") or ()
+        if isinstance(ref, dict)
+    }
+
+
 def is_living(
     person: RawDict,
     read_event: Callable[[str], RawDict | None],

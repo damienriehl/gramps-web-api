@@ -628,29 +628,59 @@ def test_a_child_without_proof_stays_closed_after_a_merge(site):
     """The family in which nobody vouched for the child is gone. The link lives on."""
     seen = ("e-child", "e-twins", "e-mother")
     whole = {"e-child": DAY, "e-twins": DAY, "e-mother": DAY}
-    for memberships, closed in (
-        ([[["f-gone"], {"p-child": [], "p-new": []}]], {"e-child": 0}),
+    none = {"e-child": 0, "e-twins": 0}
+
+    def group(*named, parents=None, **before):
+        children = {child: before.get(child, []) for _, kids in named for child in kids}
+        return [[list(pair) for pair in named], children, parents or {}]
+
+    gone = ("f-gone", ["p-child", "p-cousin"])
+    cases = [
+        (group(gone), {"e-child": 0}),
         # This family was theirs before, so the change is about another one.
-        ([[["f-gone"], {"p-child": ["f-home"]}]], {}),
-        ([[["f-gone"], {"p-child": ["f-other"]}]], {"e-child": 0}),
-        # In the family itself they are closed, and nobody else is.
-        ([[["f-home"], {"p-child": []}]], {"e-child": 0}),
+        (group(gone, **{"p-child": ["f-home"]}), {}),
+        (group(gone, **{"p-child": ["f-other"]}), {"e-child": 0}),
         # somebody else's child
-        ([[["f-gone"], {"p-new": []}]], {}),
-        # one change that named two families: one of them never came to be
-        ([[["f-gone", "f-couple"], {"p-child": []}]], {}),
-        ([[["f-gone", "f-gone-too"], {"p-child": []}]], {"e-child": 0}),
-    ):
-        site.list_readers(unproven={"memberships": memberships})
-        assert days(site, "mother", *seen) == {**whole, **closed}, memberships
-        # the same for one reader alone
-        site.list_readers(mother={"memberships": memberships})
-        assert days(site, "mother", *seen) == {**whole, **closed}, memberships
+        (group(("f-gone", ["p-cousin"])), {}),
+        # One change that named two families: one of them never came to be.
+        (group(("f-gone", ["p-child"]), ("f-couple", [])), {}),
+        (group(("f-gone", ["p-child"]), ("f-gone-too", ["p-child"])), {"e-child": 0}),
+        # The new child of a family that is still there is nobody any more.
+        (group(("f-home", ["p-new"])), none),
+        (group(("f-home", ["p-new"]), ("f-home", ["p-child"])), {}),
+        # Somebody took the new child out of it. They are still themselves.
+        (group(("f-home", ["p-cousin"])), {}),
+        # The reader became a parent by such a change, and had this family before or not.
+        (group(("f-gone", []), parents={"p-mother": ["f-home"]}), {}),
+        (group(("f-gone", []), parents={"p-mother": []}), none),
+        (group(("f-gone", []), parents={"p-father": []}), {}),
+    ]
+    _next_list(site)
+    for memberships, closed in cases:
+        for part in (
+            {"unproven": {"memberships": [memberships]}},
+            {"mother": {"memberships": [memberships]}},
+        ):
+            site.list_readers(**part)
+            assert days(site, "mother", *seen) == {**whole, **closed}, part
+    # A change that this reader made, and nobody knows what became of its people. Then
+    # nothing is sure for this reader, and it says nothing about anybody else's.
+    lost = group(("f-gone", ["p-new"]))
+    site.list_readers(mother={"memberships": [lost]})
+    assert days(site, "mother", *seen) == {**whole, **none}
+    site.list_readers(unproven={"memberships": [lost]})
+    assert days(site, "mother", *seen) == whole
+    # It gave the reader a father, who is nobody any more. That made the reader no parent.
+    own_father = [[["f-gone", ["p-mother"]]], {"p-mother": []}, {"p-new": []}]
+    site.list_readers(mother={"memberships": [own_father]})
+    assert days(site, "mother", *seen) == whole
     for broken in (
         None,
         [["f"]],
         [[["f"], ["c"]]],
-        [[["f"], {"c": "x"}]],
+        [[[["f", "c"]], {}, {}]],
+        [[[["f", ["c"]]], {"c": "x"}, {}]],
+        [[[["f", ["c"]]], {"c": []}]],
         {"f": ["c"]},
         "xy",
         [3],
@@ -707,7 +737,9 @@ def test_an_undo_removes_the_family_that_held_two_siblings(site):
     done = site.post("owner", "/api/transactions/?message=ft-apply-1", json=items)
     assert done.status_code == 200, done.get_data(as_text=True)
     assert raw("person", "p-child")["parent_family_list"] == ["f-home", "f-both"]
-    pair = [[["f-both"], {"p-child": ["f-home"], "p-new": []}]]
+    pair = [
+        [[["f-both", ["p-child", "p-new"]]], {"p-child": ["f-home"], "p-new": []}, {}]
+    ]
     unproven = {"families": ["f-both"], "memberships": pair}
     _next_list(site, unproven=unproven)
     assert days(site, "mother", "e-child", "e-twins") == {
@@ -850,7 +882,6 @@ def test_husbands_and_wives_with_confirmed_identities(site):
     for blocked in (
         {"mother": {"parents": {"f-home": ["p-gone"]}}},
         {"unproven": {"parents": {"f-home": ["p-gone"]}}},
-        {"mother": {"parents": {"f-gone": ["p-father"]}}},
     ):
         write(**blocked)
         assert days(site, "mother", "e-child", "e-father", "e-mother") == {
@@ -1444,11 +1475,9 @@ def test_reader_keys_differ():
             BirthDateReader("u", "p", unproven_children=frozenset({("f", "c")})),
             BirthDateReader("u", "p", parents=frozenset({("f", "c")})),
             BirthDateReader("u", "p", unproven_parents=frozenset({("f", "c")})),
+            BirthDateReader("u", "p", memberships=([[["f", ["c"]]], {"c": []}, {}],)),
             BirthDateReader(
-                "u", "p", memberships=((frozenset({"f"}), {"c": frozenset()}),)
-            ),
-            BirthDateReader(
-                "u", "p", memberships=((frozenset({"f"}), {"c": frozenset("g")}),)
+                "u", "p", own_memberships=([[["f", ["c"]]], {"c": []}, {}],)
             ),
         )
     }
@@ -1608,7 +1637,7 @@ def test_nobody_borrows_a_birth_to_read_its_day(site):
 
 def test_a_merge_does_not_free_a_blocked_link(site):
     _add_child(site, "f-home", "p-cousin", "owner")
-    time.sleep(0.05)
+    time.sleep(1.05)
     # the parent added "p-new", whom an admin then merged into the cousin
     site.list_readers(mother={"children": {"f-home": ["p-new"]}})
     assert days(site, "mother", "e-cousin", "e-child", "e-mother") == {
@@ -1616,10 +1645,11 @@ def test_a_merge_does_not_free_a_blocked_link(site):
         "e-child": 0,
         "e-mother": DAY,
     }
+    # A family that is gone, or never came to be, says nothing by itself. What the change
+    # named does: see `test_a_child_without_proof_stays_closed_after_a_merge`.
     for gone in ({"families": ["f-gone"]}, {"children": {"f-gone": ["p-new"]}}):
         site.list_readers(mother=gone)
-        assert day_of(site, "mother", "e-child") == 0
-        assert day_of(site, "mother", "e-mother") == DAY
+        assert day_of(site, "mother", "e-child") == DAY
 
 
 def test_ages_on_the_person_and_in_the_search(site):
