@@ -249,6 +249,19 @@ def spouses_see_days() -> bool:
     return document is not None and document.get("spouses") is True
 
 
+def _confirmed_people(document: dict[str, Any]) -> frozenset[str]:
+    """Name the people whom somebody confirmed, if that opens a day to their spouses."""
+    if document.get("spouses") is not True:
+        return frozenset()
+    return frozenset(
+        person
+        for entry in document["readers"].values()
+        if isinstance(entry, dict)
+        and isinstance(person := entry.get("person"), str)
+        and person
+    )
+
+
 def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
     """Return the account as a confirmed relative, if somebody confirmed who it is."""
     if not user_id:
@@ -284,7 +297,7 @@ def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
             # a clock that runs ahead must not vouch for the future
             as_of=min(written, time.time()),
             current=changed is not None and changed < min(written, time.time()),
-            spouses=document.get("spouses") is True,
+            confirmed=_confirmed_people(document),
         )
     except TypeError:
         return None

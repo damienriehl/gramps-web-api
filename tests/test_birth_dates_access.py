@@ -361,37 +361,88 @@ def test_only_parents_by_birth_or_adoption(site):
         }, kind
 
 
-def test_spouses_only_with_the_switch(site):
+def test_husbands_and_wives_with_confirmed_identities(site):
     from gramps.gen.lib import FamilyRelType
 
     flag = "living_birth_dates_spouses"
+    # "claims" becomes the father, "self" is the wife in the other couple
+    with site.app.app_context():
+        modify_user(name="claims", person_handle="p-father")
+    father = {"person": "p-father", "families": [], "children": {}}
+
+    def write(spouses=True, both=True, **blocked):
+        time.sleep(0.05)
+        site.list_readers(spouses=spouses, **blocked)
+        if both:
+            with open(site.readers_path, encoding="utf-8") as file:
+                document = json.load(file)
+            document["readers"][site.user_ids["claims"]] = father
+            with open(site.readers_path, "w", encoding="utf-8") as file:
+                json.dump(document, file)
+
     for spouses in (None, False, "yes", 1):
-        site.list_readers(spouses=spouses)
+        write(spouses)
         assert day_of(site, "mother", "e-father") == 0
         assert flag not in site.get("mother", "/api/metadata/").get_json()
-    site.list_readers(spouses=True)
+    # one confirmed identity is not enough, for either side
+    write(both=False)
+    assert days(site, "mother", "e-father", "e-child") == {
+        "e-father": 0,
+        "e-child": DAY,
+    }
+    assert days(site, "claims", "e-father", "e-mother") == {
+        "e-father": 0,
+        "e-mother": 0,
+    }
+    # the husband of the confirmed "self" has no confirmed account either
+    assert day_of(site, "self", "e-cousin") == 0
+    write()
     assert days(site, "mother", "e-father", "e-child", "e-cousin") == {
         "e-father": DAY,
         "e-child": DAY,
         "e-cousin": 0,
     }
-    # the other couple, and nobody whom nobody confirmed
-    assert day_of(site, "self", "e-cousin") == DAY
-    assert days(site, "claims", "e-cousin", "e-child") == {"e-cousin": 0, "e-child": 0}
-    assert site.get("mother", "/api/metadata/").get_json()[flag] is True
-    # a marriage that the account added itself
-    site.list_readers(spouses=True, mother={"families": ["f-home"]})
-    assert day_of(site, "mother", "e-father") == 0
-    with site.database() as db, DbTxn("apart", db) as trans:
-        family = db.get_family_from_handle("f-home")
-        family.set_relationship(FamilyRelType(FamilyRelType.UNMARRIED))
-        db.commit_family(family, trans)
-    time.sleep(0.05)
-    site.list_readers(spouses=True)
-    assert days(site, "mother", "e-father", "e-child") == {
-        "e-father": 0,
-        "e-child": DAY,
+    assert days(site, "claims", "e-mother", "e-father") == {
+        "e-mother": DAY,
+        "e-father": DAY,
     }
+    assert site.get("mother", "/api/metadata/").get_json()[flag] is True
+    # a marriage that one account added itself opens nothing to that account
+    write(mother={"families": ["f-home"]})
+    assert day_of(site, "mother", "e-father") == 0
+    assert day_of(site, "claims", "e-mother") == DAY
+
+    def change(action):
+        with site.database() as db, DbTxn("change", db) as trans:
+            family = db.get_family_from_handle("f-home")
+            action(db, family, trans)
+            db.commit_family(family, trans)
+        write()
+
+    def divorce(db, family, trans):
+        event = Event()
+        event.set_handle("e-divorce")
+        event.set_type(EventType.DIVORCE)
+        db.add_event(event, trans)
+        ref = EventRef()
+        ref.set_reference_handle("e-divorce")
+        family.add_event_ref(ref)
+
+    change(divorce)
+    ended = {"e-father": 0, "e-child": DAY}
+    assert days(site, "mother", "e-father", "e-child") == ended
+    change(
+        lambda db, family, trans: family.set_event_ref_list(
+            family.get_event_ref_list()[:-1]
+        )
+    )
+    assert day_of(site, "mother", "e-father") == DAY
+    change(
+        lambda db, family, trans: family.set_relationship(
+            FamilyRelType(FamilyRelType.UNMARRIED)
+        )
+    )
+    assert days(site, "mother", "e-father", "e-child") == ended
 
 
 def test_a_shared_event_with_one_living_person_is_short(site):

@@ -44,6 +44,11 @@ PERSON, FAMILY, EVENT = (
 )
 
 
+def _digest(*names: frozenset[str]) -> str:
+    text = json.dumps([sorted(group) for group in names])
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 @dataclass(frozen=True)
 class BirthDateReader:
     """A relative whose identity somebody else confirmed.
@@ -60,8 +65,9 @@ class BirthDateReader:
     as_of: float = 0.0
     # whether the tree has not changed since `as_of`
     current: bool = False
-    # whether husbands and wives see each other's day, too
-    spouses: bool = False
+    # Everybody whose identity is confirmed, if husbands and wives see each other's day.
+    # Both of them have to be on it.
+    confirmed: frozenset[str] = frozenset()
 
     def cache_key(self) -> str:
         """Everything about the reader that decides an answer from a given tree."""
@@ -70,7 +76,8 @@ class BirthDateReader:
             (
                 self.user_id,
                 self.person,
-                f"{int(self.current)}{'s' if self.spouses else ''}",
+                str(int(self.current)),
+                _digest(self.confirmed) if self.confirmed else "",
                 ",".join(blocked),
             )
         )
@@ -89,8 +96,7 @@ class KnownDeaths:
 
     def cache_key(self) -> str:
         """Tell one state of the two lists from another."""
-        text = json.dumps([sorted(self.events), sorted(self.people)])
-        return hashlib.sha256(text.encode()).hexdigest()[:16]
+        return _digest(self.events, self.people)
 
 
 # handles of a reader's own people, and of the events whose subjects they are
@@ -503,11 +509,11 @@ class BirthDateGate:
             if not self._settled(reader, family_handle):
                 continue
             mother = family.get("mother_handle") == reader.person
-            if reader.spouses and is_couple(
+            spouse = family.get("father_handle" if mother else "mother_handle")
+            if spouse in reader.confirmed and is_couple(
                 family, lambda handle: self._raw(EVENT, handle)
             ):
-                spouse = family.get("father_handle" if mother else "mother_handle")
-                other = self._raw(PERSON, spouse) if spouse else None
+                other = self._raw(PERSON, spouse)
                 if other and family_handle in (other.get("family_list") or ()):
                     yield spouse
             for ref in family.get("child_ref_list") or ():
