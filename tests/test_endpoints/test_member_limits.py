@@ -75,9 +75,12 @@ def site(tmp_path_factory):
         )
         tokens[name] = answer.json["access_token"]
 
+    auth_headers = {
+        name: {"Authorization": f"Bearer {token}"} for name, token in tokens.items()
+    }
+
     def call(path, name="member", method="GET", **kwargs):
-        headers = {"Authorization": f"Bearer {tokens[name]}"}
-        headers.update(kwargs.pop("headers", {}))
+        headers = {**auth_headers[name], **kwargs.pop("headers", {})}
         return call.app.test_client().open(
             f"/api{path}",
             method=method,
@@ -86,6 +89,7 @@ def site(tmp_path_factory):
         )
 
     call.app, call.start, call.ids, call.tokens = app, start, ids, tokens
+    call.headers = auth_headers
     call.handles, call.path = handles, root / "member_reading.sqlite3"
     call.search_handles = search_handles
     yield call
@@ -539,7 +543,7 @@ def search_key(site, name="member"):
 
 @pytest.fixture
 def companion(site):
-    return {"X-Companion-Authorization": f"Bearer {site.tokens['owner']}"}
+    return {"X-Companion-Authorization": site.headers["owner"]["Authorization"]}
 
 
 def daily(site, kind):
