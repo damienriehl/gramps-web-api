@@ -11,7 +11,7 @@ birth year says otherwise.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 RawDict = dict[str, Any]
@@ -19,6 +19,13 @@ RawDict = dict[str, Any]
 # Gramps' numbers
 BIRTH, DEATH, BAPTISM, BLESSING, CHRISTENING, STILLBIRTH = 12, 13, 15, 18, 22, 45
 PRIMARY_ROLE = 1
+DIVORCE, DIVORCE_FILING, ANNULMENT = 7, 8, 9
+# A child's tie to a parent: by birth, by adoption
+PARENT_TYPES, PARENT_WORDS = frozenset({1, 2}), frozenset(
+    {"birth", "adopted", "adoptive"}
+)
+# A family's kind: married, civil union
+COUPLE_TYPES, COUPLE_WORDS = frozenset({0, 2}), frozenset({"married", "civil union"})
 RANGE, SPAN, TEXT_ONLY = 4, 5, 6
 AGE_ATTRIBUTES = {10: "Age", 11: "Father's Age", 12: "Mother's Age"}
 
@@ -208,24 +215,79 @@ def firm_birth_year(date: Any) -> int | None:
     return None
 
 
+def counts_as_parent(child_ref: Any, *, mother: bool) -> bool:
+    """Whether a family's link makes this mother or father a parent, by birth or adoption.
+
+    A step-parent, a foster parent and a link that says nothing do not count.
+    """
+    kind = (
+        child_ref.get("mrel" if mother else "frel")
+        if isinstance(child_ref, dict)
+        else None
+    )
+    number = _type_number(kind)
+    if number is not None:
+        return number in PARENT_TYPES
+    label = kind.get("string") if isinstance(kind, dict) else kind
+    return isinstance(label, str) and label.strip().casefold() in PARENT_WORDS
+
+
+def is_couple(family: RawDict, read_event: Callable[[str], RawDict | None]) -> bool:
+    """Whether a family stands for two people who are married now, as far as it says."""
+    kind = family.get("type")
+    number = _type_number(kind)
+    label = kind.get("string") if isinstance(kind, dict) else kind
+    if number not in COUPLE_TYPES and not (
+        number is None
+        and isinstance(label, str)
+        and label.strip().casefold() in COUPLE_WORDS
+    ):
+        return False
+    for ref in family.get("event_ref_list") or ():
+        event = (
+            read_event(ref["ref"]) if isinstance(ref, dict) and ref.get("ref") else None
+        )
+        if event is None:
+            return False
+        ended = event.get("type")
+        words = ended.get("string") if isinstance(ended, dict) else ended
+        if _type_number(ended) in (DIVORCE, DIVORCE_FILING, ANNULMENT) or (
+            isinstance(words, str)
+            and re.search(r"divorc|annul|separat", words, re.IGNORECASE)
+        ):
+            return False
+    return True
+
+
 def is_living(
     person: RawDict,
     read_event: Callable[[str], RawDict | None],
     year: int,
     living_years: int | None,
+    *,
+    approved: Collection[str] = (),
+    confirmed: Collection[str] = (),
 ) -> bool:
     """Whether the person has to be treated as living in this year.
 
     A recorded death ends it, and so does a birth more than `living_years` ago. Without
     that number only a death does. A burial alone does not.
+
+    A death that is still private may be the word of one relative alone, so it does not
+    count. It does if somebody else has confirmed that event (`confirmed`, handles of
+    events), or if the owner's list names the person (`approved`, Gramps IDs).
     """
     primary = primary_events(person)
     events = {handle: read_event(handle) for handle in primary}
     died = _designated(person, "death_ref_index")
     if died and died not in events:
         events[died] = read_event(died)
+    on_list = bool(person.get("gramps_id")) and person["gramps_id"] in approved
     if any(
-        event and _type_number(event.get("type")) == DEATH for event in events.values()
+        event
+        and _type_number(event.get("type")) == DEATH
+        and (event.get("private") is False or on_list or handle in confirmed)
+        for handle, event in events.items()
     ):
         return False
     born = _designated(person, "birth_ref_index")

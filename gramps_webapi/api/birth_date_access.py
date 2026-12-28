@@ -30,7 +30,13 @@ from ..auth import get_person_link, get_token_user
 from ..auth.const import PERM_EDIT_OBJ, PERM_VIEW_PRIVATE, PERMISSIONS
 from ..single_tree import get_single_tree_id
 from .access import AccessPolicy
-from .access.birth_date_gate import BirthDateReader, NotLiving, OwnPeople, current_year
+from .access.birth_date_gate import (
+    BirthDateReader,
+    KnownDeaths,
+    NotLiving,
+    OwnPeople,
+    current_year,
+)
 
 READERS_MAX_AGE = 300  # seconds
 READERS_VERSION = 1
@@ -102,6 +108,7 @@ def make_policy(
         full_birth_dates=False,
         living_years=living_years(),
         birth_types=birth_types(),
+        deaths=known_deaths(),
         # an unconfirmed visitor is nobody's parent
         reader=reader if view_private else None,
     )
@@ -221,6 +228,27 @@ def _read_readers() -> dict[str, Any] | None:
     return document
 
 
+def known_deaths() -> KnownDeaths:
+    """Return the private deaths that count. Without a fresh list, none does."""
+    document = _read_readers()
+    found = document.get("deaths") if document else None
+    if not isinstance(found, dict):
+        return KnownDeaths()
+    lists = [found.get("events"), found.get("people")]
+    if not all(
+        isinstance(names, list) and all(isinstance(name, str) for name in names)
+        for names in lists
+    ):
+        return KnownDeaths()
+    return KnownDeaths(*map(frozenset, lists))
+
+
+def spouses_see_days() -> bool:
+    """Whether the companion's list opens a confirmed person's day to the spouse."""
+    document = _read_readers()
+    return document is not None and document.get("spouses") is True
+
+
 def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
     """Return the account as a confirmed relative, if somebody confirmed who it is."""
     if not user_id:
@@ -256,6 +284,7 @@ def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
             # a clock that runs ahead must not vouch for the future
             as_of=min(written, time.time()),
             current=changed is not None and changed < min(written, time.time()),
+            spouses=document.get("spouses") is True,
         )
     except TypeError:
         return None
@@ -287,11 +316,14 @@ class StoredNotLiving:
     def __init__(self, tree: str, policy: AccessPolicy) -> None:
         """Remember which state of the tree is about to be read."""
         self._tree = tree
-        self._rule = f"{policy.living_years}:{current_year()}:{policy.birth_types}"
+        self._rule = (
+            f"{policy.living_years}:{current_year()}:{policy.birth_types}"
+            f":{policy.deaths.cache_key()}"
+        )
         self._changed = _last_change(tree)
 
     def _key(self) -> str:
-        return f"not-living-1:{self._tree}:{self._changed}:{self._rule}"
+        return f"not-living-2:{self._tree}:{self._changed}:{self._rule}"
 
     def get(self) -> NotLiving | None:
         """Return the list, if this state of the tree has one."""

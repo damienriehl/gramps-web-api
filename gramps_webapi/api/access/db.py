@@ -169,6 +169,7 @@ class RestrictedDb(DbReadBase):
                 db,
                 living_years=policy.living_years,
                 extra_types=policy.birth_types,
+                deaths=policy.deaths,
                 reader=policy.reader,
                 shared=not_living,
             )

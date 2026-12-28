@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import Collection
 
 from ...auth.const import PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
-from .birth_date_gate import BirthDateReader, current_year
+from .birth_date_gate import BirthDateReader, KnownDeaths, current_year
 from .sanitize import RawData
 
 
@@ -52,6 +52,8 @@ class AccessPolicy:
     living_years: int | None = None
     # names of more event types that count as a birth
     birth_types: tuple[str, ...] = ()
+    # private deaths that somebody besides their author vouches for
+    deaths: KnownDeaths = KnownDeaths()
     # who reads, if somebody has confirmed that. Only for policies with shortened dates.
     reader: BirthDateReader | None = None
 
@@ -103,6 +105,9 @@ class AccessPolicy:
         if self.full_birth_dates:
             return f"{key}:full"
         # the living rule moves on with each year
-        rule = f"{self.living_years}:{current_year()}:{','.join(self.birth_types)}"
+        rule = (
+            f"{self.living_years}:{current_year()}:{','.join(self.birth_types)}"
+            f":{self.deaths.cache_key()}"
+        )
         reader = self.reader.cache_key() if self.reader and with_reader else ""
         return f"{key}:month-1:{rule}:{reader}"

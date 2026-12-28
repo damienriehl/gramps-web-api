@@ -46,7 +46,7 @@ from ...dbmanager import WebDbManager
 from ..access import RestrictedDb
 from ..auth import can_export, has_permissions, require_permissions
 from ..backup_store import backups_enabled
-from ..birth_date_access import shortening_is_on
+from ..birth_date_access import shortening_is_on, spouses_see_days
 from ..blueprint import api_blueprint
 from ..deprecations import check_deprecations
 from ..search import get_search_indexer
@@ -363,6 +363,8 @@ class MetadataResource(ProtectedResource, GrampsJSONEncoder):
         }
         if shortening_is_on():
             result["living_birth_dates_month"] = isinstance(db_handle, RestrictedDb)
+            if spouses_see_days():
+                result["living_birth_dates_spouses"] = True
         if args["surnames"]:
             result["surnames"] = db_handle.get_surname_list()
         data = db_handle.get_summary()

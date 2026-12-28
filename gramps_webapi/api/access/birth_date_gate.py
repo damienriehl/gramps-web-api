@@ -11,7 +11,9 @@ is shortened.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import hashlib
+import json
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -24,8 +26,10 @@ from gramps.gen.lib.date import Date, DateError
 from .birth_dates import (
     AGE_ATTRIBUTES,
     BIRTH_TYPES,
+    counts_as_parent,
     has_day,
     is_birth_type,
+    is_couple,
     is_living,
     primary_events,
     shorten,
@@ -56,13 +60,37 @@ class BirthDateReader:
     as_of: float = 0.0
     # whether the tree has not changed since `as_of`
     current: bool = False
+    # whether husbands and wives see each other's day, too
+    spouses: bool = False
 
     def cache_key(self) -> str:
         """Everything about the reader that decides an answer from a given tree."""
         blocked = [*sorted(self.families), *sorted("/".join(c) for c in self.children)]
         return ":".join(
-            (self.user_id, self.person, str(int(self.current)), ",".join(blocked))
+            (
+                self.user_id,
+                self.person,
+                f"{int(self.current)}{'s' if self.spouses else ''}",
+                ",".join(blocked),
+            )
         )
+
+
+@dataclass(frozen=True)
+class KnownDeaths:
+    """Deaths that count although their records are private.
+
+    `events` were confirmed by a second person or an admin. `people` are the Gramps IDs on
+    the owner's list. Any other private death may be the word of one relative alone.
+    """
+
+    events: frozenset[str] = frozenset()
+    people: frozenset[str] = frozenset()
+
+    def cache_key(self) -> str:
+        """Tell one state of the two lists from another."""
+        text = json.dumps([sorted(self.events), sorted(self.people)])
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 # handles of a reader's own people, and of the events whose subjects they are
@@ -257,6 +285,7 @@ class BirthDateGate:
         *,
         living_years: int | None,
         extra_types: tuple[str, ...] = (),
+        deaths: KnownDeaths = KnownDeaths(),
         reader: BirthDateReader | None = None,
         shared: SharedList | None = None,
     ) -> None:
@@ -264,6 +293,7 @@ class BirthDateGate:
         self._db = db
         self._living_years = living_years
         self._extra_types = extra_types
+        self._deaths = deaths
         self._reader = reader
         self._shared = shared
         self._year = current_year()
@@ -372,11 +402,16 @@ class BirthDateGate:
     def _not_living(self, person: Any) -> bool:
         if person is None:
             return False
-        return not is_living(
+        return not self._living(person, lambda handle: self._raw(EVENT, handle))
+
+    def _living(self, person: Any, read_event: Callable[[str], Any]) -> bool:
+        return is_living(
             person,
-            lambda handle: self._raw(EVENT, handle),
+            read_event,
             self._year,
             self._living_years,
+            approved=self._deaths.people,
+            confirmed=self._deaths.events,
         )
 
     def _raw(self, key: int, handle: str) -> Any:
@@ -399,15 +434,15 @@ class BirthDateGate:
 
     def read_all(self) -> NotLiving:
         """Find everybody who does not count as living, and the events that are only theirs."""
-        # Only the type and the date of an event matter, so do not keep the rest.
+        # Only these parts of an event matter, so do not keep the rest.
         events = {
-            handle: {"type": data.get("type"), "date": data.get("date")}
+            handle: {key: data.get(key) for key in ("type", "date", "private")}
             for handle, data in self._db._iter_raw_data(EVENT)
         }
         people, theirs, living = set(), set(), set()
         for handle, person in self._db._iter_raw_data(PERSON):
             subjects = primary_events(person)
-            if is_living(person, events.get, self._year, self._living_years):
+            if self._living(person, events.get):
                 living.update(subjects)
             else:
                 people.add(handle)
@@ -424,7 +459,7 @@ class BirthDateGate:
                     self._own, self._own_events = known
                     return self._own
             own = (
-                {self._reader.person, *self._children(self._reader)}
+                {self._reader.person, *self._relatives(self._reader)}
                 if self._reader
                 else ()
             )
@@ -437,8 +472,8 @@ class BirthDateGate:
                 self._shared.keep_own(self._reader, (self._own, self._own_events))
         return self._own
 
-    def _children(self, reader: BirthDateReader) -> Iterable[str]:
-        """Children to whom the reader is a parent in the tree, by a link that counts."""
+    def _relatives(self, reader: BirthDateReader) -> Iterable[str]:
+        """The reader's children, and the spouse if the site says so, by links that count."""
         person = self._raw(PERSON, reader.person)
         if person is None:
             return
@@ -467,9 +502,19 @@ class BirthDateGate:
                 continue
             if not self._settled(reader, family_handle):
                 continue
+            mother = family.get("mother_handle") == reader.person
+            if reader.spouses and is_couple(
+                family, lambda handle: self._raw(EVENT, handle)
+            ):
+                spouse = family.get("father_handle" if mother else "mother_handle")
+                other = self._raw(PERSON, spouse) if spouse else None
+                if other and family_handle in (other.get("family_list") or ()):
+                    yield spouse
             for ref in family.get("child_ref_list") or ():
                 handle = ref.get("ref") if isinstance(ref, dict) else None
-                if not handle or (family_handle, handle) in reader.children:
+                if not handle or not counts_as_parent(ref, mother=mother):
+                    continue
+                if (family_handle, handle) in reader.children:
                     continue
                 child = self._raw(PERSON, handle)
                 # all three records have to agree about the link

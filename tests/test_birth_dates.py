@@ -60,10 +60,13 @@ def test_unreadable_dates_are_empty():
 def living_case(case):
     events = {}
     refs = []
-    for number, (kind, name, role, ago, modifier) in enumerate(case["events"]):
+    for number, (kind, name, role, ago, modifier, *private) in enumerate(
+        case["events"]
+    ):
         year = 0 if ago is None else YEAR - ago
         events[f"E{number}"] = {
             "type": {"value": kind, "string": name},
+            "private": bool(private and private[0]),
             "date": {
                 "calendar": 0,
                 "modifier": modifier,
@@ -72,6 +75,7 @@ def living_case(case):
         }
         refs.append({"ref": f"E{number}", "role": {"value": role, "string": ""}})
     person = {
+        "gramps_id": "I0001",
         "event_ref_list": refs,
         "birth_ref_index": case["birth"],
         "death_ref_index": case["death"],
@@ -84,10 +88,18 @@ def living_case(case):
 )
 def test_living_rule(case):
     person, events = living_case(case)
-    assert birth_dates.is_living(person, events.get, YEAR, 100) is case["living"]
+    known = {key: frozenset(case.get(key, ())) for key in ("approved", "confirmed")}
+    assert (
+        birth_dates.is_living(person, events.get, YEAR, 100, **known) is case["living"]
+    )
     # Without the number, only a recorded death ends the protection.
-    dead = any(e[0] == 13 and e[2] == 1 for e in case["events"])
-    assert birth_dates.is_living(person, events.get, YEAR, None) is not dead
+    dead = not case["living"] and any(
+        e[0] == 13
+        and e[2] == 1
+        and (not e[5:] or known["approved"] | known["confirmed"])
+        for e in case["events"]
+    )
+    assert birth_dates.is_living(person, events.get, YEAR, None, **known) is not dead
 
 
 def test_unreadable_event_counts_as_living():
@@ -117,3 +129,26 @@ def test_less_exact(case, stored, new, expected):
     dates = [as_date([0, 0, 0, 0, [*value, False], ""]) for value in (stored, new)]
     assert birth_dates.is_less_exact(*dates) is expected
     assert birth_dates.is_less_exact(dates[0], None) is bool(stored[0])
+
+
+@pytest.mark.parametrize("label,number,expected", CASES["parents"])
+def test_who_counts_as_a_parent(label, number, expected):
+    ref = {"frel": {"value": number, "string": ""}, "mrel": {"value": 6, "string": ""}}
+    assert birth_dates.counts_as_parent(ref, mother=False) is expected
+    assert not birth_dates.counts_as_parent(ref, mother=True)
+    assert birth_dates.counts_as_parent({"mrel": label}, mother=True) is expected
+    assert not birth_dates.counts_as_parent({}, mother=True)
+
+
+@pytest.mark.parametrize("label,number,events,expected", CASES["couples"])
+def test_who_counts_as_a_couple(label, number, events, expected):
+    stored = {
+        str(i): {"type": {"value": kind, "string": ""}} for i, kind in enumerate(events)
+    }
+    family = {
+        "type": {"value": number, "string": ""},
+        "event_ref_list": [{"ref": handle} for handle in stored],
+    }
+    assert birth_dates.is_couple(family, stored.get) is expected
+    if events:
+        assert not birth_dates.is_couple(family, lambda _: None)

@@ -33,7 +33,7 @@
     {"case": "no date", "stored": [0, 0, 0, 0, [0, 0, 0, false], ""], "shown": [0, 0, 0, 0, [0, 0, 0, false], ""]}
   ],
   "living": {
-    "about": "Births in years before the current one, under a rule of 100 years and one year of slack. An event is [type number, name, role number, years ago or null, modifier].",
+    "about": "Births in years before the current one, under a rule of 100 years and one year of slack. An event is [type number, name, role number, years ago or null, modifier], and a sixth value true makes it private. Events are E0, E1 and so on, and the person is I0001.",
     "cases": [
       {"case": "a young person", "events": [[12, "", 1, 30, 0]], "birth": 0, "death": -1, "living": true},
       {"case": "101 years ago", "events": [[12, "", 1, 101, 0]], "birth": 0, "death": -1, "living": true},
@@ -45,11 +45,19 @@
       {"case": "a birth without a year", "events": [[12, "", 1, null, 0]], "birth": 0, "death": -1, "living": true},
       {"case": "a designated death", "events": [[12, "", 1, 30, 0], [13, "", 1, 2, 0]], "birth": 0, "death": 1, "living": false},
       {"case": "a death that Gramps does not designate", "events": [[12, "", 1, 30, 0], [13, "", 1, null, 0]], "birth": 0, "death": -1, "living": false},
+      {"case": "a private death that nobody confirmed", "events": [[12, "", 1, 30, 0], [13, "", 1, 0, 0, true]], "birth": 0, "death": 1, "living": true},
+      {"case": "a private death that somebody confirmed", "events": [[12, "", 1, 30, 0], [13, "", 1, 0, 0, true]], "birth": 0, "death": 1, "confirmed": ["E1"], "living": false},
+      {"case": "a private death beside a confirmed one of somebody else", "events": [[12, "", 1, 30, 0], [13, "", 1, 0, 0, true]], "birth": 0, "death": 1, "confirmed": ["E9"], "living": true},
+      {"case": "a private death of somebody on the owner's list", "events": [[12, "", 1, 30, 0], [13, "", 1, 0, 0, true]], "birth": 0, "death": -1, "approved": ["I0001"], "living": false},
+      {"case": "somebody on the owner's list without a death", "events": [[12, "", 1, 30, 0]], "birth": 0, "death": -1, "approved": ["I0001"], "living": true},
+      {"case": "a private death and a birth long ago", "events": [[12, "", 1, 102, 0], [13, "", 1, 40, 0, true]], "birth": 0, "death": 1, "living": false},
       {"case": "a birth that is designated as the death", "events": [[12, "", 1, 30, 0]], "birth": -1, "death": 0, "living": true},
       {"case": "a witness of a death", "events": [[12, "", 1, 30, 0], [13, "", 7, 2, 0]], "birth": 0, "death": -1, "living": true},
       {"case": "a burial only", "events": [[12, "", 1, 30, 0], [19, "", 1, 2, 0]], "birth": 0, "death": -1, "living": true}
     ]
   },
+  "parents": [["birth", 1, true], ["adopted", 2, true], ["none", 0, false], ["step", 3, false], ["sponsored", 4, false], ["foster", 5, false], ["unknown", 6, false], ["custom", 7, false]],
+  "couples": [["married", 0, [], true], ["unmarried", 1, [], false], ["civil union", 2, [], true], ["unknown", 3, [], false], ["custom", 4, [], false], ["divorced", 0, [7], false], ["annulled", 0, [9], false], ["a wedding", 0, [1], true]],
   "birth_types": [
     [12, "", true], [15, "", true], [22, "", true], [45, "", true], [18, "", true],
     [0, "Naming ceremony", true], [0, "Bris", true], [0, "Alternate Birth", true],

@@ -268,23 +268,130 @@ def test_a_role_change_changes_the_view(site):
 # living and dead
 
 
-def test_death_and_its_undo(site):
-    assert day_of(site, "member") == 0
+def _record_death(site, private, person="p-child", handle="e-new-death"):
     with site.database() as db, DbTxn("death", db) as trans:
         event = Event()
-        event.set_handle("e-new-death")
+        event.set_handle(handle)
         event.set_type(EventType.DEATH)
+        event.set_privacy(private)
         db.add_event(event, trans)
-        person = db.get_person_from_handle("p-child")
-        before = copy.deepcopy(person)
+        record = db.get_person_from_handle(person)
+        before = copy.deepcopy(record)
         ref = EventRef()
-        ref.set_reference_handle("e-new-death")
-        person.set_death_ref(ref)
-        db.commit_person(person, trans)
-    assert day_of(site, "member") == DAY
+        ref.set_reference_handle(handle)
+        record.set_death_ref(ref)
+        db.commit_person(record, trans)
+    return before
+
+
+def test_the_life_of_a_death_that_one_relative_entered(site):
+    """It opens the day only after somebody else has confirmed it, and closes with an undo."""
+    everybody = ("member", "claims", "contributor", "self", "mother", "owner")
+
+    def seen():
+        return {user: day_of(site, user) for user in everybody}
+
+    closed = dict.fromkeys(everybody, 0) | dict.fromkeys(
+        ("self", "mother", "owner"), DAY
+    )
+    assert seen() == closed
+    before = _record_death(site, private=True)
+    assert seen() == closed
+    # the whole list says the same as single lookups
+    assert site.get("member", "/api/events/?keys=handle,date").status_code == 200
+    assert seen() == closed
+    # somebody else's confirmation is not this one's
+    site.list_readers(deaths={"events": ["e-other"], "people": []})
+    assert seen() == closed
+    # confirmed, but the record has to stay private for another reason
+    site.list_readers(deaths={"events": ["e-new-death"], "people": []})
+    assert seen() == dict.fromkeys(everybody, DAY)
+    # the list is gone: nobody can tell, so the day closes, and nobody gets an error
+    site.list_readers(written_at=time.time() - 301)
+    assert seen() == closed | {"self": 0, "mother": 0}
+    # confirmed, and shown to everybody
+    site.list_readers()
+    with site.database() as db, DbTxn("confirm", db) as trans:
+        event = db.get_event_from_handle("e-new-death")
+        event.set_privacy(False)
+        db.commit_event(event, trans)
+    assert seen() == dict.fromkeys(everybody, DAY)
     with site.database() as db, DbTxn("undo", db) as trans:
         db.commit_person(before, trans)
-    assert day_of(site, "member") == 0
+        db.remove_event("e-new-death", trans)
+    time.sleep(0.05)
+    site.list_readers()
+    assert seen() == closed
+
+
+def test_old_births_and_the_owners_list_come_before_a_private_death(site):
+    _record_death(site, private=True, person="p-old", handle="e-old-death")
+    assert day_of(site, "member", "e-old") == 13
+    _record_death(site, private=True, person="p-cousin", handle="e-cousin-death")
+    assert day_of(site, "member", "e-cousin") == 0
+    gramps_id = site.get("owner", "/api/people/p-cousin").get_json()["gramps_id"]
+    site.list_readers(deaths={"events": [], "people": [gramps_id]})
+    assert day_of(site, "member", "e-cousin") == DAY
+    for broken in ("x", {"events": gramps_id}, {"events": [], "people": [3]}, []):
+        site.list_readers(deaths=broken)
+        assert day_of(site, "member", "e-cousin") == 0
+
+
+def test_only_parents_by_birth_or_adoption(site):
+    from gramps.gen.lib import ChildRefType
+
+    for kind, day in (
+        (ChildRefType.NONE, 0),
+        (ChildRefType.STEPCHILD, 0),
+        (ChildRefType.FOSTER, 0),
+        (ChildRefType.UNKNOWN, 0),
+        (ChildRefType.ADOPTED, DAY),
+        (ChildRefType.BIRTH, DAY),
+    ):
+        with site.database() as db, DbTxn("tie", db) as trans:
+            family = db.get_family_from_handle("f-home")
+            ref = family.get_child_ref_list()[0]
+            ref.set_mother_relation(kind)
+            db.commit_family(family, trans)
+        time.sleep(0.05)
+        site.list_readers()
+        assert days(site, "mother", "e-child", "e-twins") == {
+            "e-child": day,
+            "e-twins": DAY,
+        }, kind
+
+
+def test_spouses_only_with_the_switch(site):
+    from gramps.gen.lib import FamilyRelType
+
+    flag = "living_birth_dates_spouses"
+    for spouses in (None, False, "yes", 1):
+        site.list_readers(spouses=spouses)
+        assert day_of(site, "mother", "e-father") == 0
+        assert flag not in site.get("mother", "/api/metadata/").get_json()
+    site.list_readers(spouses=True)
+    assert days(site, "mother", "e-father", "e-child", "e-cousin") == {
+        "e-father": DAY,
+        "e-child": DAY,
+        "e-cousin": 0,
+    }
+    # the other couple, and nobody whom nobody confirmed
+    assert day_of(site, "self", "e-cousin") == DAY
+    assert days(site, "claims", "e-cousin", "e-child") == {"e-cousin": 0, "e-child": 0}
+    assert site.get("mother", "/api/metadata/").get_json()[flag] is True
+    # a marriage that the account added itself
+    site.list_readers(spouses=True, mother={"families": ["f-home"]})
+    assert day_of(site, "mother", "e-father") == 0
+    with site.database() as db, DbTxn("apart", db) as trans:
+        family = db.get_family_from_handle("f-home")
+        family.set_relationship(FamilyRelType(FamilyRelType.UNMARRIED))
+        db.commit_family(family, trans)
+    time.sleep(0.05)
+    site.list_readers(spouses=True)
+    assert days(site, "mother", "e-father", "e-child") == {
+        "e-father": 0,
+        "e-child": DAY,
+    }
 
 
 def test_a_shared_event_with_one_living_person_is_short(site):
@@ -570,7 +677,12 @@ def test_the_year_is_part_of_the_key(site):
 def test_the_kept_list_follows_the_tree(site):
     site.get("member", "/api/events/")
     assert len(birth_date_access._not_living_memo) <= 1
-    test_death_and_its_undo(site)
+    assert day_of(site, "member") == 0
+    before = _record_death(site, private=False)
+    assert day_of(site, "member") == DAY
+    with site.database() as db, DbTxn("undo", db) as trans:
+        db.commit_person(before, trans)
+    assert day_of(site, "member") == 0
 
 
 def test_switched_off_nothing_is_kept_and_keys_are_the_old_ones(shared):

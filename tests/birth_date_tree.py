@@ -284,7 +284,9 @@ def build(name: str, day: int) -> Tree:
     return tree
 
 
-def write_readers(path, user_ids, written_at=None, **blocked):
+def write_readers(
+    path, user_ids, written_at=None, deaths=None, spouses=None, **blocked
+):
     """Write the companion's list with `self` and `mother` as confirmed relatives."""
     readers = {
         user_ids[name]: {"person": LINKS[name], "families": [], "children": {}}
@@ -297,6 +299,10 @@ def write_readers(path, user_ids, written_at=None, **blocked):
         "written_at": time.time() if written_at is None else written_at,
         "readers": readers,
     }
+    if deaths is not None:
+        document["deaths"] = deaths
+    if spouses is not None:
+        document["spouses"] = spouses
     temporary = f"{path}.new"
     with open(temporary, "w", encoding="utf-8") as file:
         json.dump(document, file)

@@ -2794,6 +2794,11 @@ class MetadataSchema(MetadataServerSchema):
             "description": "All surnames found in the database (when requested)."
         },
     )
+    living_birth_dates_spouses = fields.Bool(
+        metadata={
+            "description": "True if husbands and wives with a confirmed identity see each other's full birth date. Else missing."
+        },
+    )
     living_birth_dates_month = fields.Bool(
         metadata={
             "description": "Whether the user gets living people's birth dates with month and year only. Missing if the site shows full dates to everybody."
