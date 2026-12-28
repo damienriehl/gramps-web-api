@@ -166,6 +166,67 @@ def loses_the_day(stored: Any, new: Any) -> bool:
     return not says_the_same(stored, new) and says_the_same(short, new)
 
 
+def sets_the_day(stored: Any, new: Any) -> bool:
+    """Whether saving `new` puts a day there that did not stand there before.
+
+    Words and numbers can name the same day, so a change from one to the other sets none.
+    """
+    if not isinstance(new, dict) or not has_day(new):
+        return False
+    if not has_day(stored):
+        return True
+    dates = (stored, new)
+    if any(not isinstance(d, dict) or d.get("modifier") == TEXT_ONLY for d in dates):
+        return False
+    before, after = ({day for day in d.get("dateval", [])[::4] if day} for d in dates)
+    return bool(before) and bool(after) and before.isdisjoint(after)
+
+
+def typed_day_stands(
+    event: RawDict | None,
+    subjects: list[str],
+    person: str,
+    changes: Collection[str],
+    history: Iterable[tuple[RawDict | None, RawDict | None, Any]],
+    describe: Callable[[Any], str | None],
+    extra: tuple[str, ...] = (),
+) -> bool:
+    """Whether somebody typed the day of a birth, and nobody else touched the date since.
+
+    `history` holds the changes of this event, the newest first: the record before, the
+    record after, and the transaction, which `describe` turns into its description.
+    `changes` are the descriptions of the changes that this somebody made. The birth has
+    to belong to this one `person` and nobody else.
+
+    The last change of the date must be theirs and must have put a day there that did not
+    stand there before. If they changed their own date again and kept the day, their
+    change before that one decides. A day that somebody else wrote never counts.
+    """
+    if not event or not changes or subjects != [person]:
+        return False
+    if not is_birth_type(event.get("type"), extra) or not has_day(event.get("date")):
+        return False
+    date = event.get("date")
+    for old, new, transaction in history:
+        old, new = old or {}, new or {}
+        same_kind = is_birth_type(old.get("type"), extra) == is_birth_type(
+            new.get("type"), extra
+        )
+        if same_kind and says_the_same(old.get("date"), new.get("date")):
+            continue
+        description = describe(transaction) if transaction is not None else None
+        if (
+            not description
+            or description not in changes
+            or not says_the_same(new.get("date"), date)
+        ):
+            return False
+        if sets_the_day(old.get("date"), new.get("date")):
+            return True
+        date = old.get("date")
+    return False
+
+
 def shorten_age(value: Any) -> str:
     """Cut a recorded age such as "34 years, 2 months" to whole years."""
     text = value if isinstance(value, str) else str(value or "")

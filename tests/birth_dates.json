@@ -89,6 +89,14 @@
     [0, "Naming ceremony", true], [0, "Bris", true], [0, "Alternate Birth", true],
     [0, "Move to Brisbane", false], [13, "", false], [1, "", false], [16, "", false], [19, "", false], [0, "Graduation party", false]
   ],
+  "sets_the_day": [
+    ["a first day", [0, 5, 1990], [17, 5, 1990], true], ["the same day", [17, 5, 1990], [17, 5, 1990], false],
+    ["the same day in another year", [17, 5, 1990], [17, 5, 1991], false], ["the same day in another month", [17, 5, 1990], [17, 6, 1990], false],
+    ["another day", [17, 5, 1990], [18, 5, 1990], true], ["no day", [17, 5, 1990], [0, 5, 1990], false],
+    ["a day without a date before", null, [17, 5, 1990], true], ["words for the day", [17, 5, 1990], "17 May 1990", false],
+    ["a day for the words", "17 May 1990", [17, 5, 1990], false], ["words without a day before", [0, 5, 1990], "17 May 1990", true]
+  ],
+  "typed_days": "93defd97dcfb0e7a297037cff1fb44378ae5fd90ff20055badd43b8cb217ce35",
   "less_exact": [
     ["to the month", [17, 5, 1990], [0, 5, 1990], true], ["to another month", [17, 5, 1990], [0, 6, 1990], true],
     ["to the year", [17, 5, 1990], [0, 0, 1990], true], ["to nothing", [17, 5, 1990], [0, 0, 0], true],

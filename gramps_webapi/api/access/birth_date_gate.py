@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -35,7 +36,10 @@ from .birth_dates import (
     primary_events,
     shorten,
     shorten_age,
+    typed_day_stands,
 )
+
+LOG = logging.getLogger(__name__)
 
 # Events and people that are looked up one by one before all are read at once
 SINGLE_LOOKUPS = 200
@@ -64,9 +68,13 @@ class BirthDateReader:
     person: str
     families: frozenset[str] = frozenset()
     children: frozenset[tuple[str, str]] = frozenset()
+    # Families and the one parent in them who is new and unproven. The other one who was
+    # there before keeps the children, but the two are no couple.
+    parents: frozenset[tuple[str, str]] = frozenset()
     # The same for every reader, whoever it is. Such a family may be gone without harm.
     unproven_families: frozenset[str] = frozenset()
     unproven_children: frozenset[tuple[str, str]] = frozenset()
+    unproven_parents: frozenset[tuple[str, str]] = frozenset()
     as_of: float = 0.0
     # whether the tree has not changed since `as_of`
     current: bool = False
@@ -85,10 +93,35 @@ class BirthDateReader:
                 _digest(
                     self.families,
                     map("/".join, self.children),
+                    map("/".join, self.parents),
                     self.unproven_families,
                     map("/".join, self.unproven_children),
+                    map("/".join, self.unproven_parents),
                 ),
             )
+        )
+
+
+@dataclass(frozen=True)
+class TypedBirths:
+    """Births whose day this account typed itself, whether or not anybody knows who it is.
+
+    `events` names the person whose birth each one is, and the changes that put the day
+    there, by their descriptions in the tree's history. The list of the companion alone
+    opens nothing: the history has to say that the last change of the date is one of them.
+    """
+
+    events: Mapping[str, tuple[str, frozenset[str]]] = field(
+        default_factory=dict, hash=False
+    )
+
+    def cache_key(self) -> str:
+        """Tell one state of the list from another."""
+        return _digest(
+            [
+                "/".join((event, person, *sorted(changes)))
+                for event, (person, changes) in self.events.items()
+            ]
         )
 
 
@@ -327,6 +360,7 @@ class BirthDateGate:
         extra_types: tuple[str, ...] = (),
         deaths: KnownDeaths = KnownDeaths(),
         reader: BirthDateReader | None = None,
+        typed: TypedBirths | None = None,
         shared: SharedList | None = None,
     ) -> None:
         """Set up a gate in front of the base database `db`."""
@@ -335,6 +369,8 @@ class BirthDateGate:
         self._extra_types = extra_types
         self._deaths = deaths
         self._reader = reader
+        self._typed = typed.events if typed else {}
+        self._stands: dict[str, bool] = {}
         self._shared = shared
         self._year = current_year()
         self._all: NotLiving | None = None
@@ -419,7 +455,7 @@ class BirthDateGate:
         if not isinstance(handle, str) or not handle:
             return False
         self._own_people()
-        if handle in self._own_events:
+        if handle in self._own_events or self._typed_day_stands(handle):
             return True
         if (known := self._known()) is not None:
             return handle in known.events
@@ -429,14 +465,63 @@ class BirthDateGate:
             self._events[handle] = self._only_not_living(handle)
         return self._events[handle]
 
-    def _only_not_living(self, event_handle: str) -> bool:
-        """Whether an event has subjects, and none of them is living."""
-        subjects = [
+    def _typed_day_stands(self, handle: str) -> bool:
+        """Whether this reader typed the day of a birth, and nobody touched the date since."""
+        if handle not in self._typed:
+            return False
+        if handle not in self._stands:
+            try:
+                self._stands[handle] = self._last_typed_by_reader(handle)
+            except Exception as error:  # pylint: disable=broad-except
+                # without a history nobody can say who typed it
+                LOG.warning("Could not tell who typed a day: %s", type(error).__name__)
+                self._stands[handle] = False
+        return self._stands[handle]
+
+    def _last_typed_by_reader(self, handle: str) -> bool:
+        """Ask the tree's own history. The companion asks it with the same function."""
+        person, changes = self._typed[handle]
+        undodb = self._db.undodb
+
+        def history() -> Iterable[tuple[Any, Any, Any]]:
+            page = 0
+            while rows := undodb.get_object_changes(
+                "Event",
+                handle,
+                page=(page := page + 1),
+                pagesize=20,
+                ascending=False,
+                known_count=0,
+            )[0]:
+                for row in rows:
+                    yield row["old_data"], row["new_data"], row["transaction_id"]
+
+        def describe(transaction: int) -> str | None:
+            found = undodb.get_transaction(transaction, old_data=False, new_data=False)
+            return found["description"] if found else None
+
+        return typed_day_stands(
+            self._raw(EVENT, handle),
+            [subject["handle"] for subject in self._subjects(handle)],
+            person,
+            changes,
+            history(),
+            describe,
+            self._extra_types,
+        )
+
+    def _subjects(self, event_handle: str) -> list[Any]:
+        """Return the people whose event this is."""
+        return [
             person
             for _, handle in self._db.find_backlink_handles(event_handle, ["Person"])
             if (person := self._raw(PERSON, handle)) is not None
             and event_handle in primary_events(person)
         ]
+
+    def _only_not_living(self, event_handle: str) -> bool:
+        """Whether an event has subjects, and none of them is living."""
+        subjects = self._subjects(event_handle)
         return bool(subjects) and all(map(self._not_living, subjects))
 
     def _not_living(self, person: Any) -> bool:
@@ -550,6 +635,10 @@ class BirthDateGate:
                 ref.get("ref") for ref in family.get("child_ref_list") or ()
             }:
                 merged.add(family_handle)
+        for family_handle, _ in reader.parents:
+            if self._raw(FAMILY, family_handle) is None:
+                return
+        newcomers = reader.parents | reader.unproven_parents
         for family_handle in person.get("family_list") or ():
             if (
                 family_handle in reader.families
@@ -563,12 +652,21 @@ class BirthDateGate:
                 family.get("mother_handle"),
             ):
                 continue
+            new = {parent for handle, parent in newcomers if handle == family_handle}
+            if reader.person in new or not new <= {
+                family.get("father_handle"),
+                family.get("mother_handle"),
+            }:
+                # Either the reader is the one without proof, or somebody merged or
+                # replaced that parent, and nobody can tell who it is now.
+                continue
             if not self._settled(reader, family_handle, family):
                 continue
             mother = family.get("mother_handle") == reader.person
             spouse = family.get("father_handle" if mother else "mother_handle")
             if (
                 spouse in reader.confirmed
+                and spouse not in new
                 and is_couple(family, lambda handle: self._raw(EVENT, handle))
                 and self._only_spouse(reader.person) == spouse
                 and self._only_spouse(spouse) == reader.person

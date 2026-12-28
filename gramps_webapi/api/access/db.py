@@ -171,6 +171,7 @@ class RestrictedDb(DbReadBase):
                 extra_types=policy.birth_types,
                 deaths=policy.deaths,
                 reader=policy.reader,
+                typed=policy.typed,
                 shared=not_living,
             )
         )

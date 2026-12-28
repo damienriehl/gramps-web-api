@@ -2263,6 +2263,9 @@ class UndoTransactionSchema(_Base):
     timestamp = fields.Float(
         metadata={"description": "Unix timestamp when the transaction was committed."},
     )
+    description = fields.Str(
+        metadata={"description": "What the author of the transaction wrote about it."},
+    )
     changes = fields.List(
         fields.Raw(),
         metadata={"description": "List of individual object changes."},
