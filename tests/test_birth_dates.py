@@ -152,3 +152,30 @@ def test_who_counts_as_a_couple(label, number, events, expected):
     assert birth_dates.is_couple(family, stored.get) is expected
     if events:
         assert not birth_dates.is_couple(family, lambda _: None)
+
+
+@pytest.mark.parametrize("case,records,expected", CASES["only_spouse"]["cases"])
+def test_only_spouse(case, records, expected):
+    events, families = {}, []
+    for number, record in enumerate(records):
+        if record is None:
+            families.append(None)
+            continue
+        kind, other, ends = record
+        refs = []
+        for place, end in enumerate(ends):
+            handle = f"E{number}-{place}"
+            refs.append({"ref": handle})
+            if end:
+                events[handle] = {"type": {"value": end, "string": ""}}
+        pair = ["P", other] if number % 2 else [other, "P"]
+        families.append(
+            {
+                "type": {"value": kind, "string": ""},
+                "father_handle": pair[0],
+                "mother_handle": pair[1],
+                "event_ref_list": refs,
+            }
+        )
+    found = birth_dates.only_spouse("P", families, events.get, lambda h: h == "D")
+    assert found == expected, case

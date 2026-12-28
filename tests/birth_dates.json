@@ -58,6 +58,23 @@
   },
   "parents": [["birth", 1, true], ["adopted", 2, true], ["none", 0, false], ["step", 3, false], ["sponsored", 4, false], ["foster", 5, false], ["unknown", 6, false], ["custom", 7, false]],
   "couples": [["married", 0, [], true], ["unmarried", 1, [], false], ["civil union", 2, [], true], ["unknown", 3, [], false], ["custom", 4, [], false], ["divorced", 0, [7], false], ["annulled", 0, [9], false], ["a wedding", 0, [1], true]],
+  "only_spouse": {
+    "about": "Whether P has exactly one husband or wife. A family is [type number, the other person or null, types of its events]. D is dead. An event of type 0 can not be read.",
+    "cases": [
+      ["one marriage", [[0, "A", [1]]], "A"], ["none", [], null],
+      ["two without an end", [[0, "A", []], [0, "B", [1]]], null],
+      ["the first one divorced", [[0, "A", [1, 7]], [0, "B", [1]]], "B"],
+      ["the first one annulled", [[0, "A", [9]], [0, "B", []]], "B"],
+      ["widowed and married again", [[0, "D", []], [0, "B", []]], "B"],
+      ["both ended", [[0, "A", [7]], [0, "D", []]], null],
+      ["one couple in two records", [[0, "A", []], [2, "A", [1]]], "A"],
+      ["a partner beside a marriage", [[1, "A", []], [3, "C", []], [0, "B", []]], "B"],
+      ["a marriage to somebody without a name", [[0, null, []], [0, "B", []]], null],
+      ["only somebody without a name", [[0, null, []]], null],
+      ["an event that can not be read beside a second marriage", [[0, "A", [0]], [0, "B", []]], null],
+      ["a family that can not be read", [null, [0, "B", []]], null]
+    ]
+  },
   "birth_types": [
     [12, "", true], [15, "", true], [22, "", true], [45, "", true], [18, "", true],
     [0, "Naming ceremony", true], [0, "Bris", true], [0, "Alternate Birth", true],

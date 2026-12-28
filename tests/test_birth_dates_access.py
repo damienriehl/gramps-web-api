@@ -437,6 +437,37 @@ def test_husbands_and_wives_with_confirmed_identities(site):
         )
     )
     assert day_of(site, "mother", "e-father") == DAY
+    # a second marriage without a recorded end, for either of the two
+    for other in ("p-father", "p-mother"):
+        with site.database() as db, DbTxn("second marriage", db) as trans:
+            before = copy.deepcopy(db.get_person_from_handle(other))
+            family = Family()
+            family.set_handle(f"f-second-{other}")
+            family.set_relationship(FamilyRelType(FamilyRelType.MARRIED))
+            if other == "p-father":
+                family.set_father_handle(other)
+                family.set_mother_handle("p-about")
+            else:
+                family.set_mother_handle(other)
+                family.set_father_handle("p-about")
+            db.add_family(family, trans)
+            person = db.get_person_from_handle(other)
+            person.add_family_handle(family.handle)
+            db.commit_person(person, trans)
+        write()
+        assert day_of(site, "mother", "e-father") == 0
+        assert day_of(site, "claims", "e-mother") == 0
+        assert day_of(site, "mother", "e-child") == DAY
+        # that one ended with a death which somebody confirmed
+        alive = _record_death(site, False, person="p-about", handle=f"e-dead-{other}")
+        write()
+        assert day_of(site, "mother", "e-father") == DAY
+        with site.database() as db, DbTxn("back", db) as trans:
+            db.commit_person(alive, trans)
+            db.commit_person(before, trans)
+            db.remove_family(family.handle, trans)
+        write()
+        assert day_of(site, "mother", "e-father") == DAY
     change(
         lambda db, family, trans: family.set_relationship(
             FamilyRelType(FamilyRelType.UNMARRIED)

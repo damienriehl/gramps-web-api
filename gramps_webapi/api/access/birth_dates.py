@@ -11,7 +11,7 @@ birth year says otherwise.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from typing import Any
 
 RawDict = dict[str, Any]
@@ -232,23 +232,36 @@ def counts_as_parent(child_ref: Any, *, mother: bool) -> bool:
     return isinstance(label, str) and label.strip().casefold() in PARENT_WORDS
 
 
-def is_couple(family: RawDict, read_event: Callable[[str], RawDict | None]) -> bool:
-    """Whether a family stands for two people who are married now, as far as it says."""
+def _is_marriage(family: RawDict) -> bool:
     kind = family.get("type")
     number = _type_number(kind)
     label = kind.get("string") if isinstance(kind, dict) else kind
-    if number not in COUPLE_TYPES and not (
+    return number in COUPLE_TYPES or (
         number is None
         and isinstance(label, str)
         and label.strip().casefold() in COUPLE_WORDS
-    ):
+    )
+
+
+def is_couple(family: RawDict, read_event: Callable[[str], RawDict | None]) -> bool:
+    """Whether a family stands for two people who are married now, as far as it says."""
+    if not _is_marriage(family):
         return False
+    return _shows_no_end(family, read_event) is True
+
+
+def _shows_no_end(
+    family: RawDict, read_event: Callable[[str], RawDict | None]
+) -> bool | None:
+    """Whether no event ends the marriage. None if an event can't be read."""
+    unknown = False
     for ref in family.get("event_ref_list") or ():
         event = (
             read_event(ref["ref"]) if isinstance(ref, dict) and ref.get("ref") else None
         )
         if event is None:
-            return False
+            unknown = True
+            continue
         ended = event.get("type")
         words = ended.get("string") if isinstance(ended, dict) else ended
         if _type_number(ended) in (DIVORCE, DIVORCE_FILING, ANNULMENT) or (
@@ -256,7 +269,38 @@ def is_couple(family: RawDict, read_event: Callable[[str], RawDict | None]) -> b
             and re.search(r"divorc|annul|separat", words, re.IGNORECASE)
         ):
             return False
-    return True
+    return None if unknown else True
+
+
+def only_spouse(
+    person_handle: str,
+    families: Iterable[RawDict | None],
+    read_event: Callable[[str], RawDict | None],
+    is_dead: Callable[[str], bool],
+) -> str | None:
+    """Return the one husband or wife of a person, or None if there is not exactly one.
+
+    `families` are all families in which the person is a parent. A marriage ends with a
+    divorce, an annulment, a separation or the other's death. With two that have no
+    recorded end, nobody can tell which one is over, so neither counts.
+    """
+    found: set[str] = set()
+    for number, family in enumerate(families):
+        if family is None:
+            return None
+        if not _is_marriage(family) or _shows_no_end(family, read_event) is False:
+            continue
+        pair = [family.get("father_handle"), family.get("mother_handle")]
+        others = [handle for handle in pair if handle and handle != person_handle]
+        if len(others) != 1:
+            # somebody whom the tree does not name
+            found.add(f"\0{number}")
+        elif not is_dead(others[0]):
+            found.add(others[0])
+    if len(found) != 1:
+        return None
+    spouse = found.pop()
+    return None if spouse.startswith("\0") else spouse
 
 
 def is_living(

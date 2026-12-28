@@ -31,6 +31,7 @@ from .birth_dates import (
     is_birth_type,
     is_couple,
     is_living,
+    only_spouse,
     primary_events,
     shorten,
     shorten_age,
@@ -510,8 +511,11 @@ class BirthDateGate:
                 continue
             mother = family.get("mother_handle") == reader.person
             spouse = family.get("father_handle" if mother else "mother_handle")
-            if spouse in reader.confirmed and is_couple(
-                family, lambda handle: self._raw(EVENT, handle)
+            if (
+                spouse in reader.confirmed
+                and is_couple(family, lambda handle: self._raw(EVENT, handle))
+                and self._only_spouse(reader.person) == spouse
+                and self._only_spouse(spouse) == reader.person
             ):
                 other = self._raw(PERSON, spouse)
                 if other and family_handle in (other.get("family_list") or ()):
@@ -526,6 +530,15 @@ class BirthDateGate:
                 # all three records have to agree about the link
                 if child and family_handle in (child.get("parent_family_list") or ()):
                     yield handle
+
+    def _only_spouse(self, handle: str) -> str | None:
+        person = self._raw(PERSON, handle) or {}
+        return only_spouse(
+            handle,
+            [self._raw(FAMILY, family) for family in person.get("family_list") or ()],
+            lambda event: self._raw(EVENT, event),
+            lambda other: self._not_living(self._raw(PERSON, other)),
+        )
 
     def _settled(self, reader: BirthDateReader, family_handle: str) -> bool:
         """Whether the list of unaccepted links covers all that happened to this family.
