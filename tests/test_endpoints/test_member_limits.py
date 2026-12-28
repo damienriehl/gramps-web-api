@@ -1,6 +1,7 @@
 """Reading limits for accounts that may see private records."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
@@ -1190,6 +1191,7 @@ def test_fresh_get_routes(site):
     ]
     queries = {
         "anniversaries_ics": f"?token={token}",
+        "home_anniversaries": f"?date={datetime.now(timezone.utc).date()}&locale=en",
         "metadata": "?surnames=true",
         "search": "?query=Sample",
         "search_suggestions": "?query=Sample",
@@ -1214,7 +1216,14 @@ def test_fresh_get_routes(site):
             continue
         answer = site(path + queries.get(name, ""))
         assert answer.status_code < 500, (name, answer.status_code)
-        if name in ("anniversaries_ics", "metadata", "news", "people", "sources"):
+        if name in (
+            "anniversaries_ics",
+            "home_anniversaries",
+            "metadata",
+            "news",
+            "people",
+            "sources",
+        ):
             assert answer.status_code == 200, name
         if name == "anniversaries_ics":
             assert answer.data.count(b"BEGIN:VEVENT") > 200

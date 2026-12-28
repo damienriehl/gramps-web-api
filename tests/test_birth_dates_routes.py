@@ -159,6 +159,8 @@ def list_urls(day):
         yield f"/api/{plural}/?page=1&pagesize=7"
     yield "/api/people/?gramps_id=I9002&profile=all"
     yield "/api/events/?gramps_id=E9000&profile=all"
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    yield f"/api/anniversaries/home/?date={today}&locale=en&birthdays=all"
     yield "/api/events/?handles=e-child,e-twins,e-words"
     for order in ("birth", "-birth", "death", "name", "change"):
         yield f"/api/people/?sort={order}&keys=handle"

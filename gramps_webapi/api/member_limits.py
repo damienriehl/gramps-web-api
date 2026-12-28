@@ -182,6 +182,7 @@ for kind, names in {
         exporter-file-result report-file report-file-result backup
     """,
     "chart": "relation-paths news",
+    "home": "home_anniversaries",
     "overview": "person-timeline family-timeline",
     "records": """
         person people people-query family families families-query event events
@@ -328,7 +329,7 @@ def _kind() -> str:
 def list_cap() -> int | None:
     """Cap full lists, overviews and news even when the request omits a page."""
     if g.get("member_reader") and (
-        request.endpoint == "api.news" or _kind() not in ("light", "chart")
+        request.endpoint == "api.news" or _kind() not in ("light", "chart", "home")
     ):
         return current_app.config["MEMBER_LIST_CAP"]
     return None
@@ -583,7 +584,7 @@ def _story(event: dict) -> bool:
 def _price(response: Response) -> tuple[str, int]:
     """Choose the counter and count the rows sent, including aggregates."""
     kind = _kind()
-    counter = "chart" if kind in ("light", "overview") else kind
+    counter = "chart" if kind in ("light", "overview", "home") else kind
     if request.method == "HEAD" or response.status_code in (204, 304):
         return counter, 0
     if response.mimetype == "text/calendar":
@@ -608,6 +609,8 @@ def _price(response: Response) -> tuple[str, int]:
             return counter, sum(max(1, len(item.get("changes", []))) for item in data)
         return counter, len(data)
     if isinstance(data, dict):
+        if kind == "home":
+            return counter, max(1, len(data["today"]) + len(data["birthdays"] or []))
         if request.endpoint == "api.bookmarks":
             return counter, sum(len(values) for values in data.values())
         if request.endpoint and request.endpoint.endswith("-query"):
