@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Protocol
@@ -45,7 +45,7 @@ PERSON, FAMILY, EVENT = (
 )
 
 
-def _digest(*names: frozenset[str]) -> str:
+def _digest(*names: Iterable[str]) -> str:
     text = json.dumps([sorted(group) for group in names])
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
@@ -54,15 +54,19 @@ def _digest(*names: frozenset[str]) -> str:
 class BirthDateReader:
     """A relative whose identity somebody else confirmed.
 
-    They see their own birth date in full, and their children's. The two lists hold parent
-    links that their own account added and that no admin has accepted. Those do not count.
-    `as_of` is the time when the lists were true.
+    They see their own birth date in full, and their children's. `families` and `children`
+    are links that came through the companion and that no admin and nobody else with a
+    confirmed identity vouches for. Those do not count. `as_of` is the time when the lists
+    were true.
     """
 
     user_id: str
     person: str
     families: frozenset[str] = frozenset()
     children: frozenset[tuple[str, str]] = frozenset()
+    # The same for every reader, whoever it is. Such a family may be gone without harm.
+    unproven_families: frozenset[str] = frozenset()
+    unproven_children: frozenset[tuple[str, str]] = frozenset()
     as_of: float = 0.0
     # whether the tree has not changed since `as_of`
     current: bool = False
@@ -72,32 +76,61 @@ class BirthDateReader:
 
     def cache_key(self) -> str:
         """Everything about the reader that decides an answer from a given tree."""
-        blocked = [*sorted(self.families), *sorted("/".join(c) for c in self.children)]
         return ":".join(
             (
                 self.user_id,
                 self.person,
                 str(int(self.current)),
                 _digest(self.confirmed) if self.confirmed else "",
-                ",".join(blocked),
+                _digest(
+                    self.families,
+                    map("/".join, self.children),
+                    self.unproven_families,
+                    map("/".join, self.unproven_children),
+                ),
             )
         )
 
 
 @dataclass(frozen=True)
 class KnownDeaths:
-    """Deaths that count although their records are private.
+    """What the companion knows about the deaths and births that came through it.
 
-    `events` were confirmed by a second person or an admin. `people` are the Gramps IDs on
-    the owner's list. Any other private death may be the word of one relative alone.
+    `events` are deaths that count although their records are private, because an admin or
+    two confirmed relatives vouch for them. `people` are the Gramps IDs on the owner's list.
+    `unproven` holds the deaths and births for which nobody vouches so far, with the last
+    birth year that did not come from them (see `is_living`).
+
+    Without `complete`, the companion's list is missing, and nobody can tell which deaths
+    came through it. Then everybody counts as living. `as_of` is the time when the list was
+    true, None on a site without a companion, and `current` whether the tree is still the same.
     """
 
     events: frozenset[str] = frozenset()
     people: frozenset[str] = frozenset()
+    unproven: Mapping[str, int | None] = field(default_factory=dict, hash=False)
+    complete: bool = True
+    as_of: float | None = None
+    current: bool = True
 
     def cache_key(self) -> str:
-        """Tell one state of the two lists from another."""
-        return _digest(self.events, self.people)
+        """Tell one state of the lists from another."""
+        if not self.complete:
+            return "unknown"
+        return _digest(
+            self.events,
+            self.people,
+            [f"{event}:{year}" for event, year in self.unproven.items()],
+        ) + ("" if self.current else ":older")
+
+
+def _changed_since(record: Any, moment: float) -> bool:
+    """Whether a record changed at this time or later, by the time that Gramps wrote on it.
+
+    The record itself says so from the first moment on. The history and the time of the
+    tree follow a little later.
+    """
+    return bool(record) and (record.get("change") or 0) >= int(moment)
 
 
 # handles of a reader's own people, and of the events whose subjects they are
@@ -412,6 +445,20 @@ class BirthDateGate:
         return not self._living(person, lambda handle: self._raw(EVENT, handle))
 
     def _living(self, person: Any, read_event: Callable[[str], Any]) -> bool:
+        deaths = self._deaths
+        if not deaths.complete:
+            # nobody can tell which deaths and births count
+            return True
+        unproven = deaths.unproven
+        if deaths.as_of is not None:
+            # An event that changed after the companion made its list may be one more.
+            new = [
+                ref["ref"]
+                for ref in person.get("event_ref_list") or ()
+                if _changed_since(read_event(ref["ref"]), deaths.as_of)
+            ]
+            if new:
+                unproven = {**dict.fromkeys(new), **unproven}
         return is_living(
             person,
             read_event,
@@ -419,6 +466,7 @@ class BirthDateGate:
             self._living_years,
             approved=self._deaths.people,
             confirmed=self._deaths.events,
+            unproven=unproven,
         )
 
     def _raw(self, key: int, handle: str) -> Any:
@@ -441,9 +489,13 @@ class BirthDateGate:
 
     def read_all(self) -> NotLiving:
         """Find everybody who does not count as living, and the events that are only theirs."""
+        if not self._deaths.complete:
+            return NotLiving(frozenset(), frozenset())
         # Only these parts of an event matter, so do not keep the rest.
         events = {
-            handle: {key: data.get(key) for key in ("type", "date", "private")}
+            handle: {
+                key: data.get(key) for key in ("type", "date", "private", "change")
+            }
             for handle, data in self._db._iter_raw_data(EVENT)
         }
         people, theirs, living = set(), set(), set()
@@ -499,7 +551,11 @@ class BirthDateGate:
             }:
                 merged.add(family_handle)
         for family_handle in person.get("family_list") or ():
-            if family_handle in reader.families or family_handle in merged:
+            if (
+                family_handle in reader.families
+                or family_handle in reader.unproven_families
+                or family_handle in merged
+            ):
                 continue
             family = self._raw(FAMILY, family_handle)
             if family is None or reader.person not in (
@@ -507,7 +563,7 @@ class BirthDateGate:
                 family.get("mother_handle"),
             ):
                 continue
-            if not self._settled(reader, family_handle):
+            if not self._settled(reader, family_handle, family):
                 continue
             mother = family.get("mother_handle") == reader.person
             spouse = family.get("father_handle" if mother else "mother_handle")
@@ -524,7 +580,10 @@ class BirthDateGate:
                 handle = ref.get("ref") if isinstance(ref, dict) else None
                 if not handle or not counts_as_parent(ref, mother=mother):
                     continue
-                if (family_handle, handle) in reader.children:
+                if (
+                    family_handle,
+                    handle,
+                ) in reader.children | reader.unproven_children:
                     continue
                 child = self._raw(PERSON, handle)
                 # all three records have to agree about the link
@@ -540,14 +599,16 @@ class BirthDateGate:
             lambda other: self._not_living(self._raw(PERSON, other)),
         )
 
-    def _settled(self, reader: BirthDateReader, family_handle: str) -> bool:
+    def _settled(
+        self, reader: BirthDateReader, family_handle: str, family: dict[str, Any]
+    ) -> bool:
         """Whether the list of unaccepted links covers all that happened to this family.
 
         A change after the list was made may be a link that the reader has just added. A
         change that the account wrote to the tree itself is not in the list at all.
         """
         undodb = getattr(self._db, "undodb", None)
-        if undodb is None:
+        if undodb is None or _changed_since(family, reader.as_of):
             return False
         try:
             if undodb.get_object_changes_state(

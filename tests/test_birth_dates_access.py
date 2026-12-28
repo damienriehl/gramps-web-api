@@ -15,7 +15,11 @@ from gramps.gen.lib import ChildRef, Date, Event, EventRef, EventType, Family, P
 
 from gramps_webapi.api import birth_date_access
 from gramps_webapi.api.access import AccessPolicy, RestrictedDb
-from gramps_webapi.api.access.birth_date_gate import BirthDateGate, BirthDateReader
+from gramps_webapi.api.access.birth_date_gate import (
+    BirthDateGate,
+    BirthDateReader,
+    KnownDeaths,
+)
 from gramps_webapi.auth import modify_user
 from gramps_webapi.auth.const import PERMISSIONS, ROLE_EDITOR, ROLE_MEMBER
 
@@ -181,6 +185,12 @@ def test_a_link_that_the_parent_added_does_not_count(shared):
     assert day_of(shared, "mother") == DAY
 
 
+def _next_list(site, **changes):
+    """Let the companion write again, in a later second than the last change."""
+    time.sleep(1.05)
+    site.list_readers(**changes)
+
+
 def _add_child(site, family_handle, child_handle, user):
     """Link a child as the server does it for this account."""
     from gramps_webapi.dbmanager import WebDbManager
@@ -210,16 +220,14 @@ def test_a_new_link_waits_for_the_next_list(site):
     _add_child(site, "f-home", "p-cousin", "owner")
     assert day_of(site, "mother", "e-cousin") == 0
     # The next list says that nothing of it was the parent's own doing.
-    time.sleep(0.05)
-    site.list_readers()
+    _next_list(site)
     assert day_of(site, "mother", "e-cousin") == DAY
 
 
 def test_a_link_written_by_the_account_itself_never_counts(site):
     """An account that could write once may have made itself a parent."""
     _add_child(site, "f-home", "p-cousin", "mother")
-    time.sleep(0.05)
-    site.list_readers()
+    _next_list(site)
     assert days(site, "mother", "e-cousin", "e-child", "e-mother") == {
         "e-cousin": 0,
         "e-child": 0,
@@ -239,8 +247,7 @@ def test_all_three_records_have_to_agree(site):
         mother = db.get_person_from_handle("p-mother")
         mother.add_family_handle("f-claimed")
         db.commit_person(mother, trans)
-    time.sleep(0.05)
-    site.list_readers()
+    _next_list(site)
     assert day_of(site, "mother", "e-cousin") == 0
     assert day_of(site, "mother", "e-child") == DAY
 
@@ -304,24 +311,127 @@ def test_the_life_of_a_death_that_one_relative_entered(site):
     site.list_readers(deaths={"events": ["e-other"], "people": []})
     assert seen() == closed
     # confirmed, but the record has to stay private for another reason
-    site.list_readers(deaths={"events": ["e-new-death"], "people": []})
+    _next_list(site, deaths={"events": ["e-new-death"], "people": []})
     assert seen() == dict.fromkeys(everybody, DAY)
     # the list is gone: nobody can tell, so the day closes, and nobody gets an error
     site.list_readers(written_at=time.time() - 301)
     assert seen() == closed | {"self": 0, "mother": 0}
-    # confirmed, and shown to everybody
+    # shown to everybody, so the event itself does not say any more who vouches for it
     site.list_readers()
     with site.database() as db, DbTxn("confirm", db) as trans:
         event = db.get_event_from_handle("e-new-death")
         event.set_privacy(False)
         db.commit_event(event, trans)
+    assert seen() == closed, "before the next list"
+    _next_list(site)
     assert seen() == dict.fromkeys(everybody, DAY)
+    site.list_readers(unproven={"events": {"e-new-death": None}})
+    assert seen() == closed
+    assert site.get("member", "/api/events/?keys=handle,date").status_code == 200
+    assert seen() == closed
+    dead = site.get("member", "/api/people/p-child?profile=all").get_json()
+    assert dead["death_ref_index"] >= 0 and dead["profile"]["death"], "shown as dead"
     with site.database() as db, DbTxn("undo", db) as trans:
         db.commit_person(before, trans)
         db.remove_event("e-new-death", trans)
-    time.sleep(0.05)
-    site.list_readers()
+    _next_list(site)
     assert seen() == closed
+
+
+def test_a_list_that_can_not_tell_what_is_proven_opens_nothing(site):
+    """Then the death of anybody may be the word of an account that nobody knows."""
+    old = {"e-dead": 11, "e-old": 13}
+    closed = {"e-dead": 0, "e-old": 0}
+    assert days(site, "member", *old) == old
+    whole = {"events": {}, "families": [], "children": {}}
+    for broken in (
+        False,
+        {"events": None},
+        {"events": ["e-dead"]},
+        {"events": {"e-dead": "1931"}},
+    ):
+        site.list_readers(unproven=broken)
+        assert days(site, "member", *old) == closed, broken
+        assert days(site, "self", "e-child") == {"e-child": DAY if broken else 0}
+        # also when the list of all people is made at once
+        assert site.get("member", "/api/events/?keys=handle,date").status_code == 200
+        assert days(site, "member", *old) == closed, broken
+        assert days(site, "owner", *old) == old
+    for broken in ({"families": None}, {"children": []}, {"children": {"f": "x"}}):
+        site.list_readers(unproven={**whole, **broken})
+        assert day_of(site, "self") == 0
+        assert day_of(site, "mother", "e-mother") == 0
+    site.list_readers(written_at=time.time() - 301)
+    assert days(site, "member", *old) == closed
+    os.remove(site.readers_path)
+    assert days(site, "member", *old) == closed
+    # a site without a companion has no such entries
+    with patch.dict(site.app.config, {"BIRTH_READERS_PATH": ""}):
+        assert days(site, "member", *old) == old
+
+
+def _set_birth_year(site, handle, year):
+    with site.database() as db, DbTxn("another year", db) as trans:
+        event = db.get_event_from_handle(handle)
+        date = Date()
+        date.set(value=(DAY, MONTH, year, False))
+        event.set_date_object(date)
+        db.commit_event(event, trans)
+
+
+def test_an_older_birth_year_needs_proof(site):
+    _set_birth_year(site, "e-cousin", 1890)
+    assert day_of(site, "member", "e-cousin") == 0, "before the next list"
+    time.sleep(1.05)
+    for year, day in ((None, 0), (YEAR, 0), (1885, DAY)):
+        site.list_readers(unproven={"events": {"e-cousin": year}})
+        assert day_of(site, "member", "e-cousin") == day
+    site.list_readers()
+    assert day_of(site, "member", "e-cousin") == DAY
+
+
+def test_a_change_of_anything_else_leaves_the_dead_alone(site):
+    """Only the events that changed after the list are in doubt."""
+    _set_birth_year(site, "e-cousin", 1990)
+    assert days(site, "member", "e-dead", "e-old") == {"e-dead": 11, "e-old": 13}
+    _set_birth_year(site, "e-old", 1881)
+    assert days(site, "member", "e-dead", "e-old") == {"e-dead": 11, "e-old": 0}
+
+
+def test_a_new_death_opens_nothing_before_the_history_has_it(site):
+    """The record is there first. The history and the time of the tree follow."""
+    _next_list(site)
+    assert day_of(site, "member") == 0
+    with (
+        patch(
+            "gramps_webapi.api.birth_date_access._last_change",
+            return_value=time.time() - 100,
+        ),
+        patch(
+            "gramps_webapi.undodb.DbUndoSQLWeb.get_object_changes_state",
+            return_value=(None, 0),
+        ),
+    ):
+        _record_death(site, private=False)
+        assert day_of(site, "member") == 0
+        assert site.get("member", "/api/events/?keys=handle").status_code == 200
+        assert day_of(site, "member") == 0
+        _add_child(site, "f-home", "p-cousin", "owner")
+        assert day_of(site, "mother", "e-cousin") == 0
+
+
+def test_links_that_nobody_vouches_for_count_for_nobody(site):
+    site.list_readers(unproven={"children": {"f-home": ["p-child"]}})
+    seen = days(site, "mother", "e-child", "e-twins", "e-mother")
+    assert seen == {"e-child": 0, "e-twins": DAY, "e-mother": DAY}
+    site.list_readers(unproven={"families": ["f-home"]})
+    seen = days(site, "mother", "e-child", "e-twins", "e-mother")
+    assert seen == {"e-child": 0, "e-twins": 0, "e-mother": DAY}
+    # Such a family of other people may be gone. That says nothing about this reader's.
+    site.list_readers(
+        unproven={"families": ["f-gone"], "children": {"f-gone-too": ["p-x"]}}
+    )
+    assert day_of(site, "mother") == DAY
 
 
 def test_old_births_and_the_owners_list_come_before_a_private_death(site):
@@ -334,6 +444,7 @@ def test_old_births_and_the_owners_list_come_before_a_private_death(site):
     assert day_of(site, "member", "e-cousin") == DAY
     for broken in ("x", {"events": gramps_id}, {"events": [], "people": [3]}, []):
         site.list_readers(deaths=broken)
+        assert day_of(site, "member", "e-old") == 0
         assert day_of(site, "member", "e-cousin") == 0
 
 
@@ -353,8 +464,7 @@ def test_only_parents_by_birth_or_adoption(site):
             ref = family.get_child_ref_list()[0]
             ref.set_mother_relation(kind)
             db.commit_family(family, trans)
-        time.sleep(0.05)
-        site.list_readers()
+        _next_list(site)
         assert days(site, "mother", "e-child", "e-twins") == {
             "e-child": day,
             "e-twins": DAY,
@@ -371,8 +481,7 @@ def test_husbands_and_wives_with_confirmed_identities(site):
     father = {"person": "p-father", "families": [], "children": {}}
 
     def write(spouses=True, both=True, **blocked):
-        time.sleep(0.05)
-        site.list_readers(spouses=spouses, **blocked)
+        _next_list(site, spouses=spouses, **blocked)
         if both:
             with open(site.readers_path, encoding="utf-8") as file:
                 document = json.load(file)
@@ -619,7 +728,7 @@ def test_what_has_no_birth_date_is_passed_on(shared):
 def test_policies_by_role(shared):
     with shared.app.test_request_context():
         for role, permissions in PERMISSIONS.items():
-            policy = birth_date_access.make_policy(permissions)
+            policy = birth_date_access.make_policy(permissions, shared.tree_id)
             assert policy.full_birth_dates is (role >= ROLE_EDITOR), role
             assert policy.view_private is (role >= ROLE_MEMBER), role
         assert AccessPolicy.everything().is_unlimited
@@ -761,6 +870,7 @@ def test_the_kept_list_follows_the_tree(site):
     assert len(birth_date_access._not_living_memo) <= 1
     assert day_of(site, "member") == 0
     before = _record_death(site, private=False)
+    _next_list(site)
     assert day_of(site, "member") == DAY
     with site.database() as db, DbTxn("undo", db) as trans:
         db.commit_person(before, trans)
@@ -992,9 +1102,24 @@ def test_reader_keys_differ():
             BirthDateReader("u", "p", frozenset({"f"})),
             BirthDateReader("u", "p", frozenset(), frozenset({("f", "c")})),
             BirthDateReader("u", "p", current=True),
+            BirthDateReader("u", "p", unproven_families=frozenset({"f"})),
+            BirthDateReader("u", "p", unproven_children=frozenset({("f", "c")})),
         )
     }
-    assert len(keys) == 6
+    assert len(keys) == 8
+    keys = {
+        deaths.cache_key()
+        for deaths in (
+            KnownDeaths(),
+            KnownDeaths(frozenset({"e"})),
+            KnownDeaths(frozenset(), frozenset({"e"})),
+            KnownDeaths(unproven={"e": None}),
+            KnownDeaths(unproven={"e": 1890}),
+            KnownDeaths(current=False),
+            KnownDeaths(complete=False),
+        )
+    }
+    assert len(keys) == 7
 
 
 def test_records_do_not_claim_ages_to_the_day(shared):

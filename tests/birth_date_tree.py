@@ -285,9 +285,19 @@ def build(name: str, day: int) -> Tree:
 
 
 def write_readers(
-    path, user_ids, written_at=None, deaths=None, spouses=None, **blocked
+    path,
+    user_ids,
+    written_at=None,
+    deaths=None,
+    spouses=None,
+    unproven=None,
+    **blocked,
 ):
-    """Write the companion's list with `self` and `mother` as confirmed relatives."""
+    """Write the companion's list with `self` and `mother` as confirmed relatives.
+
+    `unproven` changes the part about entries that nobody vouches for. With False, there is
+    no such part, as in the list of an older companion.
+    """
     readers = {
         user_ids[name]: {"person": LINKS[name], "families": [], "children": {}}
         for name in ("self", "mother")
@@ -298,9 +308,15 @@ def write_readers(
         "version": 1,
         "written_at": time.time() if written_at is None else written_at,
         "readers": readers,
+        "deaths": {"events": [], "people": []} if deaths is None else deaths,
     }
-    if deaths is not None:
-        document["deaths"] = deaths
+    if unproven is not False:
+        document["unproven"] = {
+            "events": {},
+            "families": [],
+            "children": {},
+            **(unproven or {}),
+        }
     if spouses is not None:
         document["spouses"] = spouses
     temporary = f"{path}.new"

@@ -222,7 +222,7 @@ def _existing_handles(tree: str | None, handles: set[str]) -> set[str]:
     db_handle = get_db_outside_request(
         tree=tree,
         # only whether the people exist
-        policy=make_policy(get_jwt().get("permissions", [])),
+        policy=make_policy(get_jwt().get("permissions", []), tree),
         readonly=True,
         user_id=get_jwt_identity(),
     )

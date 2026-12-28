@@ -52,7 +52,7 @@ class AccessPolicy:
     living_years: int | None = None
     # names of more event types that count as a birth
     birth_types: tuple[str, ...] = ()
-    # private deaths that somebody besides their author vouches for
+    # which deaths and births count that came through the companion
     deaths: KnownDeaths = KnownDeaths()
     # who reads, if somebody has confirmed that. Only for policies with shortened dates.
     reader: BirthDateReader | None = None

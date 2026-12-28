@@ -53,7 +53,16 @@
       {"case": "a private death and a birth long ago", "events": [[12, "", 1, 102, 0], [13, "", 1, 40, 0, true]], "birth": 0, "death": 1, "living": false},
       {"case": "a birth that is designated as the death", "events": [[12, "", 1, 30, 0]], "birth": -1, "death": 0, "living": true},
       {"case": "a witness of a death", "events": [[12, "", 1, 30, 0], [13, "", 7, 2, 0]], "birth": 0, "death": -1, "living": true},
-      {"case": "a burial only", "events": [[12, "", 1, 30, 0], [19, "", 1, 2, 0]], "birth": 0, "death": -1, "living": true}
+      {"case": "a burial only", "events": [[12, "", 1, 30, 0], [19, "", 1, 2, 0]], "birth": 0, "death": -1, "living": true},
+      {"case": "a death that nobody vouches for", "events": [[12, "", 1, 30, 0], [13, "", 1, 0, 0]], "birth": 0, "death": 1, "unproven": {"E1": null}, "living": true},
+      {"case": "that death on both lists", "events": [[12, "", 1, 30, 0], [13, "", 1, 0, 0]], "birth": 0, "death": 1, "confirmed": ["E1"], "unproven": {"E1": null}, "living": true},
+      {"case": "that death of somebody on the owner's list", "events": [[12, "", 1, 30, 0], [13, "", 1, 0, 0]], "birth": 0, "death": 1, "approved": ["I0001"], "unproven": {"E1": null}, "living": false},
+      {"case": "that death beside a proven one", "events": [[12, "", 1, 30, 0], [13, "", 1, 0, 0], [13, "", 1, 0, 0]], "birth": 0, "death": 1, "unproven": {"E1": null}, "living": false},
+      {"case": "that death and a birth long ago", "events": [[12, "", 1, 102, 0], [13, "", 1, 0, 0]], "birth": 0, "death": 1, "unproven": {"E1": null}, "living": false},
+      {"case": "a birth that nobody vouches for", "events": [[12, "", 1, 120, 0]], "birth": 0, "death": -1, "unproven": {"E0": null}, "living": true},
+      {"case": "a birth that somebody made older", "events": [[12, "", 1, 120, 0]], "birth": 0, "death": -1, "unproven": {"E0": 30}, "living": true},
+      {"case": "an old birth that somebody made older", "events": [[12, "", 1, 120, 0]], "birth": 0, "death": -1, "unproven": {"E0": 110}, "living": false},
+      {"case": "an old birth that somebody made younger", "events": [[12, "", 1, 30, 0]], "birth": 0, "death": -1, "unproven": {"E0": 110}, "living": true}
     ]
   },
   "parents": [["birth", 1, true], ["adopted", 2, true], ["none", 0, false], ["step", 3, false], ["sponsored", 4, false], ["foster", 5, false], ["unknown", 6, false], ["custom", 7, false]],

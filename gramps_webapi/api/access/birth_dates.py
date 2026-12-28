@@ -11,7 +11,8 @@ birth year says otherwise.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 RawDict = dict[str, Any]
@@ -45,6 +46,7 @@ BIRTH_WORDS = (
 )
 # One more year than the rule says, because the server and a birthday can disagree on the date.
 NEW_YEAR_SLACK = 1
+NO_EVENTS: Mapping[str, int | None] = MappingProxyType({})
 
 
 def _type_number(value: Any) -> int | None:
@@ -311,6 +313,7 @@ def is_living(
     *,
     approved: Collection[str] = (),
     confirmed: Collection[str] = (),
+    unproven: Mapping[str, int | None] = NO_EVENTS,
 ) -> bool:
     """Whether the person has to be treated as living in this year.
 
@@ -320,6 +323,10 @@ def is_living(
     A death that is still private may be the word of one relative alone, so it does not
     count. It does if somebody else has confirmed that event (`confirmed`, handles of
     events), or if the owner's list names the person (`approved`, Gramps IDs).
+
+    `unproven` holds events that somebody entered or changed whom nobody vouches for. Such
+    a death does not count, though everybody may read it. Such a birth counts with the year
+    given there, the last one that did not come from them, or as unknown without one.
     """
     primary = primary_events(person)
     events = {handle: read_event(handle) for handle in primary}
@@ -330,7 +337,11 @@ def is_living(
     if any(
         event
         and _type_number(event.get("type")) == DEATH
-        and (event.get("private") is False or on_list or handle in confirmed)
+        and (
+            on_list
+            or handle not in unproven
+            and (event.get("private") is False or handle in confirmed)
+        )
         for handle, event in events.items()
     ):
         return False
@@ -346,5 +357,10 @@ def is_living(
         known = firm_birth_year(event.get("date"))
         if known is None:
             return True
+        if handle in unproven:
+            before = unproven[handle]
+            if before is None:
+                return True
+            known = max(known, before)
         latest = max(latest, known)
     return latest >= year - living_years - NEW_YEAR_SLACK

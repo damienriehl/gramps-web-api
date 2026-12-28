@@ -92,7 +92,7 @@ def birth_types() -> tuple[str, ...]:
 
 
 def make_policy(
-    permissions: Collection[str], reader: BirthDateReader | None = None
+    permissions: Collection[str], tree: str, reader: BirthDateReader | None = None
 ) -> AccessPolicy:
     """Return the policy for a user with these permissions."""
     view_private = PERM_VIEW_PRIVATE in permissions
@@ -108,7 +108,7 @@ def make_policy(
         full_birth_dates=False,
         living_years=living_years(),
         birth_types=birth_types(),
-        deaths=known_deaths(),
+        deaths=known_deaths(tree),
         # an unconfirmed visitor is nobody's parent
         reader=reader if view_private else None,
     )
@@ -125,7 +125,7 @@ def request_policy(tree: str) -> AccessPolicy:
             and PERM_EDIT_OBJ not in permissions
         ):
             reader = find_reader(tree, get_jwt_identity())
-        g.access_policy = make_policy(permissions, reader)
+        g.access_policy = make_policy(permissions, tree, reader)
     return g.access_policy
 
 
@@ -174,16 +174,16 @@ def user_policy(tree: str, user_id: str, view_private: bool) -> AccessPolicy:
         and PERM_EDIT_OBJ not in permissions
     ):
         reader = find_reader(tree, user_id)
-    return make_policy(permissions, reader)
+    return make_policy(permissions, tree, reader)
 
 
-def feed_policy(permissions: Collection[str]) -> AccessPolicy:
+def feed_policy(permissions: Collection[str], tree: str) -> AccessPolicy:
     """Return the policy for a calendar that a program fetches again and again.
 
     It knows nobody's own people: a calendar must not change its entries because the
-    list of confirmed relatives is missing for a minute.
+    list of confirmed relatives is a minute old.
     """
-    return make_policy(permissions)
+    return make_policy(permissions, tree)
 
 
 # confirmed relatives
@@ -228,19 +228,56 @@ def _read_readers() -> dict[str, Any] | None:
     return document
 
 
-def known_deaths() -> KnownDeaths:
-    """Return the private deaths that count. Without a fresh list, none does."""
+def _names(values: Any) -> frozenset[str]:
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        raise TypeError
+    return frozenset(values)
+
+
+def _pairs(children: Any) -> frozenset[tuple[str, str]]:
+    if not isinstance(children, dict):
+        raise TypeError
+    return frozenset(
+        (family, child) for family, names in children.items() for child in _names(names)
+    )
+
+
+def known_deaths(tree: str) -> KnownDeaths:
+    """Return which deaths and births count.
+
+    Without a fresh and complete list, nobody can tell which of them somebody entered whom
+    nobody vouches for. So then none does. A site without a companion has no such entries.
+    """
+    if not current_app.config.get("BIRTH_READERS_PATH"):
+        return KnownDeaths()
     document = _read_readers()
-    found = document.get("deaths") if document else None
-    if not isinstance(found, dict):
-        return KnownDeaths()
-    lists = [found.get("events"), found.get("people")]
-    if not all(
-        isinstance(names, list) and all(isinstance(name, str) for name in names)
-        for names in lists
-    ):
-        return KnownDeaths()
-    return KnownDeaths(*map(frozenset, lists))
+    try:
+        if document is None:
+            raise TypeError
+        found, unproven = document["deaths"], document["unproven"]["events"]
+        if not isinstance(unproven, dict) or not all(
+            year is None or type(year) is int for year in unproven.values()
+        ):
+            raise TypeError
+        as_of, current = _state(tree, document)
+        return KnownDeaths(
+            _names(found["events"]),
+            _names(found["people"]),
+            unproven,
+            as_of=as_of,
+            current=current,
+        )
+    except (TypeError, KeyError):
+        return KnownDeaths(complete=False)
+
+
+def _state(tree: str, document: dict[str, Any]) -> tuple[float, bool]:
+    """Return when the list was true, and whether the tree is still the same."""
+    # A clock that runs ahead must not vouch for the future. Records tell the second of
+    # their last change, so only a change in an earlier second is surely on the list.
+    as_of = float(int(min(float(document["written_at"]), time.time())))
+    changed = _last_change(tree)
+    return as_of, changed is not None and changed < as_of
 
 
 def spouses_see_days() -> bool:
@@ -278,28 +315,22 @@ def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
     if entry.get("person") != person:
         # the account says that it is somebody else by now
         return None
-    families, children = entry.get("families", []), entry.get("children", {})
     try:
-        if not isinstance(families, list) or not isinstance(children, dict):
-            raise TypeError
-        blocked = frozenset(
-            (str(family), str(child))
-            for family, handles in children.items()
-            for child in handles
-        )
-        written = float(document["written_at"])
-        changed = _last_change(tree)
+        unproven = document["unproven"]
+        as_of, current = _state(tree, document)
         return BirthDateReader(
             user_id=str(user_id),
             person=person,
-            families=frozenset(map(str, families)),
-            children=blocked,
-            # a clock that runs ahead must not vouch for the future
-            as_of=min(written, time.time()),
-            current=changed is not None and changed < min(written, time.time()),
+            families=_names(entry["families"]),
+            children=_pairs(entry["children"]),
+            unproven_families=_names(unproven["families"]),
+            unproven_children=_pairs(unproven["children"]),
+            as_of=as_of,
+            current=current,
             confirmed=_confirmed_people(document),
         )
-    except TypeError:
+    except (TypeError, KeyError):
+        # a list from an older companion does not say which links count
         return None
 
 
@@ -336,7 +367,7 @@ class StoredNotLiving:
         self._changed = _last_change(tree)
 
     def _key(self) -> str:
-        return f"not-living-2:{self._tree}:{self._changed}:{self._rule}"
+        return f"not-living-3:{self._tree}:{self._changed}:{self._rule}"
 
     def get(self) -> NotLiving | None:
         """Return the list, if this state of the tree has one."""

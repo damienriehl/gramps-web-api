@@ -89,15 +89,20 @@ def living_case(case):
 def test_living_rule(case):
     person, events = living_case(case)
     known = {key: frozenset(case.get(key, ())) for key in ("approved", "confirmed")}
+    known["unproven"] = {
+        event: None if ago is None else YEAR - ago
+        for event, ago in case.get("unproven", {}).items()
+    }
     assert (
         birth_dates.is_living(person, events.get, YEAR, 100, **known) is case["living"]
     )
     # Without the number, only a recorded death ends the protection.
     dead = not case["living"] and any(
         e[0] == 13
+        and (f"E{number}" not in known["unproven"] or known["approved"])
         and e[2] == 1
         and (not e[5:] or known["approved"] | known["confirmed"])
-        for e in case["events"]
+        for number, e in enumerate(case["events"])
     )
     assert birth_dates.is_living(person, events.get, YEAR, None, **known) is not dead
 
