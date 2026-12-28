@@ -788,6 +788,11 @@ def test_transactions_can_not_lose_the_day(site):
     )
     assert answer.status_code == 409
     assert site.stored("event", "e-child") == before
+    # a forced add over a record of which the sender says that it is new
+    add = [{**item(None)[0], "type": "add"}]
+    answer = site.post("editor", "/api/transactions/?force=1", json=add)
+    assert answer.status_code == 409
+    assert site.stored("event", "e-child") == before
     # the sender knows it, as the companion does after an admin's decision
     done = site.post("editor", "/api/transactions/", json=item(full))
     assert done.status_code == 200
@@ -956,6 +961,41 @@ def test_stale_transactions_and_undos_keep_a_newer_day(site):
             == status
         )
     assert site.stored("event", "e-child") == before
+
+
+def _sync(site, change, day, query, download):
+    """Send what Gramps Web Sync sends: `old` from a fresh export, and always force."""
+    from gramps.gen.db.utils import import_as_dict, make_database
+    from gramps.gen.lib.json_utils import object_to_dict, string_to_object
+    from gramps.gen.user import User
+
+    if download == "json":
+        old = string_to_object(site.stored("event", "e-child"))
+    else:
+        answer = site.get("owner", "/api/exporters/gramps/file?compress=0")
+        path = f"{site.readers_path}.gramps"
+        with open(path, "wb") as file:
+            file.write(answer.get_data())
+        old = import_as_dict(path, User()).get_event_from_handle("e-child")
+    new = object_to_dict(old)
+    new.update(change)
+    if day is not None:
+        new["date"] = {
+            **new["date"],
+            "dateval": [day, MONTH, YEAR, False],
+            "sortval": 0,
+        }
+    item = {"type": "update", "_class": "Event", "handle": "e-child"}
+    item.update(old=object_to_dict(old), new=new)
+    return site.post("owner", f"/api/transactions/{query}", json=[item])
+
+
+@pytest.mark.parametrize("download", ["json", "xml"])
+def test_desktop_sync_is_not_held_up(site, download):
+    for change, day in (({"description": "from the desktop"}, None), ({}, 24), ({}, 0)):
+        answer = _sync(site, change, day, "?force=1&background=1", download)
+        assert answer.status_code == 200, answer.get_data(as_text=True)
+    assert day_of(site, "owner") == 0
 
 
 def test_a_merge_keeps_the_day(site):

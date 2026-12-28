@@ -123,8 +123,10 @@ def sender_missed_the_day(
     Gramps' own comparison of `old` with the stored record finds two dates equal if
     only their numbers differ, so it would let a transaction from a stale page pass.
     """
-    if not isinstance(old, dict) or not replaces_full_date(db_handle, class_name, obj):
+    if not replaces_full_date(db_handle, class_name, obj):
         return False
+    # an "add" says that there was nothing
+    old = old if isinstance(old, dict) else {}
     stored = db_handle._get_raw_data(CLASS_TO_KEY_MAP[class_name], obj.handle)
     return stored is not None and loses_detail(class_name, stored, old, birth_types())
 

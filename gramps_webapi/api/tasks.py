@@ -91,7 +91,7 @@ from .backup import (
 from .backup_store import get_backup_store
 from .birth_date_access import user_policy
 from .birth_date_wall import MESSAGE as LESS_EXACT
-from .birth_date_wall import replaces_full_date, sender_missed_the_day
+from .birth_date_wall import sender_missed_the_day
 from .check import check_database
 from .emails import (
     email_confirm_email,
@@ -1183,7 +1183,6 @@ def process_transactions(
     force: bool,
     message: str = "Raw transaction",
     token_version: int | None = None,
-    keep_days: bool = False,
     less_exact: bool = False,
 ):
     """Process a set of database transactions, updating search indices as needed."""
@@ -1197,7 +1196,6 @@ def process_transactions(
             payload=payload,
             force=force,
             message=message,
-            keep_days=keep_days,
             less_exact=less_exact,
         )
     except ValueError as exc:
@@ -1217,13 +1215,13 @@ def apply_transactions(
     force: bool,
     message: str = "Raw transaction",
     guard_references: bool = False,
-    keep_days: bool = False,
     less_exact: bool = False,
 ) -> list[dict]:
     """Apply a set of database transactions without updating search indices.
 
-    With `keep_days`, a full birth date is not replaced with a less exact one. Without
-    it that needs an `old` that has the day, or `less_exact`.
+    A full birth date gives way to a less exact one only if `old` has the day, so that
+    the sender knew it, or with `less_exact`. This holds with `force`, too: Gramps Web
+    Sync always sends it, together with the records that it has just downloaded.
     """
     num_people_deleted = sum(
         item["type"] == "delete" and item["_class"] == "Person" for item in payload
@@ -1277,12 +1275,6 @@ def apply_transactions(
                         ):
                             if not force:
                                 raise ValueError("Object has changed")
-                            abort_with_message(
-                                409, LESS_EXACT, extra={"reason": "less_exact"}
-                            )
-                        if keep_days and replaces_full_date(
-                            db_handle, class_name, new_obj
-                        ):
                             abort_with_message(
                                 409, LESS_EXACT, extra={"reason": "less_exact"}
                             )
