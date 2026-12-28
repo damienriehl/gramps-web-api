@@ -60,8 +60,11 @@ CHART_RULES = frozenset(
 
 def _named_or_charted_people() -> bool:
     """Allow a lookup of people by ID or handle, or the people in a chart."""
-    if _named_records():
-        return True
+    return _named_records() or chart_rules()
+
+
+def chart_rules() -> bool:
+    """Recognize the family-link rules used by charts."""
     if "filter" in request.args or len(request.args.getlist("rules")) != 1:
         return False
     try:

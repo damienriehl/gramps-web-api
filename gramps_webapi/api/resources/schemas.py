@@ -26,6 +26,7 @@ from marshmallow import (
     validate,
     validates_schema,
 )
+from webargs.fields import DelimitedList
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -3827,3 +3828,133 @@ class VerifyResultSchema(_Base):
     severity = fields.Str(
         metadata={"description": "Severity level: 'error' or 'warning'."},
     )
+
+
+class MemberReadingArgs(Schema):
+    """Account IDs for a batch of reading states."""
+
+    ids = DelimitedList(
+        fields.UUID(metadata={"description": "Account UUID."}),
+        required=True,
+        validate=validate.Length(min=1, max=50),
+        metadata={"description": "One to 50 account UUIDs separated by commas."},
+    )
+
+
+class MemberReadingRevision(Schema):
+    """The state observed before an administrator made a decision."""
+
+    state = fields.Str(
+        required=True, metadata={"description": "Observed reading state."}
+    )
+    since = fields.Int(
+        required=True,
+        allow_none=True,
+        metadata={"description": "Start in epoch seconds."},
+    )
+    decided = fields.Int(
+        required=True,
+        allow_none=True,
+        metadata={"description": "Last decision in epoch seconds."},
+    )
+
+
+class MemberReadingDecision(Schema):
+    """An administrator's decision about one account."""
+
+    expected = fields.Nested(
+        MemberReadingRevision,
+        metadata={"description": "Apply only if this reading state still matches."},
+    )
+    state = fields.Str(
+        required=True,
+        validate=validate.OneOf(["open", "paused", "closed", "free"]),
+        metadata={"description": "Open, pause, close or allow heavy reading."},
+    )
+    until = fields.AwareDateTime(
+        load_default=None,
+        allow_none=True,
+        metadata={"description": "ISO 8601 expiry with timezone, required for free."},
+    )
+
+    @validates_schema
+    def check_until(self, data, **kwargs):
+        """A free period must have a definite end."""
+        if (data.get("state") == "free") != (data.get("until") is not None):
+            raise ValidationError("Supply an expiry only for free reading.", "until")
+
+
+class MemberReadingSelfSchema(_Base):
+    """The caller's current reading access."""
+
+    mode = fields.Str(metadata={"description": "Current mode, off, extreme or full."})
+    state = fields.Str(metadata={"description": "Open, break, paused, closed or free."})
+    until = fields.Int(
+        allow_none=True, metadata={"description": "End of a break in UTC epoch seconds."}
+    )
+
+
+class MemberReadingStateSchema(_Base):
+    """A reading state with an approximate amount when known."""
+
+    user_id = fields.UUID(metadata={"description": "Account UUID."})
+    state = fields.Str(metadata={"description": "Current reading state."})
+    kind = fields.Str(
+        allow_none=True, metadata={"description": "Count behind a pause."}
+    )
+    since = fields.Int(
+        allow_none=True, metadata={"description": "Start time in UTC epoch seconds."}
+    )
+    until = fields.Int(
+        allow_none=True, metadata={"description": "End time in UTC epoch seconds."}
+    )
+    decided = fields.Int(
+        allow_none=True, metadata={"description": "Last decision in UTC epoch seconds."}
+    )
+    amount = fields.Int(
+        allow_none=True, metadata={"description": "Rounded amount behind a pause."}
+    )
+    window = fields.Str(
+        allow_none=True, metadata={"description": "Time window of the rounded amount."}
+    )
+    breaks = fields.Int(
+        allow_none=True,
+        metadata={"description": "Number of breaks in the last day, if known."},
+    )
+
+
+class MemberReadingSchema(_Base):
+    """Reading states for a batch of accounts."""
+
+    mode = fields.Str(metadata={"description": "Current reading mode."})
+    states = fields.List(
+        fields.Nested(MemberReadingStateSchema),
+        metadata={"description": "Reading states in the requested order."},
+    )
+
+
+class MemberReadingStepsSchema(_Base):
+    """Shared counts of crossings by daily threshold."""
+
+    first_day = fields.Date(
+        allow_none=True,
+        metadata={"description": "First UTC day of measurement, if started."},
+    )
+    records = fields.Dict(
+        metadata={
+            "description": "Record thresholds, including one unit per four search hits, rounded up."
+        }
+    )
+    chart = fields.Dict(
+        metadata={
+            "description": (
+                "Thresholds for charts, light lists, news, story lists, summary lists "
+                "and individual person or family timelines. Light lists and news cost "
+                "one unit per 1,000 rows or changes, rounded up per answer. News costs "
+                "at least one unit and counts empty transactions as one change. "
+                "Lists containing only stories cost one unit per event."
+            )
+        }
+    )
+    images = fields.Dict(metadata={"description": "Picture thresholds."})
+    originals = fields.Dict(metadata={"description": "Original file thresholds."})

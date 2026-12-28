@@ -190,6 +190,11 @@ def _pause() -> Optional[Response]:
     return response
 
 
+def list_units(records: int, per_unit: int) -> int:
+    """Round a light list up to a whole reading unit."""
+    return (records + per_unit - 1) // per_unit
+
+
 def _units(response: Response) -> int:
     """Count one request, and more for a list with many records."""
     if _kind() == "images":
@@ -200,7 +205,7 @@ def _units(response: Response) -> int:
             records = min(records, int(request.args.get("pagesize", 20)))
     except ValueError:
         records = 0
-    return 1 + max(0, records) // RECORDS_PER_UNIT
+    return list_units(max(0, records) + 1, RECORDS_PER_UNIT)
 
 
 def _count(response: Response) -> Response:

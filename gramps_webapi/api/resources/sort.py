@@ -380,8 +380,11 @@ def sort_handles_by_raw_data(
     names = list(dict.fromkeys(name for name, _ in sort_keys))
     obj_key = CLASS_TO_KEY_MAP[gramps_class_name]
     values: Dict[str, Dict[str, Any]] = {name: {} for name in names}
+    wanted = set(handles)
     raw_handles = set()
     for handle, data in db_handle._iter_raw_data(obj_key):
+        if handle not in wanted:
+            continue
         if not isinstance(data, dict):
             return None
         raw_handles.add(handle)

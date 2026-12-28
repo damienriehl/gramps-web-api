@@ -45,6 +45,7 @@ from .api.cache import persistent_cache, request_cache, thumbnail_cache
 from .api.deprecations import DEPRECATED_ENV_OPTIONS, check_deprecations
 from .api.guest import init_guest_routes
 from .api.guest_limits import init_guest_limits
+from .api.member_limits import charge_response, init_member_limits
 from .api.ratelimiter import limiter, limiter_per_tree, limiter_per_user
 from .api.resources.schemas import (
     CitationSchema,
@@ -277,6 +278,8 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
     app.config.setdefault(
         "COMPRESS_STREAMING_ENDPOINT_CONDITIONAL", ["static", "send_static"]
     )
+    # Flask runs response hooks in reverse order. Charge after compression.
+    app.after_request(charge_response)
     # enable gzip compression
     compress = Compress(app)
     compress.compress_mimetypes_set.add("text/calendar")
@@ -427,6 +430,7 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
 
     init_guest_routes(app)
     init_guest_limits(app)
+    init_member_limits(app)
 
     @app.before_request
     def maybe_send_telemetry() -> None:

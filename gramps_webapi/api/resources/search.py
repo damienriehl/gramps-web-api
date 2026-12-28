@@ -37,6 +37,7 @@ from ...auth.const import PERM_TRIGGER_REINDEX, PERM_VIEW_PRIVATE
 from ...const import PRIMARY_GRAMPS_OBJECTS
 from ..auth import has_permissions, require_permissions
 from ..blueprint import api_blueprint
+from ..member_limits import limit_page
 from ..search import SearchIndexer, get_search_indexer
 from ..search.suggest import suggest_names
 from ..tasks import (
@@ -246,6 +247,7 @@ class SearchResource(GrampsJSONEncoder, ProtectedResource):
     @api_blueprint.arguments(SearchQueryArgs, location="query")
     def get(self, args: Dict):
         """Get search result."""
+        limit_page(args)
         tree = get_tree_from_jwt_or_fail()
         try:
             searcher = get_search_indexer(tree)

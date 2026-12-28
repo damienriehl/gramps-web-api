@@ -41,6 +41,7 @@ from webargs import fields, validate
 
 from ...types import Handle
 from ..blueprint import api_blueprint
+from ..member_limits import limit_page
 from ..name_format import validate_name_format
 from ..util import get_db_handle, get_locale_for_language
 from . import ProtectedResource
@@ -725,6 +726,7 @@ class PersonTimelineResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(PersonTimelineQueryArgs, location="query")
     def get(self, args: Dict, handle: str):
         """Get list of events in timeline for a person."""
+        limit_page(args)
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]
         )
@@ -859,6 +861,7 @@ class FamilyTimelineResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(FamilyTimelineQueryArgs, location="query")
     def get(self, args: Dict, handle: str):
         """Get list of events in timeline for a family."""
+        limit_page(args)
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]
         )
@@ -1017,6 +1020,7 @@ class TimelinePeopleResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(TimelinePeopleQueryArgs, location="query")
     def get(self, args: Dict):
         """Get consolidated list of events in timeline for a list of people."""
+        limit_page(args)
         db_handle = get_db_handle()
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]
@@ -1165,6 +1169,7 @@ class TimelineFamiliesResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(TimelineFamiliesQueryArgs, location="query")
     def get(self, args: Dict):
         """Get consolidated list of events in timeline for a list of families."""
+        limit_page(args)
         db_handle = get_db_handle()
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]

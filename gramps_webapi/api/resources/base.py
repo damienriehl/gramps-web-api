@@ -40,6 +40,7 @@ from ..auth import require_permissions
 from ..birth_date_wall import refuse_borrowed_births, refuse_less_exact
 from ..blueprint import api_blueprint
 from ..cache import request_cache_decorator
+from ..member_limits import chart_error, limit_page, list_cap
 from ..name_format import validate_name_format
 from ..tasks import (
     run_task,
@@ -593,6 +594,7 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
     @request_cache_decorator
     def get(self, args: dict) -> ResponseReturnValue:
         """Get all objects."""
+        limit_page(args)
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]
         )
@@ -609,7 +611,14 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
 
         if "handles" in args:
             objects = []
-            for handle in args["handles"]:
+            handles = args["handles"]
+            total = None
+            if list_cap():
+                handles = [handle for handle in handles if self.has_handle(handle)]
+                total = len(handles)
+                offset = (args["page"] - 1) * args["pagesize"]
+                handles = handles[offset : offset + args["pagesize"]]
+            for handle in handles:
                 try:
                     obj = self.get_object_from_handle(handle)
                 except HandleError:
@@ -618,7 +627,9 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     # hidden by the access policy, so as if it didn't exist
                     continue
                 objects.append(self.full_object(obj, args, locale=locale))
-            return self.response(200, objects, args, total_items=len(objects))
+            return self.response(
+                200, objects, args, total_items=len(objects) if total is None else total
+            )
 
         query_method = self.db_handle.method("get_%s_handles", self.gramps_class_name)
         assert query_method is not None  # type checker
@@ -684,6 +695,23 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
             matching = set(
                 apply_filter(self.db_handle, args, self.gramps_class_name, handles)
             )
+            refused = chart_error(len(matching))
+            if refused is not None:
+                return refused
+            filtered_total = None
+            if list_cap() and not args["dates"] and not args.get("filemissing"):
+                ordered = sort_handles_by_raw_data(
+                    self.db_handle,
+                    self.gramps_class_name,
+                    [handle for handle in handles if handle in matching],
+                    sort,
+                    locale=locale,
+                    try_sql=False,
+                )
+                if ordered is not None:
+                    filtered_total = len(ordered)
+                    offset = (args["page"] - 1) * args["pagesize"]
+                    handles = ordered[offset : offset + args["pagesize"]]
             objects = []
             for handle in handles:
                 if handle not in matching:
@@ -695,6 +723,13 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     continue
                 if obj is not None:
                     objects.append(obj)
+            if filtered_total is not None:
+                return self.response(
+                    200,
+                    [self.full_object(obj, args, locale=locale) for obj in objects],
+                    args,
+                    total_items=filtered_total,
+                )
         else:
             # load all objects to memory
             objects_name = GRAMPS_OBJECT_PLURAL[self.gramps_class_name]
