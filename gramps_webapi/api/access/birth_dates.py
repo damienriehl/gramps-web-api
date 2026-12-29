@@ -479,6 +479,9 @@ def is_living(
     born = _designated(person, "birth_ref_index")
     if living_years is None or born is None or born not in events:
         return True
+    if _type_number((events[born] or {}).get("type")) != BIRTH:
+        # A census or a baptism in the place of the birth tells no birth.
+        return True
     latest = 0
     for handle, event in events.items():
         if event is None:
