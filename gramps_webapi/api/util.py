@@ -27,7 +27,7 @@ import json
 import logging
 import os
 import smtplib
-import socket
+import ssl
 from contextlib import contextmanager
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
@@ -545,33 +545,47 @@ def send_email(
     # Resolve config
     use_ssl, use_starttls = _resolve_smtp_config(use_ssl, use_starttls, use_tls, port)
 
+    smtp: smtplib.SMTP | None = None
     try:
-        smtp: smtplib.SMTP | smtplib.SMTP_SSL
         if use_ssl:
-            smtp = smtplib.SMTP_SSL(host=host, port=port, timeout=10)
-            smtp.ehlo()
-        elif use_starttls:
-            smtp = smtplib.SMTP(host=host, port=port, timeout=10)
-            smtp.ehlo()
-            smtp.starttls()
-            smtp.ehlo()
+            smtp = smtplib.SMTP_SSL(
+                host=host, port=port, timeout=10, context=ssl.create_default_context()
+            )
         else:
             smtp = smtplib.SMTP(host=host, port=port, timeout=10)
+        smtp.ehlo()
+        if use_starttls:
+            smtp.starttls(context=ssl.create_default_context())
             smtp.ehlo()
 
         if user:
             smtp.login(user, password)
         smtp.send_message(msg)
         smtp.quit()
+    except ssl.SSLCertVerificationError as exc:
+        message = (
+            "The mail server's certificate could not be verified. No mail was sent."
+        )
+        # OpenSSL appends the configured hostname or IP to mismatch reasons.
+        reason = exc.verify_message.partition(", certificate is not valid for ")[0]
+        current_app.logger.error("%s %s", message, reason)
+        raise ValueError(message) from None
     except ConnectionRefusedError:
         current_app.logger.error("Connection to SMTP server refused.")
-        raise ValueError("Connection was refused.")
-    except socket.timeout:
-        current_app.logger.error("SMTP connection attempt timed out.")
-        raise ValueError("Connection attempt timed out.")
-    except OSError:
+        raise ValueError("Connection was refused.") from None
+    except OSError as exc:
+        # smtplib wraps timeouts while reading SMTP replies in a disconnect.
+        if isinstance(exc, TimeoutError) or (
+            isinstance(exc, smtplib.SMTPServerDisconnected)
+            and isinstance(exc.__cause__ or exc.__context__, TimeoutError)
+        ):
+            current_app.logger.error("SMTP connection attempt timed out.")
+            raise ValueError("Connection attempt timed out.") from None
         current_app.logger.error("Error while trying to send e-mail.")
-        raise ValueError("Error while trying to send e-mail.")
+        raise ValueError("Error while trying to send e-mail.") from None
+    finally:
+        if smtp is not None:
+            smtp.close()
 
 
 def get_config(key: str) -> Any:
