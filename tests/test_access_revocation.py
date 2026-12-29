@@ -264,12 +264,13 @@ def test_login_keeps_one_account_snapshot(
 def reset_link(app, editor):
     with app.app_context():
         modify_user(editor, email="editor@example.invalid")
-    with patch("gramps_webapi.api.resources.user.run_task") as dispatch:
+    with patch("gramps_webapi.api.tasks._send_password_reset_email") as send:
         response = app.test_client().post(
             f"/api/users/{editor}/password/reset/trigger/"
         )
         assert response.status_code == 201
-    return dispatch.call_args.kwargs["token"]
+    _, _, token, _ = send.call_args.args
+    return token
 
 
 def redeem_reset(app, token, password):

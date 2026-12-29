@@ -27,6 +27,7 @@ from io import BytesIO
 from typing import Callable, Optional
 from uuid import UUID
 
+import sqlalchemy as sa
 from flask import abort, current_app, jsonify, render_template, request
 from flask_jwt_extended import (
     create_access_token,
@@ -59,7 +60,6 @@ from ...auth import (
     lock_user_state,
     modify_user,
     replace_password_from_reset,
-    resolve_login_users,
     user_db,
 )
 from ...auth.oidc_helpers import is_local_auth_disabled, is_oidc_enabled
@@ -105,12 +105,12 @@ from ..auth import (
 from ..birth_date_access import make_policy
 from ..blueprint import api_blueprint
 from ..ratelimiter import limiter
+from ..reset_mail_state import loss_summary
 from ..tasks import (
     request_password_reset,
     run_task,
     send_email_confirm_email,
     send_email_new_user,
-    send_email_reset_password,
     send_email_welcome,
 )
 from ..util import (
@@ -128,6 +128,7 @@ from ..util import (
 from . import LimitedScopeProtectedResource, ProtectedResource, Resource
 from .schemas import (
     RegistrationConfigSchema,
+    ResetMailLossSchema,
     UserResetRequestSchema,
     UserResetTriggerQueryArgs,
     UserSchema,
@@ -1052,9 +1053,35 @@ class UserChangePasswordResource(UserChangeBase):
         return tokens, 201
 
 
+class UserResetMailLossResource(ProtectedResource):
+    """Anonymous reset delivery failures across the site."""
+
+    @api_blueprint.response(200, ResetMailLossSchema)
+    def get(self):
+        """Summarize up to 500 reset mail losses from the last 30 days."""
+        require_permissions([PERM_VIEW_OTHER_USER])
+        try:
+            return loss_summary()
+        except sa.exc.SQLAlchemyError:
+            abort(503)
+
+
+def _queue_password_reset(**kwargs):
+    """Acknowledge the request without looking up accounts in the web process."""
+    try:
+        if current_app.config["CELERY_CONFIG"]:
+            request_password_reset.apply_async(kwargs=kwargs, kwargsrepr="<hidden>")
+        else:
+            run_task(request_password_reset, **kwargs)
+    except Exception:
+        current_app.logger.error("Password reset request dispatch failed.")
+    return current_app.response_class(status=201)
+
+
 class UserTriggerResetPasswordResource(Resource):
     """Resource for obtaining a one-time JWT for password reset."""
 
+    @api_blueprint.response(201)
     @limiter.limit("1/second")
     @api_blueprint.arguments(UserResetTriggerQueryArgs, location="query")
     def post(self, args, user_name):
@@ -1064,30 +1091,9 @@ class UserTriggerResetPasswordResource(Resource):
         the request. Delivery is unconfirmed.
         """
         abort_if_local_auth_disabled()
-        if user_name == "-":
-            return "", 201
-        users = resolve_login_users(user_name, allow_email=False)
-        if not users or not users[0].email or users[0].role is None:
-            return "", 201
-        user = users[0]
-        try:
-            token = create_reset_password_token(
-                user,
-                expires_delta=datetime.timedelta(hours=1),
-                locale=args["locale"],
-            )
-            run_task(
-                send_email_reset_password,
-                email=user.email,
-                user_name=user.name,
-                token=token,
-                locale=args["locale"],
-            )
-        except Exception:
-            current_app.logger.error(
-                "Password reset email preparation or dispatch failed."
-            )
-        return "", 201
+        return _queue_password_reset(
+            identifier=user_name, locale=args["locale"], allow_email=False
+        )
 
 
 MAX_RESET_REQUEST_BODY_BYTES = 4096
@@ -1124,17 +1130,7 @@ class UserResetRequestResource(Resource):
                 400,
                 f"Identifier must be at most {MAX_LOGIN_IDENTIFIER_LENGTH} characters",
             )
-        kwargs = {"identifier": args["identifier"], "locale": args["lang"]}
-        try:
-            if current_app.config["CELERY_CONFIG"]:
-                # No account lookups, tracking row or result handle are needed.
-                request_password_reset.apply_async(kwargs=kwargs, kwargsrepr="<hidden>")
-            else:
-                # The usual no-broker development/test fallback runs inline.
-                run_task(request_password_reset, **kwargs)
-        except Exception:
-            current_app.logger.error("Password reset request dispatch failed.")
-        return current_app.response_class(status=201)
+        return _queue_password_reset(identifier=args["identifier"], locale=args["lang"])
 
 
 class UserWelcomeResource(ProtectedResource):

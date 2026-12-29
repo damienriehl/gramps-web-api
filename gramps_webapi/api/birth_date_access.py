@@ -40,7 +40,7 @@ from .access.birth_date_gate import (
 )
 
 READERS_MAX_AGE = 300  # seconds
-READERS_VERSION = 2
+READERS_VERSION = 3
 # keys of people and families whose values never depend on a birth date
 DATELESS_KEYS = frozenset(
     {
@@ -249,6 +249,26 @@ def _pairs(children: Any) -> frozenset[tuple[str, str]]:
     )
 
 
+def _triples(pairs: Any) -> frozenset[tuple[str, str, str]]:
+    """Read two people of a family for each family."""
+    if not isinstance(pairs, dict):
+        raise TypeError
+    found = [(family, *_pair(pair)) for family, some in pairs.items() for pair in some]
+    return frozenset(found)
+
+
+def _pair(pair: Any) -> tuple[str, str]:
+    if not isinstance(pair, list) or len(pair) != 2 or len(_names(pair)) != 2:
+        raise TypeError
+    return pair[0], pair[1]
+
+
+def _is_closed(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError
+    return value
+
+
 def known_deaths(tree: str) -> KnownDeaths:
     """Return which deaths and births count.
 
@@ -334,6 +354,8 @@ def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
             unproven_families=_names(unproven["families"]),
             unproven_children=_pairs(unproven["children"]),
             unproven_parents=_pairs(unproven["parents"]),
+            pairs=_triples(unproven["pairs"]) | _triples(entry["pairs"]),
+            closed=_is_closed(unproven["closed"]) or _is_closed(entry["closed"]),
             as_of=as_of,
             current=current,
             confirmed=_confirmed_people(document),

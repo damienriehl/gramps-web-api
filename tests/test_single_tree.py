@@ -219,7 +219,7 @@ class TestSingleTreeTreeArgument(unittest.TestCase):
         )
 
     def _register(self, tree):
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL"):
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL"):
             return self.client.post(
                 f"{BASE_URL}/users/new_user/register/",
                 json={

@@ -25,6 +25,7 @@ import os
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from http import HTTPStatus
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -34,12 +35,12 @@ from celery.result import AsyncResult
 from flask import current_app, has_request_context, jsonify
 from flask_jwt_extended import decode_token, get_jwt, get_jwt_identity
 from flask_jwt_extended.exceptions import JWTExtendedException
-from jwt.exceptions import PyJWTError
 from gramps.gen.db import DbTxn
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.errors import HandleError
 from gramps.gen.lib.json_utils import object_to_dict
 from gramps.gen.merge.diff import diff_items
+from jwt.exceptions import PyJWTError
 from werkzeug.exceptions import HTTPException
 
 from gramps_webapi.api.search.indexer import SearchIndexer
@@ -51,7 +52,6 @@ from ..auth import (
     resolve_login_users,
     user_db,
 )
-from ..auth.oidc_helpers import is_local_auth_disabled
 from ..auth.const import (
     CLAIM_LIMITED_SCOPE,
     CLAIM_TOKEN_VERSION,
@@ -59,7 +59,9 @@ from ..auth.const import (
     PERM_DEL_OBJ,
     PERM_EDIT_OBJ,
     PERM_VIEW_PRIVATE,
+    ROLE_GUEST,
 )
+from ..auth.oidc_helpers import is_local_auth_disabled
 from ..const import GRAMPS_OBJECT_PLURAL
 from ..i18n import get_translation
 from ..undodb import migrate as migrate_undodb
@@ -79,7 +81,12 @@ from ..util.task_state import (
 from ..verify_lib import run_verify
 from .access import AccessPolicy
 from .artifacts import Audience, record_artifact
-from .auth import account_authorizes, create_reset_password_token, get_reset_link_user
+from .auth import (
+    CLAIM_LOCALE,
+    account_authorizes,
+    create_reset_password_token,
+    get_reset_link_user,
+)
 from .backup import (
     extract_data,
     find_missing_media,
@@ -109,6 +116,7 @@ from .media import (
 )
 from .media_importer import MediaImporter
 from .report import run_report
+from .reset_mail_state import record_loss
 from .resources.bulk_edit import edit_objects_by_handle
 from .resources.db_backend import is_sqlite
 from .resources.delete import (
@@ -132,6 +140,7 @@ from .resources.util import (
 from .search import get_search_indexer
 from .telemetry import send_telemetry
 from .util import (
+    MailDeliveryError,
     UserTaskProgress,
     check_quota_people,
     close_db,
@@ -263,7 +272,10 @@ def run_task(task: Task, **kwargs) -> Union[AsyncResult, Any]:
         audience = _request_audience(kwargs)
         if audience is not None:
             store_task_audience(task_id, dict(audience))
-        return task.apply_async(kwargs=kwargs, task_id=task_id)
+        options = (
+            {"kwargsrepr": "<hidden>"} if getattr(task, "private_args", False) else {}
+        )
+        return task.apply_async(kwargs=kwargs, task_id=task_id, **options)
     except Exception as exc:
         try:
             mark_failed(task_id, str(exc))
@@ -294,53 +306,141 @@ def clip_progress(x: float) -> float:
     return x
 
 
-@shared_task(ignore_result=True)
-def request_password_reset(identifier: str, locale: str | None = None) -> None:
+def _hide_mail_arguments(task, _task_id, _args, _kwargs):
+    """Mask arguments in the task tracer, including eager and legacy requests."""
+    task.request.argsrepr = task.request.kwargsrepr = "<hidden>"
+
+
+_mail_task = partial(
+    shared_task,
+    before_start=_hide_mail_arguments,
+    private_args=True,
+    ignore_result=True,
+    store_errors_even_if_ignored=False,
+)
+
+
+@_mail_task()
+def request_password_reset(
+    identifier: str, locale: str | None = None, allow_email: bool = True
+) -> None:
     """Resolve one anonymous request and deliver one message per active account."""
-    if is_local_auth_disabled():
+    if is_local_auth_disabled() or (not allow_email and identifier == "-"):
         return
-    candidates = [
-        (str(user.id), user.email)
-        for user in resolve_login_users(identifier)
-        if user.email and user.role is not None and user.role >= 0
-    ]
-    # End the lookup transaction before re-reading each intended recipient.
-    user_db.session.rollback()
+    try:
+        candidates = [
+            (str(user.id), user.email)
+            for user in resolve_login_users(identifier, allow_email=allow_email)
+            if user.email and user.role is not None and user.role >= ROLE_GUEST
+        ]
+    except sa.exc.SQLAlchemyError:
+        current_app.logger.error("Password reset account lookup failed.")
+        return
+    finally:
+        # End the lookup transaction before re-reading each intended recipient.
+        user_db.session.rollback()
     for user_id, email in candidates:
         try:
             user = get_token_user(user_id)
         except ValueError:
             continue
         try:
-            if user.email != email or user.role is None or user.role < 0:
+            if user.email != email or user.role is None or user.role < ROLE_GUEST:
                 continue
             token = create_reset_password_token(
                 user, expires_delta=timedelta(hours=1), locale=locale
             )
-            label = (user.fullname or "").strip() or user.name
+            label = ((user.fullname or "").strip() if allow_email else "") or user.name
         finally:
             user_db.session.rollback()
-        try:
-            _send_password_reset_email(email, label, token, locale)
-        except Exception:
-            current_app.logger.error("Password reset email delivery failed.")
+        _deliver_reset_mail(email, label, token, locale)
 
 
-@shared_task()
+_RESET_RETRY_DELAYS = (60, 300)
+
+
+def _record_reset_mail_loss(kind: str) -> None:
+    current_app.logger.error("Password reset email delivery failed (%s).", kind)
+    try:
+        record_loss(kind)
+    except Exception:
+        current_app.logger.error("Could not record password reset email loss.")
+
+
+def _deliver_reset_mail(
+    email: str, label: str, token: str, locale: str | None, attempt: int = 0
+) -> None:
+    try:
+        _send_password_reset_email(email, label, token, locale)
+    except MailDeliveryError as exc:
+        if (
+            exc.temporary
+            and attempt < len(_RESET_RETRY_DELAYS)
+            and current_app.config["CELERY_CONFIG"]
+        ):
+            try:
+                retry_password_reset.apply_async(
+                    kwargs={"token": token, "attempt": attempt + 1, "kind": exc.kind},
+                    kwargsrepr="<hidden>",
+                    countdown=_RESET_RETRY_DELAYS[attempt],
+                )
+                return
+            except Exception:
+                current_app.logger.error(
+                    "Could not schedule password reset email retry."
+                )
+        _record_reset_mail_loss(exc.kind)
+    except Exception:
+        _record_reset_mail_loss("other")
+
+
+def _reset_link_recipient(claims: dict) -> tuple[str, str] | None:
+    """Recheck the account and its mailbox binding before delivery."""
+    user_id = claims[current_app.config["JWT_IDENTITY_CLAIM"]]
+    try:
+        user = get_reset_link_user(user_id, claims)
+        if user and user.email and user.role is not None and user.role >= ROLE_GUEST:
+            return user.email, (user.fullname or "").strip() or user.name
+    except sa.exc.SQLAlchemyError:
+        current_app.logger.error("Password reset account lookup failed.")
+    finally:
+        user_db.session.rollback()
+    return None
+
+
+@_mail_task()
+def retry_password_reset(token: str, attempt: int, kind: str) -> None:
+    """Retry with the original link and a fresh account snapshot."""
+    if is_local_auth_disabled():
+        return
+    try:
+        claims = decode_token(token, allow_expired=True)
+    except (JWTExtendedException, PyJWTError):
+        return
+    recipient = _reset_link_recipient(claims)
+    if recipient is None:
+        return
+    if claims["exp"] <= datetime.now(timezone.utc).timestamp():
+        _record_reset_mail_loss(kind)
+        return
+    email, label = recipient
+    _deliver_reset_mail(email, label, token, claims.get(CLAIM_LOCALE), attempt)
+
+
+@_mail_task()
 def send_email_reset_password(
     email: str, user_name: str, token: str, locale: str | None = None
 ):
     """Send a legacy exact-username reset if its intended address still matches."""
+    if is_local_auth_disabled():
+        return
     try:
         claims = decode_token(token)
     except (JWTExtendedException, PyJWTError):
         return
-    user_id = claims[current_app.config["JWT_IDENTITY_CLAIM"]]
-    user = get_reset_link_user(user_id, claims)
-    current_email = user.email if user is not None else None
-    user_db.session.rollback()
-    if current_email == email:
-        _send_password_reset_email(email, user_name, token, locale)
+    recipient = _reset_link_recipient(claims)
+    if recipient is not None and recipient[0] == email:
+        _deliver_reset_mail(email, user_name, token, locale)
 
 
 def _send_password_reset_email(
@@ -356,7 +456,7 @@ def _send_password_reset_email(
     send_email(subject=subject, body=body, to=[email], body_html=body_html)
 
 
-@shared_task()
+@_mail_task()
 def send_email_welcome(
     email: str,
     user_name: str,
@@ -380,7 +480,7 @@ def send_email_welcome(
     send_email(subject=subject, body=body, to=[email], body_html=body_html)
 
 
-@shared_task()
+@_mail_task()
 def send_email_confirm_email(
     email: str, user_name: str, token: str, locale: Optional[str] = None
 ):
@@ -394,7 +494,7 @@ def send_email_confirm_email(
     send_email(subject=subject, body=body, to=[email], body_html=body_html)
 
 
-@shared_task()
+@_mail_task()
 def send_email_new_user(
     username: str,
     fullname: str,

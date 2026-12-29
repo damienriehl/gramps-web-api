@@ -2095,6 +2095,24 @@ def email_locale_field() -> fields.Str:
     )
 
 
+class ResetMailLossSchema(Schema):
+    """Site-wide reset mail loss summary."""
+
+    lost = fields.Integer(
+        metadata={"description": "Recorded losses in the last 30 days (up to 500)."}
+    )
+    last_at = fields.Integer(
+        allow_none=True, metadata={"description": "Latest loss as UTC Unix seconds."}
+    )
+    kind = fields.String(
+        allow_none=True,
+        validate=validate.OneOf(
+            ["certificate", "login", "refused", "timeout", "other"]
+        ),
+        metadata={"description": "Failure category of the latest lost mail."},
+    )
+
+
 class UserResetTriggerQueryArgs(Schema):
     """Query arguments for the anonymous password reset trigger."""
 

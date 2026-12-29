@@ -28,10 +28,13 @@ import logging
 import os
 import smtplib
 import socket
-from contextlib import contextmanager
+import ssl
+from contextlib import ExitStack, contextmanager, suppress
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from http import HTTPStatus
+from threading import Timer
+from time import monotonic
 from typing import Any, BinaryIO, Iterator, NoReturn, Optional, Sequence
 
 import gramps.gen.lib
@@ -514,6 +517,117 @@ def get_site_name() -> str:
     return name or DefaultConfig.SITE_NAME
 
 
+SMTP_TOTAL_TIMEOUT = 30
+SMTP_SOCKET_TIMEOUT = 10
+
+
+class MailDeliveryError(ValueError):
+    """A delivery failure with a safe diagnostic and retry classification."""
+
+    def __init__(self, message: str, kind: str = "other", temporary: bool = False):
+        super().__init__(message)
+        self.kind = kind
+        self.temporary = temporary
+
+
+class _DeadlineSMTP(smtplib.SMTP):
+    """Enforce one deadline across every address and SMTP operation."""
+
+    deadline: float
+    resources: ExitStack
+
+    def connect(self, host="localhost", port=0, source_address=None):
+        self._host = host  # STARTTLS uses this hostname for SNI.
+        code, reply = super().connect(host, port, source_address)
+        if code != 220:
+            raise smtplib.SMTPConnectError(code, reply)
+        return code, reply
+
+    def remaining(self) -> float:
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        return remaining
+
+    def _get_socket(self, host, port, timeout):
+        # getaddrinfo itself is synchronous and can outlast the deadline.
+        addresses = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        error = OSError("No address for SMTP server")
+        for family, socktype, proto, _, address in addresses:
+            connect_timeout = min(timeout, self.remaining())
+            try:
+                sock = socket.socket(family, socktype, proto)
+            except OSError as exc:
+                error = exc
+                continue
+            try:
+                sock.settimeout(connect_timeout)
+                sock.connect(address)
+            except OSError as exc:
+                sock.close()
+                error = exc
+                continue
+            try:
+                # TLS takes ownership of the original descriptor. A duplicate
+                # can still interrupt handshake and buffered reply reads.
+                interrupt = self.resources.enter_context(sock.dup())
+
+                def shutdown():
+                    with suppress(OSError):
+                        interrupt.shutdown(socket.SHUT_RDWR)
+
+                timer = Timer(self.remaining(), shutdown)
+                timer.start()
+                self.resources.callback(timer.join)
+                self.resources.callback(timer.cancel)
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+        raise error
+
+
+class _DeadlineSMTP_SSL(smtplib.SMTP_SSL, _DeadlineSMTP):
+    """Use the deadline-aware TCP connection for implicit TLS too."""
+
+
+def _smtp_failure(exc: OSError, deadline: float) -> MailDeliveryError:
+    message = "Error while trying to send e-mail."
+    if monotonic() >= deadline or isinstance(exc, TimeoutError) or isinstance(
+        exc.__cause__ or exc.__context__, TimeoutError
+    ):
+        current_app.logger.error("SMTP connection attempt timed out.")
+        return MailDeliveryError("Connection attempt timed out.", "timeout", True)
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        message = (
+            "The mail server's certificate could not be verified. No mail was sent."
+        )
+        # OpenSSL appends the configured hostname or IP to mismatch reasons.
+        reason = exc.verify_message.partition(", certificate is not valid for ")[0]
+        current_app.logger.error("%s %s", message, reason)
+        return MailDeliveryError(message, "certificate")
+    if isinstance(exc, ConnectionRefusedError):
+        current_app.logger.error("Connection to SMTP server refused.")
+        return MailDeliveryError("Connection was refused.", "refused", True)
+    current_app.logger.error(message)
+    kind = "login" if isinstance(exc, smtplib.SMTPAuthenticationError) else "other"
+    if isinstance(exc, smtplib.SMTPResponseException):
+        temporary = 400 <= exc.smtp_code < 500
+    elif isinstance(exc, smtplib.SMTPRecipientsRefused):
+        temporary = any(400 <= code < 500 for code, _ in exc.recipients.values())
+    else:
+        temporary = isinstance(
+            exc,
+            (
+                ConnectionError,
+                ssl.SSLEOFError,
+                ssl.SSLZeroReturnError,
+                smtplib.SMTPServerDisconnected,
+            ),
+        )
+    return MailDeliveryError(message, kind, temporary)
+
+
 def send_email(
     subject: str,
     body: str,
@@ -521,7 +635,8 @@ def send_email(
     from_email: str | None = None,
     body_html: str | None = None,
 ) -> None:
-    """Send an e-mail message."""
+    """Send an e-mail with a total SMTP deadline, subject to DNS resolution."""
+    deadline = monotonic() + SMTP_TOTAL_TIMEOUT
     msg = EmailMessage()
     msg.set_content(body)
     if body_html:
@@ -546,32 +661,30 @@ def send_email(
     use_ssl, use_starttls = _resolve_smtp_config(use_ssl, use_starttls, use_tls, port)
 
     try:
-        smtp: smtplib.SMTP | smtplib.SMTP_SSL
-        if use_ssl:
-            smtp = smtplib.SMTP_SSL(host=host, port=port, timeout=10)
-            smtp.ehlo()
-        elif use_starttls:
-            smtp = smtplib.SMTP(host=host, port=port, timeout=10)
-            smtp.ehlo()
-            smtp.starttls()
-            smtp.ehlo()
-        else:
-            smtp = smtplib.SMTP(host=host, port=port, timeout=10)
-            smtp.ehlo()
-
-        if user:
-            smtp.login(user, password)
-        smtp.send_message(msg)
-        smtp.quit()
-    except ConnectionRefusedError:
-        current_app.logger.error("Connection to SMTP server refused.")
-        raise ValueError("Connection was refused.")
-    except socket.timeout:
-        current_app.logger.error("SMTP connection attempt timed out.")
-        raise ValueError("Connection attempt timed out.")
-    except OSError:
-        current_app.logger.error("Error while trying to send e-mail.")
-        raise ValueError("Error while trying to send e-mail.")
+        with ExitStack() as resources:
+            if use_ssl:
+                smtp = _DeadlineSMTP_SSL(
+                    timeout=SMTP_SOCKET_TIMEOUT, context=ssl.create_default_context()
+                )
+            else:
+                smtp = _DeadlineSMTP(timeout=SMTP_SOCKET_TIMEOUT)
+            resources.callback(smtp.close)
+            smtp.resources = resources
+            smtp.deadline = deadline
+            smtp.connect(host, port)
+            smtp.ehlo_or_helo_if_needed()
+            if use_starttls:
+                smtp.starttls(context=ssl.create_default_context())
+                smtp.ehlo_or_helo_if_needed()
+            if user:
+                smtp.login(user, password)
+            smtp.send_message(msg)
+            # The server accepted DATA. The deadline still interrupts a stuck
+            # QUIT, but cleanup cannot turn acceptance into a delivery failure.
+            with suppress(Exception):
+                smtp.quit()
+    except OSError as exc:
+        raise _smtp_failure(exc, deadline) from None
 
 
 def get_config(key: str) -> Any:

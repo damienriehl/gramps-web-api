@@ -227,7 +227,7 @@ for kind, names in {
         reports report exporters exporter importers importer importer-file
         restore-file backups backup-upload-restore backup-restore
         media_archive_upload_zip configs config metadata_researcher users
-        guest_reading user_merge trigger_reset_password user_welcome
+        guest_reading user_merge trigger_reset_password user_welcome reset_mail_loss
         user_access_token user_access_token_list user_access_token_item
         member_reading member_reading_steps member_reading_decision
     """,

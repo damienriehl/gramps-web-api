@@ -54,6 +54,12 @@ account change.
 all four expected-state fields. The trigger uses the stored email address.
 It returns an empty HTTP 201 for every accepted request. Delivery is unconfirmed.
 
+Owners and admins can use `GET /api/users/-/mail/lost/` to see a site-wide
+count and the latest failure time and category. The count covers up to 500
+final delivery failures in the last 30 days. The existing user database
+`configuration` table holds the timestamps and categories in one internal
+row, which the configuration API hides.
+
 ## Related projects
 
 - Gramps Web frontend repository: https://github.com/gramps-project/gramps-web

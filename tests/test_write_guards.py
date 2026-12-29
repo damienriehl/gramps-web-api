@@ -586,14 +586,14 @@ class TestWriteGuards(unittest.TestCase):
                     self.assertEqual(response.data, b"")
                     dispatch.assert_called_once()
                     self.assertEqual(
-                        dispatch.call_args.kwargs["email"], "member@example.com"
+                        dispatch.call_args.kwargs,
+                        {"identifier": "member", "locale": "de", "allow_email": False},
                     )
-                    self.assertEqual(dispatch.call_args.kwargs["locale"], "de")
 
     def test_anonymous_reset_trigger_acknowledges_smtp_failure(self):
         url = "/api/users/{}/password/reset/trigger/"
         with patch(
-            "gramps_webapi.api.util.smtplib.SMTP_SSL",
+            "gramps_webapi.api.util._DeadlineSMTP_SSL",
             side_effect=ConnectionRefusedError,
         ) as smtp:
             with self.assertLogs(self.app.logger, level="ERROR") as logs:

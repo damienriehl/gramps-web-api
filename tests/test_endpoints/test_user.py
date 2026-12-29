@@ -24,6 +24,8 @@ import os
 import re
 import unittest
 import uuid
+from datetime import timedelta
+from time import time
 from unittest.mock import ANY
 from unittest.mock import patch
 from unittest.mock import MagicMock
@@ -36,6 +38,9 @@ from flask_jwt_extended import create_access_token, decode_token
 from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
 
+from gramps_webapi.api import tasks
+from gramps_webapi.api.auth import create_reset_password_token
+from gramps_webapi.api.util import MailDeliveryError
 from gramps_webapi.app import create_app
 from gramps_webapi.auth import (
     User,
@@ -271,7 +276,7 @@ class TestUser(unittest.TestCase):
         assert rv.status_code == 403
 
     def test_reset_password_trigger_invalid_user(self):
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
             mock_smtp_instance = MagicMock()
             mock_smtp.return_value = mock_smtp_instance
             rv = self.client.post(
@@ -281,7 +286,7 @@ class TestUser(unittest.TestCase):
             mock_smtp.assert_not_called()
 
     def test_reset_password_trigger_dash_username(self):
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
             rv = self.client.post(BASE_URL + "/users/-/password/reset/trigger/")
             assert rv.status_code == 201
             mock_smtp.assert_not_called()
@@ -289,13 +294,13 @@ class TestUser(unittest.TestCase):
     def test_reset_password_trigger_no_email(self):
         with self.app.app_context():
             add_user(name="noemail", password="123", role=ROLE_MEMBER, tree=self.tree)
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
             rv = self.client.post(BASE_URL + "/users/noemail/password/reset/trigger/")
             assert rv.status_code == 201
             mock_smtp.assert_not_called()
 
     def test_reset_password_trigger_status(self):
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
             mock_smtp_instance = MagicMock()
             mock_smtp.return_value = mock_smtp_instance
             rv = self.client.post(BASE_URL + "/users/user/password/reset/trigger/")
@@ -332,7 +337,7 @@ class TestUser(unittest.TestCase):
                 str(get_guid("reset-second")): (address.lower(), "reset-second"),
             }
 
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as smtp:
             rv = self.client.post(
                 f"{BASE_URL}/users/-/password/reset/request/",
                 json={"identifier": f"  {address.upper()}  ", "lang": "en"},
@@ -383,7 +388,7 @@ class TestUser(unittest.TestCase):
             )
             exact_id = str(get_guid(exact))
 
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as smtp:
             rv = self.client.post(
                 f"{BASE_URL}/users/-/password/reset/request/",
                 json={"identifier": exact},
@@ -392,32 +397,160 @@ class TestUser(unittest.TestCase):
             _, _, token = self._sent_email(smtp.return_value)
             self.assertEqual(decode_token(token)["sub"], exact_id)
 
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as smtp:
             rv = self.client.post(
                 f"{BASE_URL}/users/{quote(address, safe='')}/password/reset/trigger/"
             )
             self.assertEqual((rv.status_code, rv.data), (201, b""))
             smtp.assert_not_called()
 
-        # The legacy username route permits a password change without activation.
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as smtp:
             rv = self.client.post(
                 f"{BASE_URL}/users/reset-legacy-inactive/password/reset/trigger/"
             )
             self.assertEqual((rv.status_code, rv.data), (201, b""))
-            _, _, token = self._sent_email(smtp.return_value)
-        rv = self.client.post(
-            BASE_URL + "/users/-/password/reset/",
-            query_string={"jwt": token},
-            json={"new_password": "test-new-password"},
+            smtp.assert_not_called()
+
+    def test_reset_by_name_queues_without_account_lookup(self):
+        with self.app.app_context():
+            add_user("reset-no-mail", "test-password")
+            add_user(
+                "reset-blocked",
+                "test-password",
+                email="reset-blocked@example.invalid",
+                role=ROLE_DISABLED,
+            )
+        for name in ("user", "reset-no-mail", "reset-blocked", "reset-unknown"):
+            with (
+                self.subTest(name=name),
+                patch.dict(
+                    self.app.config, {"CELERY_CONFIG": {"broker_url": "memory://"}}
+                ),
+                patch.object(Task, "apply_async") as queue,
+                patch("gramps_webapi.auth.user_db.session.query") as lookup,
+            ):
+                response = self.client.post(
+                    f"{BASE_URL}/users/{name}/password/reset/trigger/?locale=de"
+                )
+                self.assertEqual((response.status_code, response.data), (201, b""))
+                lookup.assert_not_called()
+                queue.assert_called_once_with(
+                    kwargs={"identifier": name, "locale": "de", "allow_email": False},
+                    kwargsrepr="<hidden>",
+                )
+
+    def test_reset_retries_reuse_link_and_count_final_failure(self):
+        failure = MailDeliveryError("Synthetic timeout", "timeout", True)
+        with (
+            self.app.app_context(),
+            patch.dict(self.app.config, {"CELERY_CONFIG": {"broker_url": "memory://"}}),
+            patch.object(
+                tasks, "_send_password_reset_email", side_effect=failure
+            ) as send,
+            patch.object(Task, "apply_async") as queue,
+        ):
+            tasks.request_password_reset("user", locale="de")
+            token = send.call_args.args[2]
+            for attempt, delay in enumerate((60, 300), start=1):
+                retry = {"token": token, "attempt": attempt, "kind": "timeout"}
+                queue.assert_called_once_with(
+                    kwargs=retry, countdown=delay, kwargsrepr="<hidden>"
+                )
+                queue.reset_mock()
+                tasks.retry_password_reset(**retry)
+            queue.assert_not_called()
+            sent_tokens = [call.args[2] for call in send.call_args_list]
+            self.assertEqual(sent_tokens, [token] * 3)
+        response = self._reset_mail_losses("owner")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["lost"], 1)
+        self.assertEqual(response.json["kind"], "timeout")
+        self.assertLess(abs(response.json["last_at"] - time()), 10)
+
+    def test_reset_without_celery_attempts_once_even_if_counting_fails(self):
+        failure = MailDeliveryError("Synthetic timeout", "timeout", True)
+        with (
+            patch("gramps_webapi.api.tasks.send_email", side_effect=failure) as send,
+            patch.object(tasks, "record_loss", side_effect=RuntimeError) as record,
+            patch.object(Task, "apply_async") as queue,
+        ):
+            response = self.client.post(
+                f"{BASE_URL}/users/user/password/reset/trigger/"
+            )
+        self.assertEqual((response.status_code, response.data), (201, b""))
+        send.assert_called_once()
+        record.assert_called_once_with("timeout")
+        queue.assert_not_called()
+
+    def test_permanent_reset_loss_access_and_expiry(self):
+        now = int(time())
+        failure = MailDeliveryError("Synthetic certificate failure", "certificate")
+        with (
+            self.app.app_context(),
+            patch.dict(self.app.config, {"CELERY_CONFIG": {"broker_url": "memory://"}}),
+            patch.object(
+                tasks, "_send_password_reset_email", side_effect=failure
+            ) as send,
+            patch.object(Task, "apply_async") as queue,
+            patch("gramps_webapi.api.reset_mail_state.time", return_value=now),
+            self.assertLogs(self.app.logger, level="ERROR") as logs,
+        ):
+            tasks.request_password_reset("user")
+            tasks.request_password_reset("missing@example.invalid")
+            send.assert_called_once()
+            queue.assert_not_called()
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(
+            logs.records[0].getMessage(),
+            "Password reset email delivery failed (certificate).",
         )
-        self.assertEqual(rv.status_code, 201)
-        rv = self.client.post(
-            BASE_URL + "/token/",
-            json={"username": "reset-legacy-inactive", "password": "test-new-password"},
+        anonymous = self.client.get(f"{BASE_URL}/users/-/mail/lost/")
+        self.assertEqual(anonymous.status_code, 401)
+        self.assertEqual(self._reset_mail_losses("user").status_code, 403)
+        expected = {"lost": 1, "last_at": now, "kind": "certificate"}
+        self.assertEqual(self._reset_mail_losses("owner").json, expected)
+        self.assertEqual(self._reset_mail_losses("admin").json, expected)
+        with patch(
+            "gramps_webapi.api.reset_mail_state.time", return_value=now + 30 * 86400
+        ):
+            self.assertEqual(
+                self._reset_mail_losses("admin").json,
+                {"lost": 0, "last_at": None, "kind": None},
+            )
+        self.assertEqual(self._reset_mail_losses("admin").json, expected)
+
+    def _reset_mail_losses(self, username):
+        token = self.client.post(
+            BASE_URL + "/token/", json={"username": username, "password": "123"}
+        ).json["access_token"]
+        return self.client.get(
+            f"{BASE_URL}/users/-/mail/lost/",
+            headers={"Authorization": f"Bearer {token}"},
         )
-        self.assertEqual(rv.status_code, 403)
-        self.assertEqual(rv.json["error"]["type"], "account_disabled")
+
+    def test_reset_retry_rechecks_account_and_link_expiry(self):
+        with (
+            self.app.app_context(),
+            patch.object(tasks, "_send_password_reset_email") as send,
+        ):
+            for change in ("email", "role", "deleted", "expired"):
+                with self.subTest(change=change):
+                    name = "reset-" + change
+                    add_user(name, "test-password", email=f"{name}@example.invalid")
+                    token = create_reset_password_token(
+                        User.query.filter_by(name=name).one(),
+                        expires_delta=timedelta(hours=-1 if change == "expired" else 1),
+                    )
+                    if change == "email":
+                        modify_user(name, email="moved@example.invalid")
+                    elif change == "role":
+                        modify_user(name, role=ROLE_DISABLED)
+                    elif change == "deleted":
+                        delete_user(name)
+                    user_db.session.rollback()
+                    tasks.retry_password_reset(token=token, attempt=1, kind="timeout")
+            send.assert_not_called()
+        self.assertEqual(self._reset_mail_losses("admin").json["lost"], 1)
 
     def test_reset_by_address_queues_one_unresolved_request_for_every_identifier(self):
         address = "reset-queue@example.invalid"
@@ -514,7 +647,7 @@ class TestUser(unittest.TestCase):
                 role=ROLE_DISABLED,
             )
 
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as smtp:
             for identifier in (
                 address,
                 "inactive@example.invalid",
@@ -541,7 +674,7 @@ class TestUser(unittest.TestCase):
             with self.app.app_context():
                 modify_user(other, email="new-address@example.invalid")
 
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as smtp:
             smtp.return_value.send_message.side_effect = move_other_recipient
             rv = self.client.post(
                 f"{BASE_URL}/users/-/password/reset/request/",
@@ -551,7 +684,7 @@ class TestUser(unittest.TestCase):
             smtp.return_value.send_message.assert_called_once()
 
     def test_reset_link_revoked_after_address_change(self):
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as smtp:
             self.client.post(f"{BASE_URL}/users/user/password/reset/trigger/")
             _, _, token = self._sent_email(smtp.return_value)
         with self.app.app_context():
@@ -617,7 +750,7 @@ class TestUser(unittest.TestCase):
         self.assertEqual(rv.status_code, 404)
 
     def test_reset_password(self):
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
             mock_smtp_instance = MagicMock()
             mock_smtp.return_value = mock_smtp_instance
             rv = self.client.post(BASE_URL + "/users/user/password/reset/trigger/")
@@ -686,7 +819,7 @@ class TestUser(unittest.TestCase):
 
     def test_reset_password_locale(self):
         with german_catalog_only():
-            with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+            with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
                 mock_smtp.return_value = mock_smtp_instance = MagicMock()
                 rv = self.client.post(
                     BASE_URL + "/users/user/password/reset/trigger/?locale=de"
@@ -703,7 +836,7 @@ class TestUser(unittest.TestCase):
             # strings in the page's script are JSON, not markup
             assert 'showError("Etwas ist schiefgelaufen.")' in page
             # without a language, the e-mail and page stay in English
-            with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+            with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
                 mock_smtp.return_value = mock_smtp_instance = MagicMock()
                 rv = self.client.post(BASE_URL + "/users/user/password/reset/trigger/")
                 assert rv.status_code == 201
@@ -729,7 +862,7 @@ class TestUser(unittest.TestCase):
             "locale": "de",
         }
         with german_catalog_only():
-            with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+            with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
                 mock_smtp.return_value = mock_smtp_instance = MagicMock()
                 rv = self.client.post(
                     BASE_URL + "/users/new_user_5/register/", json=body
@@ -737,7 +870,7 @@ class TestUser(unittest.TestCase):
                 assert rv.status_code == 201
                 subject, _, token = self._sent_email(mock_smtp_instance)
             assert subject == "Bestätige deine E-Mail-Adresse"
-            with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+            with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
                 mock_smtp.return_value = mock_smtp_instance = MagicMock()
                 rv = self.client.get(BASE_URL + f"/users/-/email/confirm/?jwt={token}")
                 assert rv.status_code == 200
@@ -1354,7 +1487,7 @@ class TestUser(unittest.TestCase):
         assert rv.status_code == 409
 
     def test_register_user(self):
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
             mock_smtp_instance = MagicMock()
             mock_smtp.return_value = mock_smtp_instance
             # role is not allowed
@@ -1451,7 +1584,7 @@ class TestUser(unittest.TestCase):
         body_without_tree = {k: v for k, v in body.items() if k != "tree"}
         with self.app.app_context():
             number_users = get_number_users()
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
             mock_smtp_instance = MagicMock()
             mock_smtp.return_value = mock_smtp_instance
             # OIDC with local authentication disabled: no registration
@@ -1588,14 +1721,14 @@ class TestUser(unittest.TestCase):
         assert rv.status_code == 201
 
     def test_reset_password_local_auth_disabled(self):
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as smtp:
             response = self.client.post(
                 BASE_URL + "/users/user/password/reset/trigger/"
             )
             self.assertEqual(response.status_code, 201)
             _, _, token = self._sent_email(smtp.return_value)
         header = {"Authorization": f"Bearer {token}"}
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
             mock_smtp_instance = MagicMock()
             mock_smtp.return_value = mock_smtp_instance
             with patch.dict(
@@ -1641,7 +1774,7 @@ class TestUser(unittest.TestCase):
                 assert rv.status_code == 201
 
     def test_confirm_email(self):
-        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+        with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
             mock_smtp_instance = MagicMock()
             mock_smtp.return_value = mock_smtp_instance
             rv = self.client.post(
