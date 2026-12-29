@@ -19,17 +19,22 @@
 
 """Tests for the `gramps_webapi.api.resources.user` module."""
 
+import json
 import os
 import re
 import unittest
-from unittest.mock import patch
-from unittest.mock import MagicMock
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from time import time
+from unittest.mock import MagicMock, patch
 
+from flask import Flask
 from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
 
+from gramps_webapi.api import reset_mail_state
 from gramps_webapi.app import create_app
-from gramps_webapi.auth import add_user, user_db
+from gramps_webapi.auth import Config, add_user, config_delete, config_set, user_db
 from gramps_webapi.auth.const import (
     ROLE_ADMIN,
     ROLE_MEMBER,
@@ -138,11 +143,71 @@ class TestConfig(unittest.TestCase):
         )
         assert rv.status_code == 404
 
+    def test_internal_reset_mail_row_is_not_a_setting(self):
+        key = "RESET_MAIL_LOSS"
+        with self.app.app_context():
+            reset_mail_state.record_loss("timeout")
+            config_delete(key)
+            with self.assertRaises(ValueError):
+                config_set(key, "[]")
+        headers = self.header_owner
+        assert self.client.get(f"{BASE_URL}/config/", headers=headers).json == {}
+        url = f"{BASE_URL}/config/{key}/"
+        assert self.client.get(url, headers=headers).status_code == 404
+        assert (
+            self.client.put(url, headers=headers, json={"value": "[]"}).status_code
+            == 404
+        )
+        assert self.client.delete(url, headers=headers).status_code == 404
+        with self.app.app_context():
+            assert reset_mail_state.loss_summary()["lost"] == 1
+
+    def test_reset_mail_storage_filters_on_read_and_prunes_on_write(self):
+        now = int(time())
+        expired = [now - 30 * 86400 - 1, "timeout"]
+        entries = [expired] + [
+            [now - offset, "refused"] for offset in range(501, 0, -1)
+        ]
+        with (
+            self.app.app_context(),
+            patch.object(reset_mail_state, "time", return_value=now),
+        ):
+            row = Config(key="RESET_MAIL_LOSS", value=json.dumps(entries))
+            user_db.session.add(row)
+            user_db.session.commit()
+            reset_mail_state.loss_summary()
+            assert json.loads(row.value) == entries
+            user_db.session.rollback()
+            reset_mail_state.record_loss("other")
+            assert json.loads(row.value) == entries[-499:] + [[now, "other"]]
+            assert reset_mail_state.loss_summary() == {
+                "lost": 500,
+                "last_at": now,
+                "kind": "other",
+            }
+
+    def test_reset_mail_storage_recovers_from_damaged_json(self):
+        now = int(time())
+        with (
+            self.app.app_context(),
+            patch.object(reset_mail_state, "time", return_value=now),
+        ):
+            row = Config(key="RESET_MAIL_LOSS", value="[broken")
+            user_db.session.add(row)
+            user_db.session.commit()
+            assert reset_mail_state.loss_summary()["lost"] == 0
+            reset_mail_state.record_loss("login")
+            assert reset_mail_state.loss_summary() == {
+                "lost": 1,
+                "last_at": now,
+                "kind": "login",
+            }
+
     def test_config_reset_password(self):
         """Check that the config options are picked up in the reset email."""
 
         def get_from_host():
-            with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+            with patch("gramps_webapi.api.util._DeadlineSMTP_SSL") as mock_smtp:
                 mock_smtp_instance = MagicMock()
                 mock_smtp.return_value = mock_smtp_instance
                 self.client.post(f"{BASE_URL}/users/user/password/reset/trigger/")
@@ -169,3 +234,29 @@ class TestConfig(unittest.TestCase):
         from_email, host = get_from_host()
         assert from_email == "from@example.com"
         assert host == "https://www.example.com"
+
+
+def test_concurrent_reset_mail_losses_include_both_writers(tmp_path):
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{tmp_path / 'users.sqlite'}"
+    user_db.init_app(app)
+    with app.app_context():
+        user_db.create_all()
+    start = Barrier(2, timeout=10)
+
+    def write(kind):
+        with app.app_context():
+            for _ in range(20):
+                # Synchronize the first insert and subsequent updates.
+                start.wait()
+                reset_mail_state.record_loss(kind)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        writers = [workers.submit(write, kind) for kind in ("login", "timeout")]
+        for writer in writers:
+            writer.result()
+    with app.app_context():
+        row = Config.query.filter_by(key="RESET_MAIL_LOSS").one()
+        kinds = [kind for _, kind in json.loads(row.value)]
+        assert kinds.count("login") == kinds.count("timeout") == 20
+        assert reset_mail_state.loss_summary()["lost"] == 40

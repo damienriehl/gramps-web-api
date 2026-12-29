@@ -206,6 +206,7 @@ from .resources.user import (
     UserConfirmEmailResource,
     UserCreateOwnerResource,
     UserRegisterResource,
+    UserResetMailLossResource,
     UserResetPasswordResource,
     UserResetRequestResource,
     UserResource,
@@ -995,6 +996,12 @@ register_endpt(
     UserResetRequestResource,
     "/users/-/password/reset/request/",
     "request_password_reset",
+    tags=["Users"],
+)
+register_endpt(
+    UserResetMailLossResource,
+    "/users/-/mail/lost/",
+    "reset_mail_loss",
     tags=["Users"],
 )
 register_endpt(

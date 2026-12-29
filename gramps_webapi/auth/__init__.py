@@ -913,6 +913,8 @@ def fill_tree(tree: str) -> None:
 
 def config_get(key: str) -> Optional[str]:
     """Get a single config item."""
+    if key not in DB_CONFIG_ALLOWED_KEYS:
+        return None
     query = user_db.session.query(Config)  # pylint: disable=no-member
     config = query.filter_by(key=key).scalar()
     if config is None:
@@ -921,9 +923,9 @@ def config_get(key: str) -> Optional[str]:
 
 
 def config_get_all() -> Dict[str, str | None]:
-    """Get all config items as dictionary."""
+    """Get all public config items as dictionary."""
     query = user_db.session.query(Config)  # pylint: disable=no-member
-    configs = query.all()
+    configs = query.filter(Config.key.in_(DB_CONFIG_ALLOWED_KEYS)).all()
     return {c.key: c.value for c in configs}
 
 
@@ -943,6 +945,8 @@ def config_set(key: str, value: str) -> None:
 
 def config_delete(key: str) -> None:
     """Delete a config item."""
+    if key not in DB_CONFIG_ALLOWED_KEYS:
+        return
     query = user_db.session.query(Config)  # pylint: disable=no-member
     config = query.filter_by(key=key).scalar()
     if config is not None:

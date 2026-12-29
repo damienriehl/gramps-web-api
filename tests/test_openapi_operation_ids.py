@@ -71,6 +71,11 @@ class TestOpenapiOperationIds(unittest.TestCase):
         methods = self.spec["paths"][path]
         return methods[method]
 
+    def test_reset_mail_losses_documented(self):
+        operation = self._operation("/api/users/-/mail/lost/", "get")
+        self.assertEqual(operation["operationId"], "get_reset_mail_loss")
+        self.assertIn("application/json", operation["responses"]["200"]["content"])
+
     def test_reset_trigger_documents_ignored_expectations(self):
         reset = self._operation(
             "/api/users/{user_name}/password/reset/trigger/", "post"
