@@ -626,13 +626,14 @@ def test_a_change_without_a_name_is_nobodys(site):
 
 def test_a_child_without_proof_stays_closed_after_a_merge(site):
     """The family in which nobody vouched for the child is gone. The link lives on."""
+    change = _merge_the_mother_and_child_into_home(site)
     seen = ("e-child", "e-twins", "e-mother")
     whole = {"e-child": DAY, "e-twins": DAY, "e-mother": DAY}
     none = {"e-child": 0, "e-twins": 0}
 
     def group(*named, parents=None, **before):
         children = {child: before.get(child, []) for _, kids in named for child in kids}
-        return [[list(pair) for pair in named], children, parents or {}]
+        return [[list(pair) for pair in named], children, parents or {}, {}, change]
 
     gone = ("f-gone", ["p-child", "p-cousin"])
     cases = [
@@ -666,21 +667,37 @@ def test_a_child_without_proof_stays_closed_after_a_merge(site):
     # A change that this reader made, and nobody knows what became of its people. Then
     # nothing is sure for this reader, and it says nothing about anybody else's.
     lost = group(("f-gone", ["p-new"]))
+    # Another change has this number, as after a restore. Then nobody can tell.
+    twin = group(("f-gone", ["p-twin1", "p-twin2"]))
+    site.list_readers(unproven={"memberships": [twin]})
+    assert days(site, "mother", *seen) == whole
+    for other in ([change[0], "ft-apply-2"], [change[0] + 999, change[1]]):
+        site.list_readers(unproven={"memberships": [[*twin[:-1], other]]})
+        assert days(site, "mother", *seen) == {**whole, "e-twins": 0}
     site.list_readers(mother={"memberships": [lost]})
     assert days(site, "mother", *seen) == {**whole, **none}
     site.list_readers(unproven={"memberships": [lost]})
     assert days(site, "mother", *seen) == whole
     # It gave the reader a father, who is nobody any more. That made the reader no parent.
-    own_father = [[["f-gone", ["p-mother"]]], {"p-mother": []}, {"p-new": []}]
+    own_father = [
+        [["f-gone", ["p-mother"]]],
+        {"p-mother": []},
+        {"p-new": []},
+        {},
+        change,
+    ]
     site.list_readers(mother={"memberships": [own_father]})
     assert days(site, "mother", *seen) == whole
     for broken in (
         None,
         [["f"]],
         [[["f"], ["c"]]],
-        [[[["f", "c"]], {}, {}]],
-        [[[["f", ["c"]]], {"c": "x"}, {}]],
-        [[[["f", ["c"]]], {"c": []}]],
+        [[[["f", "c"]], {}, {}, {}, change]],
+        [[[["f", ["c"]]], {"c": "x"}, {}, {}, change]],
+        [[[["f", ["c"]]], {"c": []}, {}]],
+        [[[["f", ["c"]]], {"c": []}, {}, {"c": 3}, change]],
+        [[[["f", ["c"]]], {"c": []}, {}, {}, ["1", "ft-apply-1"]]],
+        [[[["f", ["c"]]], {"c": []}, {}, {}, [1]]],
         {"f": ["c"]},
         "xy",
         [3],
@@ -688,6 +705,142 @@ def test_a_child_without_proof_stays_closed_after_a_merge(site):
         site.list_readers(unproven={"memberships": broken})
         assert day_of(site, "mother", "e-child") == 0, broken
         assert day_of(site, "mother", "e-mother") == 0, broken
+
+
+def _merge_the_mother_and_child_into_home(site):
+    """Write a history: a change without proof, and then a merge that put these two there."""
+    with site.database() as db:
+        family = db.get_family_from_handle("f-home")
+        bare = copy.deepcopy(family)
+        bare.set_mother_handle(None)
+        bare.set_child_ref_list(
+            [ref for ref in bare.get_child_ref_list() if ref.ref != "p-child"]
+        )
+        with DbTxn("before", db) as trans:
+            db.commit_family(bare, trans)
+    _write_day(site, DAY, "ft-apply-1")
+    with site.database() as db, DbTxn("Merge Family", db) as trans:
+        db.commit_family(family, trans)
+    return _last_change(site, "ft-apply-1")
+
+
+def _last_change(site, name):
+    rows = site.get(
+        "owner", "/api/transactions/history/?pagesize=9&page=1&sort=-id"
+    ).get_json()
+    return next([row["id"], name] for row in rows if row["description"] == name)
+
+
+@pytest.mark.parametrize("order", ["double, child", "child, double"])
+def test_gramps_merges_the_family_of_a_double_by_itself(site, order):
+    """An unknown account adds "Bobby, a child of the father and Rae". An admin merges both.
+
+    Rae becomes his wife, and Bobby becomes his child from before, whose mother nobody
+    recorded. The wife is not that mother.
+    """
+
+    def raw(table, handle):
+        return json.loads(site.stored(table, handle))
+
+    def added(kind, record):
+        return {
+            "type": "add",
+            "_class": kind,
+            "handle": record["handle"],
+            "old": None,
+            "new": record,
+        }
+
+    def updated(kind, old, new):
+        return {
+            "type": "update",
+            "_class": kind,
+            "handle": old["handle"],
+            "old": old,
+            "new": new,
+        }
+
+    def send(message, *items):
+        url = f"/api/transactions/?message={message}"
+        done = site.post("owner", url, json=list(items))
+        assert done.status_code == 200, done.get_data(as_text=True)
+
+    home, cousin = raw("family", "f-home"), raw("person", "p-cousin")
+    father = raw("person", "p-father")
+    tie = home["child_ref_list"][0]
+
+    def family(handle, father, child):
+        return {
+            **home,
+            "handle": handle,
+            "gramps_id": handle.upper(),
+            "father_handle": father,
+            "event_ref_list": [],
+            "child_ref_list": [{**tie, "ref": child}],
+        }
+
+    def newcomer(handle, **links):
+        return {
+            **cousin,
+            "handle": handle,
+            "gramps_id": handle.upper(),
+            "event_ref_list": [],
+            "birth_ref_index": -1,
+            "family_list": [],
+            "parent_family_list": [],
+            **links,
+        }
+
+    his = {**family("f-his", "p-father", "p-cousin"), "mother_handle": None}
+    before = [*father["family_list"], "f-his"]
+    send(
+        "his",
+        added("Family", his),
+        updated("Person", father, {**father, "family_list": before}),
+        updated("Person", cousin, {**cousin, "parent_family_list": ["f-his"]}),
+    )
+    father = raw("person", "p-father")
+    send(
+        "ft-apply-1",
+        added("Person", newcomer("p-rae", family_list=["f-double"])),
+        added("Person", newcomer("p-bobby", parent_family_list=["f-double"])),
+        added(
+            "Family",
+            {**family("f-double", "p-father", "p-bobby"), "mother_handle": "p-rae"},
+        ),
+        updated("Person", father, {**father, "family_list": [*before, "f-double"]}),
+    )
+    unproven = {
+        "families": ["f-double"],
+        "children": {"f-double": ["p-bobby"]},
+        "memberships": [
+            [
+                [["f-double", ["p-bobby"]]],
+                {"p-bobby": []},
+                {"p-father": before, "p-rae": []},
+                {handle: handle.upper() for handle in ("p-rae", "p-bobby")},
+                _last_change(site, "ft-apply-1"),
+            ]
+        ],
+    }
+    for step in order.split(", "):
+        kept, gone = {
+            "double": ("p-mother", "p-rae"),
+            "child": ("p-cousin", "p-bobby"),
+        }[step]
+        done = site.post("owner", f"/api/people/{kept}/merge/{gone}", json={})
+        assert done.status_code < 300, done.get_data(as_text=True)
+        _next_list(site, unproven=unproven)
+        assert days(site, "mother", "e-cousin", "e-child") == {
+            "e-cousin": 0,
+            "e-child": DAY,
+        }, step
+    refs = raw("family", "f-home")["child_ref_list"]
+    assert refs[-1]["ref"] == "p-cousin"
+    assert site.get("owner", "/api/families/f-double").status_code == 404
+    # With proof the change leaves the list, and she is the mother.
+    site.list_readers()
+    assert day_of(site, "mother", "e-cousin") == DAY
 
 
 def test_an_undo_removes_the_family_that_held_two_siblings(site):
@@ -738,7 +891,13 @@ def test_an_undo_removes_the_family_that_held_two_siblings(site):
     assert done.status_code == 200, done.get_data(as_text=True)
     assert raw("person", "p-child")["parent_family_list"] == ["f-home", "f-both"]
     pair = [
-        [[["f-both", ["p-child", "p-new"]]], {"p-child": ["f-home"], "p-new": []}, {}]
+        [
+            [["f-both", ["p-child", "p-new"]]],
+            {"p-child": ["f-home"], "p-new": []},
+            {},
+            {"p-new": "I-new"},
+            _last_change(site, "ft-apply-1"),
+        ]
     ]
     unproven = {"families": ["f-both"], "memberships": pair}
     _next_list(site, unproven=unproven)
@@ -1636,15 +1795,35 @@ def test_nobody_borrows_a_birth_to_read_its_day(site):
 
 
 def test_a_merge_does_not_free_a_blocked_link(site):
+    from gramps.gen.lib import Attribute, AttributeType
+
+    # The parent added "p-new", whom an admin then merged into the cousin. Gramps leaves
+    # the old ID there.
+    _write_day(site, DAY, "ft-apply-1")
     _add_child(site, "f-home", "p-cousin", "owner")
-    time.sleep(1.05)
-    # the parent added "p-new", whom an admin then merged into the cousin
-    site.list_readers(mother={"children": {"f-home": ["p-new"]}})
-    assert days(site, "mother", "e-cousin", "e-child", "e-mother") == {
-        "e-cousin": 0,
-        "e-child": 0,
-        "e-mother": DAY,
-    }
+    group = [
+        [["f-home", ["p-new"]]],
+        {"p-new": []},
+        {},
+        {"p-new": "I-new"},
+        _last_change(site, "ft-apply-1"),
+    ]
+    own = {"children": {"f-home": ["p-new"]}, "memberships": [group]}
+    for trace, child in ((False, 0), (True, DAY)):
+        if trace:
+            with site.database() as db, DbTxn("trace", db) as trans:
+                person = db.get_person_from_handle("p-cousin")
+                attribute = Attribute()
+                attribute.set_type(AttributeType("Merged Gramps ID"))
+                attribute.set_value("I-new")
+                person.add_attribute(attribute)
+                db.commit_person(person, trans)
+        _next_list(site, mother=own)
+        assert days(site, "mother", "e-cousin", "e-child", "e-mother") == {
+            "e-cousin": 0,
+            "e-child": child,
+            "e-mother": DAY,
+        }
     # A family that is gone, or never came to be, says nothing by itself. What the change
     # named does: see `test_a_child_without_proof_stays_closed_after_a_merge`.
     for gone in ({"families": ["f-gone"]}, {"children": {"f-gone": ["p-new"]}}):

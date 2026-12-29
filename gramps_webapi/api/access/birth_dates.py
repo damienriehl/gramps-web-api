@@ -366,65 +366,138 @@ def only_spouse(
     return None if spouse.startswith("\0") else spouse
 
 
-def merged_without_proof(
-    groups: Iterable[Any],
-    family: str,
-    parent: str,
-    child: str | None,
-    read_family: Callable[[str], RawDict | None],
-    exists: Callable[[str], bool],
-) -> bool:
-    """Whether a link in this family may be an unproven one that somebody's merge moved there.
+class Merges:
+    """Follow links without proof through the merges of an admin.
 
-    A group is one change without proof: the families that it named, each with the children
-    who came into it, then the children and the parents whom it made, each with the
-    families that they had before. Two attempts at one change can name two families, and
-    only one of them came to be.
+    `groups` has one entry for each change without proof: the families that it named, each
+    with the children who came into it; the children and the parents whom it made, each
+    with the families that they had before; the Gramps IDs of these people; and the
+    transaction with its description. Two attempts at one change can name two families,
+    and only one of them came to be.
 
-    If none of the families is left, the links live on in another one. So these people
-    count only in the families from before. If the family is there and one of its new
-    children is no longer anybody, that child was merged into another person, and nobody
-    can tell who it is now.
+    Gramps leaves the ID of a merged person on the record that it keeps. `history` tells
+    how a family came to its members, the newest change first: the record before, the
+    record after, and the transaction, which `describe` turns into its description. No
+    answer from there counts as "by a merge".
     """
-    for named, children, parents in groups:
-        here = any(handle == family for handle, _ in named)
-        if not here and child not in children and parent not in parents:
-            continue
-        standing = [
-            (handle, kids, record)
-            for handle, kids in named
-            if (record := read_family(handle)) is not None
-        ]
-        if standing:
-            missing = [
-                [kid for kid in kids if kid not in children_of(record)]
-                for _, kids, record in standing
+
+    def __init__(
+        self,
+        groups: Iterable[Any],
+        read_family: Callable[[str], RawDict | None],
+        read_person: Callable[[str], RawDict | None],
+        history: Callable[[str], Iterable[tuple[Any, Any, Any]]],
+        describe: Callable[[Any], str | None],
+    ) -> None:
+        """Remember how to ask the tree. Nothing is read before somebody asks."""
+        self._groups = list(groups)
+        self._family, self._person = read_family, read_person
+        self._history, self._describe = history, describe
+        self._ids = {
+            handle: gramps_id
+            for *_, ids, _ in self._groups
+            for handle, gramps_id in ids.items()
+        }
+
+    def is_now(self, handle: str, person: str) -> bool:
+        """Whether somebody merged the person with this handle into the other one."""
+        gramps_id = self._ids.get(handle)
+        if not gramps_id or handle == person or self._person(handle) is not None:
+            return False
+        return gramps_id in {
+            str(item.get("value") or "").strip()
+            for item in (self._person(person) or {}).get("attribute_list") or ()
+            if isinstance(item, dict)
+        }
+
+    def moved(self, family: str, parent: str, child: str | None = None) -> bool:
+        """Whether a link in this family may be one without proof that a merge put there."""
+        for named, children, parents, _, change in self._groups:
+            here = any(handle == family for handle, _ in named)
+            roles = (("child", child, children), ("parent", parent, parents))
+            found = [
+                (role, person, people, handle)
+                for role, person, people in roles
+                if person
+                for handle in people
+                if handle == person or self.is_now(handle, person)
             ]
-            if here and all(missing) and not all(map(exists, sum(missing, []))):
-                return True
-        elif (child in children and family not in children[child]) or (
-            parent in parents and family not in parents[parent]
-        ):
+            if not here and not found:
+                continue
+            standing = [
+                (handle, [kid for kid in kids if kid not in children_of(record)])
+                for handle, kids in named
+                if (record := self._family(handle)) is not None
+            ]
+            if standing:
+                if not here or not all(missing for _, missing in standing):
+                    continue
+                record = self._family(family) or {}
+                for kid in {kid for _, missing in standing for kid in missing}:
+                    if self._person(kid) is not None:
+                        # Somebody took them out. They are still themselves.
+                        continue
+                    now = [c for c in children_of(record) if self.is_now(kid, c)]
+                    if not now:
+                        # They may be any of the children.
+                        return True
+                    if child in now and self._came_by_merge(
+                        change, family, "child", child
+                    ):
+                        return True
+                continue
+            for role, person, people, handle in found:
+                if handle == person and family in people[handle]:
+                    continue
+                if self._came_by_merge(change, family, role, person):
+                    return True
+        return False
+
+    def _came_by_merge(
+        self, change: Any, family: str, role: str, person: str | None
+    ) -> bool:
+        """Whether somebody put the person there after this change, and not by a suggestion.
+
+        A suggestion has its own entry if it has no proof. Whoever stood there before the
+        change does not owe the place to it.
+        """
+        number, name = change
+        if not name or self._describe(number) != name:
+            # Not the history in which the change happened, for example after a restore.
             return True
-    return False
+        for old, new, transaction in self._history(family):
+            if _has_role(new, role, person) and not _has_role(old, role, person):
+                if transaction is None or transaction == number:
+                    return True
+                return transaction > number and not (
+                    self._describe(transaction) or ""
+                ).startswith("ft-apply-")
+        return False
+
+    def lost(self, own: Iterable[Any], reader: str) -> bool:
+        """Whether nobody can tell what became of a reader's own changes without proof.
+
+        The family is gone, and so is somebody in it who left no trace. That person may be
+        anybody now. A change that only gave the reader parents, brothers or sisters can't
+        make them a parent.
+        """
+        return any(
+            reader not in children
+            and all(self._family(handle) is None for handle, _ in named)
+            and any(
+                self._person(handle) is None and not ids.get(handle)
+                for handle in (*children, *parents)
+            )
+            for named, children, parents, ids, _ in own
+        )
 
 
-def lost_after_merge(
-    groups: Iterable[Any],
-    reader: str,
-    read_family: Callable[[str], RawDict | None],
-    exists: Callable[[str], bool],
-) -> bool:
-    """Whether nobody can tell what became of a reader's own changes without proof.
-
-    The family is gone, and so is one of the people in it. That person may be anybody now.
-    A change that only gave the reader parents of their own can't make them a parent.
-    """
-    return any(
-        all(read_family(handle) is None for handle, _ in named)
-        and not all(map(exists, [*children, *(() if reader in children else parents)]))
-        for named, children, parents in groups
-    )
+def _has_role(family: Any, role: str, person: str | None) -> bool:
+    if not isinstance(family, dict):
+        return False
+    if role == "child":
+        return person in children_of(family)
+    return person in (family.get("father_handle"), family.get("mother_handle"))
 
 
 def children_of(family: RawDict) -> set[Any]:

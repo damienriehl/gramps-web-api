@@ -250,18 +250,19 @@ def _pairs(children: Any) -> frozenset[tuple[str, str]]:
 
 
 def _groups(memberships: Any) -> tuple[Any, ...]:
-    """Check the unproven changes that `merged_without_proof` reads."""
+    """Check the unproven changes that `Merges` reads."""
     if not isinstance(memberships, list):
         raise TypeError
-    for named, *people in memberships:
-        for family, children in named:
-            if not isinstance(family, str) or not isinstance(children, list):
-                raise TypeError
-        if len(people) != 2 or not all(isinstance(group, dict) for group in people):
-            raise TypeError
-        for group in people:
-            for before in group.values():
+    for named, children, parents, ids, (number, name) in memberships:
+        for family, kids in named:
+            _names([family])
+            _names(kids)
+        for people in (children, parents):
+            for before in people.values():
                 _names(before)
+        _names(list(ids.values()))
+        if not isinstance(number, int) or not isinstance(name, str):
+            raise TypeError
     return tuple(memberships)
 
 
