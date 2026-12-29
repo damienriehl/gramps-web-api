@@ -75,6 +75,11 @@ class BirthDateReader:
     unproven_families: frozenset[str] = frozenset()
     unproven_children: frozenset[tuple[str, str]] = frozenset()
     unproven_parents: frozenset[tuple[str, str]] = frozenset()
+    # A family and two people in it whom only a merge brought together: a parent and a
+    # child, or both parents. For everybody and for this reader.
+    pairs: frozenset[tuple[str, str, str]] = frozenset()
+    # Nobody can tell what became of a link without proof. Then no link counts.
+    closed: bool = False
     as_of: float = 0.0
     # whether the tree has not changed since `as_of`
     current: bool = False
@@ -97,6 +102,8 @@ class BirthDateReader:
                     self.unproven_families,
                     map("/".join, self.unproven_children),
                     map("/".join, self.unproven_parents),
+                    map("/".join, self.pairs),
+                    [str(self.closed)],
                 ),
             )
         )
@@ -619,31 +626,13 @@ class BirthDateGate:
     def _relatives(self, reader: BirthDateReader) -> Iterable[str]:
         """The reader's children, and the spouse if the site says so, by links that count."""
         person = self._raw(PERSON, reader.person)
-        if person is None:
+        if person is None or reader.closed:
             return
-        # A merge gives a blocked record another handle. Then nobody can tell which link
-        # it was, so more is blocked rather than less.
-        merged = set()
-        for family_handle in reader.families:
-            if self._raw(FAMILY, family_handle) is None:
-                return
-        for family_handle, child in reader.children:
-            family = self._raw(FAMILY, family_handle)
-            if family is None:
-                return
-            if child not in {
-                ref.get("ref") for ref in family.get("child_ref_list") or ()
-            }:
-                merged.add(family_handle)
-        for family_handle, _ in reader.parents:
-            if self._raw(FAMILY, family_handle) is None:
-                return
         newcomers = reader.parents | reader.unproven_parents
         for family_handle in person.get("family_list") or ():
             if (
                 family_handle in reader.families
                 or family_handle in reader.unproven_families
-                or family_handle in merged
             ):
                 continue
             family = self._raw(FAMILY, family_handle)
@@ -657,8 +646,10 @@ class BirthDateGate:
                 family.get("father_handle"),
                 family.get("mother_handle"),
             }:
-                # Either the reader is the one without proof, or somebody merged or
-                # replaced that parent, and nobody can tell who it is now.
+                # Either the reader is the one without proof, or somebody replaced that
+                # parent without a merge, and nobody can tell who it is now.
+                continue
+            if self._lost_a_child(reader, family_handle, family):
                 continue
             if not self._settled(reader, family_handle, family):
                 continue
@@ -667,6 +658,8 @@ class BirthDateGate:
             if (
                 spouse in reader.confirmed
                 and spouse not in new
+                and (family_handle, reader.person, spouse) not in reader.pairs
+                and (family_handle, spouse, reader.person) not in reader.pairs
                 and is_couple(family, lambda handle: self._raw(EVENT, handle))
                 and self._only_spouse(reader.person) == spouse
                 and self._only_spouse(spouse) == reader.person
@@ -683,10 +676,31 @@ class BirthDateGate:
                     handle,
                 ) in reader.children | reader.unproven_children:
                     continue
+                if (family_handle, reader.person, handle) in reader.pairs:
+                    continue
                 child = self._raw(PERSON, handle)
                 # all three records have to agree about the link
                 if child and family_handle in (child.get("parent_family_list") or ()):
                     yield handle
+
+    def _lost_a_child(
+        self, reader: BirthDateReader, family_handle: str, family: dict[str, Any]
+    ) -> bool:
+        """Whether a listed child is nobody any more, and may be any of the others.
+
+        The companion takes everybody from its list whose merge the history tells.
+        """
+        there = {
+            ref.get("ref")
+            for ref in family.get("child_ref_list") or ()
+            if isinstance(ref, dict)
+        }
+        return any(
+            handle == family_handle
+            and child not in there
+            and self._raw(PERSON, child) is None
+            for handle, child in reader.children | reader.unproven_children
+        )
 
     def _only_spouse(self, handle: str) -> str | None:
         person = self._raw(PERSON, handle) or {}
