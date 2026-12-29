@@ -41,7 +41,12 @@ from gramps_webapi.const import VERSION
 from gramps_webapi.single_tree import is_single_tree
 
 from ...auth import config_get_all
-from ...auth.const import PERM_EDIT_TREE, PERM_VIEW_PRIVATE, PERM_VIEW_SETTINGS
+from ...auth.const import (
+    PERM_EDIT_TREE,
+    PERM_IMPORT_FILE,
+    PERM_VIEW_PRIVATE,
+    PERM_VIEW_SETTINGS,
+)
 from ...dbmanager import WebDbManager
 from ..access import RestrictedDb
 from ..auth import can_export, has_permissions, require_permissions
@@ -230,6 +235,8 @@ def _get_server_metadata() -> dict[str, Any]:
             "max_thumbnail_file_bytes": current_app.config["MAX_THUMBNAIL_FILE_BYTES"],
             "backups": backups_enabled(),
             "export": can_export(),
+            "tree_import": current_app.config["ALLOW_TREE_IMPORT"]
+            and has_permissions({PERM_IMPORT_FILE}),
         },
     }
     max_upload_bytes = current_app.config["MAX_MEDIA_ARCHIVE_UPLOAD_BYTES"]
@@ -287,6 +294,7 @@ def _get_guest_metadata(db_handle: DbReadBase) -> dict[str, Any]:
             "ocr": False,
             "backups": False,
             "export": False,
+            "tree_import": False,
         },
         "database": {"id": db_handle.get_dbid(), "name": db_handle.get_dbname()},
         "default_person": db_handle.get_default_handle(),

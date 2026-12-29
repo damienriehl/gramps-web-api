@@ -62,6 +62,7 @@ from ..util import (
     get_db_handle,
     get_db_manager,
     get_tree_from_jwt_or_fail,
+    require_tree_import_enabled,
 )
 from . import FreshProtectedResource, ProtectedResource
 from .importers import stream_upload_to_tempfile
@@ -192,6 +193,7 @@ def _require_restore_permissions(args: dict) -> None:
     """Require the permissions for restoring the selected components."""
     permissions = []
     if args["data"]:
+        require_tree_import_enabled()
         permissions += [PERM_IMPORT_FILE, PERM_DEL_OBJ_BATCH]
     if args["tree_settings"]:
         permissions.append(PERM_EDIT_TREE)

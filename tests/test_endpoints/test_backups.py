@@ -527,7 +527,8 @@ class TestBackups(unittest.TestCase):
     def test_restore_tree_settings_only(self):
         with self.test_app.app_context():
             set_tree_config(self.tree, {"theme": "light"})
-        rv = self._restore(self.archive, "?data=false&users=false")
+        with patch.dict(self.test_app.config, {"ALLOW_TREE_IMPORT": False}):
+            rv = self._restore(self.archive, "?data=false&users=false")
         self.assertEqual(rv.status_code, 200, rv.json)
         self.assertNotIn("data", rv.json)
         self.assertNotIn("users", rv.json)

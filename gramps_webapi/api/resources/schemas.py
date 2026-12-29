@@ -2797,6 +2797,9 @@ class ServerSchema(_Base):
             " all its media files. Members may if MEMBERS_CAN_EXPORT is set."
         },
     )
+    tree_import = fields.Boolean(
+        metadata={"description": "Whether the user may import data into the tree."},
+    )
     rate_limit_media_archive = fields.List(
         fields.Nested(RateLimitSchema),
         metadata={

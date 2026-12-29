@@ -853,6 +853,12 @@ def abort_with_message(
     raise exc
 
 
+def require_tree_import_enabled() -> None:
+    """Reject tree imports and restores when the site has switched them off."""
+    if not current_app.config["ALLOW_TREE_IMPORT"]:
+        abort_with_message(403, "Imports are switched off on this site.")
+
+
 def upgrade_gramps_database(tree: str, user_id: str, task: Task | None = None) -> None:
     """Upgrade the Gramps database for a tree."""
     dbmgr = get_db_manager(tree=tree)

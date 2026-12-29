@@ -134,6 +134,9 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
     app.config["MEMBERS_CAN_EXPORT"] = parse_switch(
         "MEMBERS_CAN_EXPORT", app.config.get("MEMBERS_CAN_EXPORT")
     )
+    app.config["ALLOW_TREE_IMPORT"] = parse_switch(
+        "ALLOW_TREE_IMPORT", app.config["ALLOW_TREE_IMPORT"]
+    )
 
     # fail if required config option is missing
     required_options = ["TREE", "SECRET_KEY", "USER_DB_URI"]
