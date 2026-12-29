@@ -2,7 +2,11 @@
 
 import gzip
 import os
+import sqlite3
+import subprocess
+import sys
 import time
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,6 +14,7 @@ import pytest
 from gramps.gen.db.txn import DbTxn
 from gramps.gen.lib import Name, Person
 
+from gramps_webapi.api.birth_date_access import _state
 from gramps_webapi.api.cache import get_db_last_change_timestamp
 from gramps_webapi.api.search import get_search_indexer
 from gramps_webapi.api.util import close_db
@@ -179,12 +184,17 @@ def test_quick_commits_advance_mark(api, writer, monkeypatch):
     assert before < first < second
 
 
-def test_damaged_mark_invalidates_reads_and_is_repaired(tmp_path, monkeypatch):
+@pytest.mark.parametrize("contents", [b"damaged", b""], ids=["damaged", "empty"])
+def test_damaged_mark_invalidates_reads_and_is_repaired(
+    tmp_path, monkeypatch, contents
+):
     directory = str(tmp_path)
     marker = tmp_path / "webapi-last-change"
     metadata = tmp_path / "meta_data.db"
     metadata.touch()
     os.utime(metadata, (10, 10))
+    unmarked_revision = tree_cache_revision(directory)
+    assert tree_last_change(directory) == 10_000_000_000
     # Make the saved mark equal the damaged file's mtime and later than its ctime.
     stamp = time.time_ns() + 60_000_000_000
     monkeypatch.setattr("time.time_ns", lambda: stamp)
@@ -193,11 +203,13 @@ def test_damaged_mark_invalidates_reads_and_is_repaired(tmp_path, monkeypatch):
     good_revision = tree_cache_revision(directory)
     monkeypatch.setattr("time.time_ns", lambda: 1)
 
-    marker.write_bytes(b"damaged")
+    marker.write_bytes(contents)
     os.utime(marker, ns=(good_stamp, good_stamp))
     damaged_stamp = tree_last_change(directory)
     damaged_revision = tree_cache_revision(directory)
     assert damaged_stamp != good_stamp
+    assert damaged_stamp > 10_000_000_000
+    assert damaged_revision != unmarked_revision
     assert damaged_revision != good_revision
     assert tree_cache_revision(directory) == damaged_revision
 
@@ -205,6 +217,88 @@ def test_damaged_mark_invalidates_reads_and_is_repaired(tmp_path, monkeypatch):
     repaired = int(marker.read_bytes())
     assert repaired > max(good_stamp, damaged_stamp)
     assert tree_last_change(directory) == repaired
+
+
+def test_mark_stays_readable_during_writes(tmp_path):
+    directory = str(tmp_path)
+    marker = tmp_path / "webapi-last-change"
+    mark_tree_change(directory)
+    size = len(marker.read_bytes())
+    # Read without flock to catch any transient truncation inside the writer's lock.
+    script = (
+        "import sys\n"
+        "from gramps_webapi.tree_changes import mark_tree_change\n"
+        "for _ in range(1000):\n"
+        "    mark_tree_change(sys.argv[1])\n"
+    )
+    with subprocess.Popen([sys.executable, "-c", script, directory]) as process:
+        try:
+            deadline = time.monotonic() + 10
+            while process.poll() is None:
+                value = marker.read_bytes()
+                assert len(value) == size and value.isdigit(), value
+                assert time.monotonic() < deadline
+            assert process.returncode == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+@pytest.mark.parametrize("old", [b"9", b"000000123"], ids=["shorter", "longer"])
+def test_mark_resizes_to_fit(tmp_path, monkeypatch, old):
+    marker = tmp_path / "webapi-last-change"
+    marker.write_bytes(old)
+    inode = marker.stat().st_ino
+    monkeypatch.setattr("time.time_ns", lambda: 1234)
+
+    mark_tree_change(str(tmp_path))
+
+    assert marker.read_bytes() == b"1234"
+    assert marker.stat().st_ino == inode
+
+
+def test_mark_retries_short_write(tmp_path, monkeypatch):
+    marker = tmp_path / "webapi-last-change"
+    marker.write_bytes(b"1234")
+    monkeypatch.setattr("time.time_ns", lambda: 5678)
+    pwrite = os.pwrite
+
+    def short_write(fd, data, offset):
+        return pwrite(fd, data[:2], offset)
+
+    monkeypatch.setattr(os, "pwrite", short_write)
+    mark_tree_change(str(tmp_path))
+
+    assert marker.read_bytes() == b"5678"
+
+
+@pytest.mark.parametrize("has_mark", [False, True], ids=["first-mark", "old-mark"])
+def test_sqlite_commit_without_mark_invalidates_revision_and_birth_list(
+    tmp_path, has_mark
+):
+    db_path = tmp_path / "sqlite.db"
+    marker = tmp_path / "webapi-last-change"
+    if has_mark:
+        marker.write_bytes(b"2000000000")
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("CREATE TABLE sample (value INTEGER)")
+        db.commit()
+        os.utime(db_path, (1, 1))
+        before = tree_cache_revision(tmp_path)
+        inode = db_path.stat().st_ino
+        with patch(
+            "gramps_webapi.api.cache.get_db_manager",
+            return_value=SimpleNamespace(path=tmp_path),
+        ):
+            document = {"written_at": 3}
+            was_current = _state("test-tree", document)[1]
+            db.execute("INSERT INTO sample VALUES (1)")
+            db.commit()
+            assert db_path.stat().st_ino == inode
+            assert tree_cache_revision(tmp_path) != before
+            assert was_current
+            assert not _state("test-tree", document)[1]
+    assert marker.exists() == has_mark
 
 
 def test_writable_marker_advances_when_utime_is_denied(api, writer, monkeypatch):
@@ -245,11 +339,7 @@ def test_name_group_advances_mark(api, writer):
 
 def test_failed_mark_keeps_committed_write(api, writer, caplog):
     _, _, manager, _ = api
-    with patch(
-        "gramps_webapi.tree_changes.open",
-        side_effect=OSError("marker unavailable"),
-        create=True,
-    ):
+    with patch("os.pwrite", side_effect=OSError("marker unavailable")):
         with DbTxn("Hide former name", writer) as txn:
             hide_name(writer, txn)
     reader = manager.get_db().db
