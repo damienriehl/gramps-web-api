@@ -113,6 +113,13 @@ def twin(tmp_path_factory):
     return open_site("birthdays_two", OTHER_DAY, tmp_path_factory.mktemp("two"))
 
 
+@pytest.fixture(autouse=True)
+def fresh_lists(request):
+    """Let no list get older than five minutes on a slow machine. That hides more days."""
+    for name in {"site", "twin"} & set(request.fixturenames):
+        request.getfixturevalue(name).list_readers()
+
+
 def record_urls(tree):
     """GET URLs for single records, with every parameter that adds data."""
     full = "?extend=all&profile=all&backlinks=true"
