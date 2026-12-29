@@ -141,6 +141,8 @@ def test_shared_postgres_needs_treeid():
 def test_collation_failure_logged_once(db, caplog, monkeypatch):
     """The fallback is logged once per collation, not on every request."""
     monkeypatch.setattr(db_backend, "_FAILED_COLLATIONS_LOGGED", set())
+    # An earlier test can leave the root logger at ERROR.
+    caplog.set_level("WARNING")
     with patch.object(
         db_backend, "resolve_collation", side_effect=RuntimeError("no locale")
     ) as resolve:
