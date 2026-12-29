@@ -150,6 +150,7 @@ from .util import (
     get_locale_for_language,
     get_site_name,
     gramps_object_from_dict,
+    require_tree_import_enabled,
     send_email,
     update_usage_ai,
     update_usage_people,
@@ -680,6 +681,7 @@ def import_file(
 ):
     """Import a file."""
     try:
+        require_tree_import_enabled()
         dry_run_result = dry_run_import(
             file_name=file_name,
             extension=extension,
@@ -740,6 +742,7 @@ def restore_backup(
     per-object-type summary of the changeset in both cases.
     """
     try:
+        require_tree_import_enabled()
         summary, _ = _reset_tree(
             tree=tree,
             user_id=user_id,
@@ -859,6 +862,8 @@ def restore_backup_archive(
     """
     result: dict[str, Any] = {}
     try:
+        if data:
+            require_tree_import_enabled()
         backup = read_backup(file_name, verify=False)
         result["manifest"] = backup.manifest
         if data:

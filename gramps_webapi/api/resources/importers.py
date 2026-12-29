@@ -45,6 +45,7 @@ from ..util import (
     get_db_handle,
     get_tree_from_jwt,
     remove_file_on_error,
+    require_tree_import_enabled,
 )
 from ...types import ResponseReturnValue
 from . import FreshProtectedResource, ProtectedResource
@@ -55,6 +56,16 @@ from .schemas import (
     RestoreSummarySchema,
 )
 from .util import get_importers
+
+
+@api_blueprint.before_app_request
+def refuse_disabled_import_uploads() -> None:
+    """Give every role the same denial before guest checks or upload handling."""
+    if request.method == "POST" and request.endpoint in {
+        "api.importer-file",
+        "api.restore-file",
+    }:
+        require_tree_import_enabled()
 
 
 class ImportersResource(ProtectedResource, GrampsJSONEncoder):

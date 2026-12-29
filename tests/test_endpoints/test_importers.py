@@ -23,14 +23,17 @@
 import io
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import pytest
 from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
+from werkzeug.exceptions import HTTPException
 
+from gramps_webapi.api.tasks import import_file, restore_backup, restore_backup_archive
 from gramps_webapi.app import create_app
 from gramps_webapi.auth import add_user, set_tree_details, user_db
-from gramps_webapi.auth.const import ROLE_EDITOR, ROLE_OWNER
+from gramps_webapi.auth.const import ROLE_CONTRIBUTOR, ROLE_EDITOR, ROLE_OWNER
 from gramps_webapi.const import ENV_CONFIG_FILE, TEST_EMPTY_GRAMPS_AUTH_CONFIG
 
 from .. import ExampleDbInMemory
@@ -45,6 +48,41 @@ from .checks import (
 from .util import fetch_header
 
 TEST_URL = BASE_URL + "/importers/"
+IMPORT_DISABLED_MESSAGE = "Imports are switched off on this site."
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [(None, True), ("true", True), ("false", False), ("off", False)],
+)
+def test_allow_tree_import_from_environment(monkeypatch, value, expected):
+    """Load the switch from the environment, with imports enabled by default."""
+    monkeypatch.setenv(ENV_CONFIG_FILE, TEST_EMPTY_GRAMPS_AUTH_CONFIG)
+    monkeypatch.delenv("GRAMPSWEB_ALLOW_TREE_IMPORT", raising=False)
+    if value is not None:
+        monkeypatch.setenv("GRAMPSWEB_ALLOW_TREE_IMPORT", value)
+    app = create_app(config={"TREE": "multi", "MEDIA_PREFIX_TREE": True})
+    assert app.config["ALLOW_TREE_IMPORT"] is expected
+
+
+@pytest.mark.parametrize(
+    "task, options",
+    [
+        (import_file, {"extension": "gramps"}),
+        (restore_backup, {"extension": "gramps"}),
+        (restore_backup_archive, {"data": True, "tree_settings": True, "users": True}),
+    ],
+)
+def test_queued_tree_import_refused(task, options, tmp_path):
+    """An already queued task rejects the upload using the worker's setting."""
+    upload = tmp_path / "tree-backup"
+    upload.write_bytes(b"not a backup")
+    app = get_test_client().application
+    with app.app_context(), patch.dict(app.config, {"ALLOW_TREE_IMPORT": False}):
+        with pytest.raises(HTTPException, match=IMPORT_DISABLED_MESSAGE) as exc:
+            task.run(tree="tree", user_id="user", file_name=str(upload), **options)
+    assert exc.value.code == 403
+    assert not upload.exists()
 
 
 class TestImporters(unittest.TestCase):
@@ -137,16 +175,61 @@ class TestImportersExtensionFile(unittest.TestCase):
         assert rv.status_code == 403
 
     def test_importers_no_data(self):
-        """Test missing file."""
+        """With imports enabled, both routes validate the uploaded file."""
         headers = fetch_header(self.client, role=ROLE_OWNER)
-        rv = self.client.post(
-            f"{TEST_URL}gramps/file",
-            data=None,
-            headers=headers,
-        )
-        assert rv.status_code == 400
-        assert "error" in rv.json
-        assert "empty" in rv.json["error"]["message"]
+        with patch.dict(self.test_app.config, {"ALLOW_TREE_IMPORT": True}):
+            for route in ("file", "file/restore"):
+                with self.subTest(route=route):
+                    rv = self.client.post(f"{TEST_URL}gramps/{route}", headers=headers)
+                    assert rv.status_code == 400
+                    assert "empty" in rv.json["error"]["message"]
+
+    def test_tree_import_routes_disabled(self):
+        """Refuse uploads before reading from the request stream for any role."""
+        contributor = {"name": "contributor", "password": "test-password"}
+        with self.test_app.app_context():
+            add_user(**contributor, role=ROLE_CONTRIBUTOR)
+        with (
+            patch.dict(TEST_USERS, {ROLE_CONTRIBUTOR: contributor}),
+            patch.dict(self.test_app.config, {"ALLOW_TREE_IMPORT": False}),
+        ):
+            for role in TEST_USERS:
+                headers = fetch_header(self.client, role=role)
+                paths = [f"{TEST_URL}gramps/file", f"{TEST_URL}gramps/file/restore"]
+                if role == ROLE_OWNER:
+                    paths += [
+                        f"{BASE_URL}/backups/restore",
+                        f"{BASE_URL}/backups/example/restore",
+                        f"{TEST_URL}gramps/file?dry_run=true",
+                        f"{TEST_URL}gramps/file/restore?dry_run=true",
+                    ]
+                for path in paths:
+                    with self.subTest(role=role, path=path):
+                        body = Mock(wraps=io.BytesIO(b"backup"))
+                        rv = self.client.post(
+                            path,
+                            headers=headers,
+                            environ_overrides={
+                                "wsgi.input": body,
+                                "CONTENT_LENGTH": "6",
+                            },
+                        )
+                        assert rv.status_code == 403
+                        assert rv.json["error"]["message"] == IMPORT_DISABLED_MESSAGE
+                        body.read.assert_not_called()
+                        body.readinto.assert_not_called()
+
+    def test_tree_import_capability(self):
+        """Metadata reports whether an owner can import tree data."""
+        headers = fetch_header(self.client, role=ROLE_OWNER)
+        for enabled in (True, False):
+            with (
+                self.subTest(enabled=enabled),
+                patch.dict(self.test_app.config, {"ALLOW_TREE_IMPORT": enabled}),
+            ):
+                rv = self.client.get(f"{BASE_URL}/metadata/server/", headers=headers)
+                assert rv.status_code == 200
+                assert rv.json["server"]["tree_import"] is enabled
 
     def test_importers_unknown_extension_leaves_no_file(self):
         """Test that an unknown extension is rejected before the body is stored."""
