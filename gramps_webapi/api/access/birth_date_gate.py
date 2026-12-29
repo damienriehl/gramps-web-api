@@ -27,7 +27,6 @@ from gramps.gen.lib.date import Date, DateError
 from .birth_dates import (
     AGE_ATTRIBUTES,
     BIRTH_TYPES,
-    Merges,
     counts_as_parent,
     has_day,
     is_birth_type,
@@ -76,10 +75,11 @@ class BirthDateReader:
     unproven_families: frozenset[str] = frozenset()
     unproven_children: frozenset[tuple[str, str]] = frozenset()
     unproven_parents: frozenset[tuple[str, str]] = frozenset()
-    # Each unproven change for `birth_dates.Merges`, those of everybody and those that
-    # only this reader can't count.
-    memberships: tuple[Any, ...] = field(default=(), hash=False)
-    own_memberships: tuple[Any, ...] = field(default=(), hash=False)
+    # A family and two people in it whom only a merge brought together: a parent and a
+    # child, or both parents. For everybody and for this reader.
+    pairs: frozenset[tuple[str, str, str]] = frozenset()
+    # Nobody can tell what became of a link without proof. Then no link counts.
+    closed: bool = False
     as_of: float = 0.0
     # whether the tree has not changed since `as_of`
     current: bool = False
@@ -102,13 +102,8 @@ class BirthDateReader:
                     self.unproven_families,
                     map("/".join, self.unproven_children),
                     map("/".join, self.unproven_parents),
-                    [
-                        json.dumps([whose, group], sort_keys=True)
-                        for whose, groups in enumerate(
-                            (self.memberships, self.own_memberships)
-                        )
-                        for group in groups
-                    ],
+                    map("/".join, self.pairs),
+                    [str(self.closed)],
                 ),
             )
         )
@@ -493,35 +488,34 @@ class BirthDateGate:
     def _last_typed_by_reader(self, handle: str) -> bool:
         """Ask the tree's own history. The companion asks it with the same function."""
         person, changes = self._typed[handle]
+        undodb = self._db.undodb
+
+        def history() -> Iterable[tuple[Any, Any, Any]]:
+            page = 0
+            while rows := undodb.get_object_changes(
+                "Event",
+                handle,
+                page=(page := page + 1),
+                pagesize=20,
+                ascending=False,
+                known_count=0,
+            )[0]:
+                for row in rows:
+                    yield row["old_data"], row["new_data"], row["transaction_id"]
+
+        def describe(transaction: int) -> str | None:
+            found = undodb.get_transaction(transaction, old_data=False, new_data=False)
+            return found["description"] if found else None
+
         return typed_day_stands(
             self._raw(EVENT, handle),
             [subject["handle"] for subject in self._subjects(handle)],
             person,
             changes,
-            self._history("Event", handle),
-            self._describe,
+            history(),
+            describe,
             self._extra_types,
         )
-
-    def _history(self, class_name: str, handle: str) -> Iterable[tuple[Any, Any, Any]]:
-        """Go through the changes of a record, the newest first."""
-        page = 0
-        while rows := self._db.undodb.get_object_changes(
-            class_name,
-            handle,
-            page=(page := page + 1),
-            pagesize=20,
-            ascending=False,
-            known_count=0,
-        )[0]:
-            for row in rows:
-                yield row["old_data"], row["new_data"], row["transaction_id"]
-
-    def _describe(self, transaction: int) -> str | None:
-        found = self._db.undodb.get_transaction(
-            transaction, old_data=False, new_data=False
-        )
-        return found["description"] if found else None
 
     def _subjects(self, event_handle: str) -> list[Any]:
         """Return the people whose event this is."""
@@ -632,16 +626,7 @@ class BirthDateGate:
     def _relatives(self, reader: BirthDateReader) -> Iterable[str]:
         """The reader's children, and the spouse if the site says so, by links that count."""
         person = self._raw(PERSON, reader.person)
-        if person is None:
-            return
-        merges = Merges(
-            (*reader.memberships, *reader.own_memberships),
-            lambda handle: self._raw(FAMILY, handle),
-            lambda handle: self._raw(PERSON, handle),
-            lambda handle: self._history("Family", handle),
-            self._describe,
-        )
-        if merges.lost(reader.own_memberships, reader.person):
+        if person is None or reader.closed:
             return
         newcomers = reader.parents | reader.unproven_parents
         for family_handle in person.get("family_list") or ():
@@ -656,15 +641,15 @@ class BirthDateGate:
                 family.get("mother_handle"),
             ):
                 continue
-            there = {family.get("father_handle"), family.get("mother_handle")} - {None}
-            listed = {p for handle, p in newcomers if handle == family_handle}
-            now = {
-                p: {q for q in there if q == p or merges.is_now(p, q)} for p in listed
-            }
-            new = set().union(*now.values())
-            if reader.person in new or not all(now.values()):
+            new = {parent for handle, parent in newcomers if handle == family_handle}
+            if reader.person in new or not new <= {
+                family.get("father_handle"),
+                family.get("mother_handle"),
+            }:
                 # Either the reader is the one without proof, or somebody replaced that
-                # parent or left no trace of them, and nobody can tell who it is now.
+                # parent without a merge, and nobody can tell who it is now.
+                continue
+            if self._lost_a_child(reader, family_handle, family):
                 continue
             if not self._settled(reader, family_handle, family):
                 continue
@@ -673,8 +658,8 @@ class BirthDateGate:
             if (
                 spouse in reader.confirmed
                 and spouse not in new
-                and not merges.moved(family_handle, reader.person)
-                and not merges.moved(family_handle, spouse)
+                and (family_handle, reader.person, spouse) not in reader.pairs
+                and (family_handle, spouse, reader.person) not in reader.pairs
                 and is_couple(family, lambda handle: self._raw(EVENT, handle))
                 and self._only_spouse(reader.person) == spouse
                 and self._only_spouse(spouse) == reader.person
@@ -691,12 +676,31 @@ class BirthDateGate:
                     handle,
                 ) in reader.children | reader.unproven_children:
                     continue
-                if merges.moved(family_handle, reader.person, handle):
+                if (family_handle, reader.person, handle) in reader.pairs:
                     continue
                 child = self._raw(PERSON, handle)
                 # all three records have to agree about the link
                 if child and family_handle in (child.get("parent_family_list") or ()):
                     yield handle
+
+    def _lost_a_child(
+        self, reader: BirthDateReader, family_handle: str, family: dict[str, Any]
+    ) -> bool:
+        """Whether a listed child is nobody any more, and may be any of the others.
+
+        The companion takes everybody from its list whose merge the history tells.
+        """
+        there = {
+            ref.get("ref")
+            for ref in family.get("child_ref_list") or ()
+            if isinstance(ref, dict)
+        }
+        return any(
+            handle == family_handle
+            and child not in there
+            and self._raw(PERSON, child) is None
+            for handle, child in reader.children | reader.unproven_children
+        )
 
     def _only_spouse(self, handle: str) -> str | None:
         person = self._raw(PERSON, handle) or {}

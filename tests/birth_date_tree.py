@@ -305,14 +305,15 @@ def write_readers(
             "families": [],
             "children": {},
             "parents": {},
-            "memberships": [],
+            "pairs": {},
+            "closed": False,
         }
         for name in ("self", "mother")
     }
     for name, entry in blocked.items():
         readers[user_ids[name]].update(entry)
     document = {
-        "version": 2,
+        "version": 3,
         "written_at": time.time() if written_at is None else written_at,
         "readers": readers,
         "typed": {user_ids[name]: births for name, births in (typed or {}).items()},
@@ -324,7 +325,8 @@ def write_readers(
             "families": [],
             "children": {},
             "parents": {},
-            "memberships": [],
+            "pairs": {},
+            "closed": False,
             **(unproven or {}),
         }
     if spouses is not None:

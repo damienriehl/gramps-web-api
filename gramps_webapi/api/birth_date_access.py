@@ -40,7 +40,7 @@ from .access.birth_date_gate import (
 )
 
 READERS_MAX_AGE = 300  # seconds
-READERS_VERSION = 2
+READERS_VERSION = 3
 # keys of people and families whose values never depend on a birth date
 DATELESS_KEYS = frozenset(
     {
@@ -249,21 +249,24 @@ def _pairs(children: Any) -> frozenset[tuple[str, str]]:
     )
 
 
-def _groups(memberships: Any) -> tuple[Any, ...]:
-    """Check the unproven changes that `Merges` reads."""
-    if not isinstance(memberships, list):
+def _triples(pairs: Any) -> frozenset[tuple[str, str, str]]:
+    """Read two people of a family for each family."""
+    if not isinstance(pairs, dict):
         raise TypeError
-    for named, children, parents, ids, (number, name) in memberships:
-        for family, kids in named:
-            _names([family])
-            _names(kids)
-        for people in (children, parents):
-            for before in people.values():
-                _names(before)
-        _names(list(ids.values()))
-        if not isinstance(number, int) or not isinstance(name, str):
-            raise TypeError
-    return tuple(memberships)
+    found = [(family, *_pair(pair)) for family, some in pairs.items() for pair in some]
+    return frozenset(found)
+
+
+def _pair(pair: Any) -> tuple[str, str]:
+    if not isinstance(pair, list) or len(pair) != 2 or len(_names(pair)) != 2:
+        raise TypeError
+    return pair[0], pair[1]
+
+
+def _is_closed(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError
+    return value
 
 
 def known_deaths(tree: str) -> KnownDeaths:
@@ -351,13 +354,13 @@ def find_reader(tree: str, user_id: str | None) -> BirthDateReader | None:
             unproven_families=_names(unproven["families"]),
             unproven_children=_pairs(unproven["children"]),
             unproven_parents=_pairs(unproven["parents"]),
-            memberships=_groups(unproven["memberships"]),
-            own_memberships=_groups(entry["memberships"]),
+            pairs=_triples(unproven["pairs"]) | _triples(entry["pairs"]),
+            closed=_is_closed(unproven["closed"]) or _is_closed(entry["closed"]),
             as_of=as_of,
             current=current,
             confirmed=_confirmed_people(document),
         )
-    except (TypeError, KeyError, ValueError, AttributeError):
+    except (TypeError, KeyError):
         # a list from an older companion does not say which links count
         return None
 
