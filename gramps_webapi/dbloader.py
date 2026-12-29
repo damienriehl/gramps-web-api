@@ -51,6 +51,7 @@ from gramps.gen.user import UserBase
 from gramps.gen.utils.config import get_researcher
 from gramps.gen.utils.configmanager import ConfigManager
 
+from .tree_changes import mark_tree_change
 from .undodb import DbUndoSQLWeb
 
 _ = glocale.translation.gettext
@@ -222,6 +223,15 @@ class WebDbSessionManager:
         def create_undo_manager():
             if dbid == "sqlite":
                 dburl = f"sqlite:///{db.undolog}"
+                if mode == DBMODE_W:
+                    commit = db.dbapi.commit
+
+                    def commit_and_mark():
+                        # This is also where writes without undo entries commit.
+                        commit()
+                        mark_tree_change(filename)
+
+                    db.dbapi.commit = commit_and_mark
             elif dbid in ["postgresql", "sharedpostgresql"]:
                 dbargs = get_postgres_credentials(filename, username, password)
                 dburl = f"postgresql+psycopg2://{username}:{password}@{dbargs['host']}:{dbargs['port']}/{dbargs['dbname']}"

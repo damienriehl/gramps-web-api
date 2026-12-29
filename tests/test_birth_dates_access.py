@@ -408,7 +408,7 @@ def test_a_new_death_opens_nothing_before_the_history_has_it(site):
     with (
         patch(
             "gramps_webapi.api.birth_date_access._last_change",
-            return_value=time.time() - 100,
+            return_value=time.time_ns() - 100_000_000_000,
         ),
         patch(
             "gramps_webapi.undodb.DbUndoSQLWeb.get_object_changes_state",

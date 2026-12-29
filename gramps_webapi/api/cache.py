@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from functools import wraps
 from typing import Callable, Collection
 
@@ -26,6 +25,7 @@ from gramps_webapi.api.birth_date_access import request_cache_part, shortening_i
 from gramps_webapi.auth.const import PERM_VIEW_PRIVATE
 from gramps_webapi.const import MIME_PDF
 from gramps_webapi.single_tree import get_single_tree_id
+from gramps_webapi.tree_changes import tree_cache_revision, tree_last_change
 
 thumbnail_cache = Cache()
 request_cache = Cache()
@@ -34,20 +34,11 @@ persistent_cache = Cache()
 USER_DICT_CACHE_TIMEOUT = 60
 
 
-def get_db_last_change_timestamp(tree_id: str) -> int | float | None:
-    """Get the last change timestamp of the database.
-
-    We do this by looking at the modification time of the meta db file.
-    If the file does not exist, returns None.
-    """
+def get_db_last_change_timestamp(tree_id: str) -> int | None:
+    """Get the latest tree change in nanoseconds."""
     if not tree_id:
         raise ValueError("Tree ID must not be empty")
-    dbmgr = get_db_manager(tree_id)
-    meta_path = os.path.join(dbmgr.dbdir, dbmgr.dirname, "meta_data.db")
-    try:
-        return os.path.getmtime(meta_path)
-    except FileNotFoundError:
-        return None
+    return tree_last_change(get_db_manager(tree_id).path)
 
 
 def _hash_request_args() -> str:
@@ -111,11 +102,8 @@ def make_cache_key_request(*args, **kwargs):
     if shortening_is_on():
         # and on whether, and for whom, birth dates are shortened
         permission_hash += f":{request_cache_part(tree_id)}"
-    db_timestamp = get_db_last_change_timestamp(tree_id)
-    if db_timestamp is None:
-        raise ValueError("Database last change timestamp is None")
-
-    cache_key = tree_id + str(db_timestamp) + request.path + arg_hash + permission_hash
+    revision = tree_cache_revision(get_db_manager(tree_id).path)
+    cache_key = tree_id + str(revision) + request.path + arg_hash + permission_hash
     if g.get("member_reader"):
         # A cached editor list must never bypass a relative's cap.
         cache_key += f":member:{current_app.config['MEMBER_LIST_CAP']}"
@@ -127,13 +115,7 @@ def make_cache_key_request(*args, **kwargs):
 
 def skip_cache_condition_request(*args, **kwargs) -> bool:
     """Condition to skip caching for a request."""
-    # skip caching if the user is not authorized to view private records
-    tree_id = get_tree_from_jwt_or_fail()
-    db_timestamp = get_db_last_change_timestamp(tree_id)
-    # if the database timestamp is None, we cannot determine if the db
-    # was changed, so we skip caching!
-    should_skip = db_timestamp is None
-    return should_skip
+    return get_db_last_change_timestamp(get_tree_from_jwt_or_fail()) is None
 
 
 def skip_cache_missing_media(*args, **kwargs) -> bool:

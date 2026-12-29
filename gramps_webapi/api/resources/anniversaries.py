@@ -44,10 +44,11 @@ from ...auth import (
 from ...auth.const import ACCESS_TOKEN_SCOPE_ANNIVERSARIES_ICS, PERM_VIEW_PRIVATE
 from ..member_limits import check_reader
 from ...const import GRAMPS_NAMESPACES
+from ...tree_changes import tree_cache_revision
 from ...types import Handle
 from ..birth_date_access import feed_policy
 from ..blueprint import api_blueprint
-from ..cache import get_db_last_change_timestamp, request_cache
+from ..cache import request_cache
 from ..name_format import format_person_name, validate_name_format
 from ..ratelimiter import limiter
 from ..util import (
@@ -104,7 +105,7 @@ def _calendar_etag(
     tree_name: str,
     view_private: bool | str,
     args: dict,
-    timestamp,
+    revision,
     locale: GrampsLocale,
     filter_definitions: list[dict],
     current_year: int,
@@ -122,7 +123,7 @@ def _calendar_etag(
         ICS_FORMAT_VERSION,
         tree_id,
         tree_name,
-        timestamp,
+        revision,
         view_private,
         str(locale.language),
         normalized,
@@ -678,8 +679,9 @@ class AnniversariesIcsResource(Resource):
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]
         )
-        tree_name = get_db_manager(tree_id).name
-        timestamp = get_db_last_change_timestamp(tree_id)
+        manager = get_db_manager(tree_id)
+        tree_name = manager.name
+        revision = tree_cache_revision(manager.path)
         current_year = datetime.now(timezone.utc).year
         filter_definitions, missing_filter = _filter_dependencies(args)
         etag = _calendar_etag(
@@ -687,13 +689,13 @@ class AnniversariesIcsResource(Resource):
             tree_name,
             view_private if policy.full_birth_dates else policy.cache_key(),
             args,
-            timestamp,
+            revision,
             locale,
             filter_definitions,
             current_year=current_year,
         )
         cache_key = f"anniversaries_ics:{etag}"
-        if timestamp is not None:
+        if revision is not None:
             if request.if_none_match.contains_weak(etag):
                 return _calendar_response("", etag)
             cached = request_cache.get(cache_key)
@@ -721,7 +723,7 @@ class AnniversariesIcsResource(Resource):
         finally:
             close_db(db_handle)
 
-        if timestamp is not None:
+        if revision is not None:
             request_cache.set(cache_key, payload, timeout=ICS_CACHE_TIMEOUT)
         else:
             etag = hashlib.sha256((etag + payload).encode()).hexdigest()

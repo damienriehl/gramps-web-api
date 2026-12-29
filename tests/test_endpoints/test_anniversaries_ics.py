@@ -14,6 +14,9 @@
 import gzip
 import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -153,11 +156,33 @@ class TestAnniversariesIcs(unittest.TestCase):
         self.assertEqual(deaths.status_code, 200)
         self.assertNotEqual(births.headers["ETag"], deaths.headers["ETag"])
 
+    def test_replaced_tree_invalidates_feed_etag(self):
+        _, token = self._create_token()
+        url = f"{ICS_URL}?token={token}"
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "meta_data.db").touch()
+            sqlite = path / "sqlite.db"
+            sqlite.touch()
+            manager = SimpleNamespace(path=path, name="Test tree")
+            with patch(
+                "gramps_webapi.api.resources.anniversaries.get_db_manager",
+                return_value=manager,
+            ):
+                first = self.client.get(url)
+                self.assertEqual(first.status_code, 200)
+                headers = {"If-None-Match": first.headers["ETag"]}
+                self.assertEqual(self.client.get(url, headers=headers).status_code, 304)
+                replacement = path / "replacement"
+                replacement.touch()
+                replacement.replace(sqlite)
+                self.assertEqual(self.client.get(url, headers=headers).status_code, 200)
+
     def test_feed_without_database_timestamp_uses_body_etag(self):
         """Backends without an early timestamp still receive a body validator."""
         _, token = self._create_token()
         with patch(
-            "gramps_webapi.api.resources.anniversaries.get_db_last_change_timestamp",
+            "gramps_webapi.api.resources.anniversaries.tree_cache_revision",
             return_value=None,
         ):
             rv = self.client.get(f"{ICS_URL}?token={token}&event_types=Marriage")

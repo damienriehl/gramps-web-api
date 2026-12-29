@@ -31,6 +31,7 @@ import json
 from contextlib import contextmanager
 from functools import partial
 from typing import (
+    TYPE_CHECKING,
     Callable,
     ContextManager,
     Generator,
@@ -75,6 +76,9 @@ from .sanitize import (
     note_links,
     sanitize,
 )
+
+if TYPE_CHECKING:
+    from ..search.text import ObjectRows
 
 # primary object classes with privacy, by class name
 CLASS_NAMES = [
@@ -648,6 +652,26 @@ class RestrictedDb(DbReadBase):
             self.__check_references_many(class_name, [data for _, data in batch])
             for handle, data in batch:
                 yield handle, self.__sanitize(class_name, data)
+
+    def iter_public_person_search_rows(
+        self, handles: Iterable[str]
+    ) -> Iterator[ObjectRows]:
+        """Build only the public search documents of the people requested."""
+        from ..search.text import VARIANT_FULL, object_rows
+
+        handles = list(handles)
+        self.__check_visible_many("Person", handles)
+        visible = (handle for handle in handles if self.is_visible("Person", handle))
+        for _, data in _raw_data_many(self.__db, CLASS_TO_KEY_MAP["Person"], visible):
+            if data.get("private"):
+                continue
+            rows = object_rows(data_to_object(data), "Person")
+            # Use the stored names for indexing so display placeholders never match.
+            rows.docs = [
+                doc for doc in rows.docs if doc[1] != VARIANT_FULL and not doc[2]
+            ]
+            rows.refs.clear()
+            yield rows
 
     def __check_references_many(self, class_name: str, items: list[RawData]) -> None:
         """Look up whether everything the objects reference is visible."""

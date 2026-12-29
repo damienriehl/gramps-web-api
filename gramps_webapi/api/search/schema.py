@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextlib import contextmanager
 
 import sqlalchemy as sa
 from sqlalchemy import event
@@ -278,3 +279,29 @@ def get_engine(db_url: str) -> sa.Engine:
             _create_schema(engine)
             _engines[db_url] = engine
         return _engines[db_url]
+
+
+@contextmanager
+def temporary_people_index(engine: sa.Engine):
+    """Open an isolated index for a Guest's bounded set of people."""
+    if engine.dialect.name == "sqlite":
+        memory = sa.create_engine("sqlite://")
+        try:
+            with memory.begin() as conn:
+                for statement in _statements(_SQLITE + _TABLES.format(float="REAL")):
+                    conn.exec_driver_sql(statement)
+                yield conn
+        finally:
+            memory.dispose()
+    else:
+        with engine.begin() as conn:
+            # Shadow the persistent tables for this connection and transaction.
+            conn.exec_driver_sql(
+                "CREATE TEMP TABLE search_obj (LIKE search_obj) ON COMMIT DROP"
+            )
+            conn.exec_driver_sql(
+                "CREATE TEMP TABLE search_doc (LIKE search_doc INCLUDING GENERATED)"
+                " ON COMMIT DROP"
+            )
+            conn.exec_driver_sql("ALTER TABLE search_doc DROP COLUMN id")
+            yield conn

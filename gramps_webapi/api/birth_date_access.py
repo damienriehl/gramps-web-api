@@ -284,7 +284,7 @@ def _state(tree: str, document: dict[str, Any]) -> tuple[float, bool]:
     # their last change, so only a change in an earlier second is surely on the list.
     as_of = float(int(min(float(document["written_at"]), time.time())))
     changed = _last_change(tree)
-    return as_of, changed is not None and changed < as_of
+    return as_of, changed is not None and changed < int(as_of) * 1_000_000_000
 
 
 def spouses_see_days() -> bool:
@@ -364,7 +364,7 @@ def find_typed(tree: str, user_id: str | None) -> TypedBirths | None:
     return TypedBirths(births)
 
 
-def _last_change(tree: str) -> int | float | None:
+def _last_change(tree: str) -> int | None:
     # imported here, since .cache imports .util, which imports this module
     from .cache import (  # pylint: disable=import-outside-toplevel
         get_db_last_change_timestamp,

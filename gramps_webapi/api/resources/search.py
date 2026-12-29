@@ -35,6 +35,7 @@ from webargs import fields, validate
 
 from ...auth.const import PERM_TRIGGER_REINDEX, PERM_VIEW_PRIVATE
 from ...const import PRIMARY_GRAMPS_OBJECTS
+from ..access import RestrictedDb
 from ..auth import has_permissions, require_permissions
 from ..blueprint import api_blueprint
 from ..member_limits import limit_page
@@ -224,8 +225,8 @@ class SearchResource(GrampsJSONEncoder, ProtectedResource):
     ) -> tuple[int, list[dict]]:
         """Search for a Guest: only people, and only those they can open.
 
-        The index can be older than the tree, so the total counts the people
-        who are visible now, not the matches.
+        The persistent index supplies candidates. The tree decides what they
+        match before totals, scores, ranks and pages are returned.
         """
         if "person" not in (args.get("type") or ["person"]):
             return 0, []
@@ -236,12 +237,23 @@ class SearchResource(GrampsJSONEncoder, ProtectedResource):
             object_types=["person"],
             **options,
         )
-        hits = [hit for hit in hits if self.db_handle.has_person_handle(hit["handle"])]
+        if not hits:
+            return 0, []
+        db = self.db_handle
+        query = options["query"]
+        if not query or query.strip() == "*":
+            hits = [hit for hit in hits if db.has_person_handle(hit["handle"])]
+            for rank, hit in enumerate(hits):
+                hit["rank"] = rank
+            total = len(hits)
+        else:
+            assert isinstance(db, RestrictedDb)
+            rows = list(
+                db.iter_public_person_search_rows(hit["handle"] for hit in hits)
+            )
+            total, hits = searcher.search_current_people(rows, **options)
         start = (args["page"] - 1) * args["pagesize"]
-        page = hits[start : start + args["pagesize"]]
-        for rank, hit in enumerate(page, start):
-            hit["rank"] = rank
-        return len(hits), page
+        return total, hits[start : start + args["pagesize"]]
 
     @api_blueprint.response(200, SearchResultSchema(many=True))
     @api_blueprint.arguments(SearchQueryArgs, location="query")

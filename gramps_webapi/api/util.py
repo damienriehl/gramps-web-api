@@ -66,7 +66,7 @@ from werkzeug.security import safe_join
 from ..auth import config_get, get_tree, get_tree_usage, set_tree_usage
 from ..auth.const import PERM_ADD_OBJ
 from ..config import DefaultConfig
-from ..const import DB_CONFIG_ALLOWED_KEYS, LOCALE_MAP, PRIMARY_GRAMPS_OBJECTS
+from ..const import DB_CONFIG_ALLOWED_KEYS, LOCALE_MAP
 from ..dbmanager import WebDbManager
 from ..single_tree import get_single_tree_id
 from ..util.task_state import progress_reporter
@@ -762,26 +762,6 @@ def get_total_number_of_objects(db_handle: DbReadBase):
         + db_handle.get_number_of_notes()
         + db_handle.get_number_of_tags()
     )
-
-
-def get_object_timestamps(
-    db_handle: DbReadBase,
-) -> dict[str, set[tuple[str, float | int]]]:
-    """Get change timestamps of all objects in the DB.
-
-    Returns a dictionary keyed by class name with sets of (handle, change
-    timestamp) tuples.
-    """
-    d: dict[str, set[tuple[str, float | int]]] = {}
-    for class_name in PRIMARY_GRAMPS_OBJECTS:
-        d[class_name] = set()
-        iter_method = db_handle.method("iter_%s_handles", class_name)
-        assert iter_method is not None, f"Method iter_{class_name}_handles not found"
-        query_method = db_handle.method("get_%s_from_handle", class_name)
-        for handle in iter_method():
-            obj = query_method(handle)
-            d[class_name].add((handle, obj.change))
-    return d
 
 
 def get_logger() -> logging.Logger:
