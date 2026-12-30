@@ -20,12 +20,44 @@
 """Gramps Json Encoder."""
 
 import hashlib
+from functools import lru_cache
 from typing import Any, Optional
 
 import gramps.gen.lib as lib
 from flask import Response, current_app, json
 from gramps.gen.db import DbBookmarks
 from gramps.gen.lib.baseobj import BaseObject
+from gramps.gen.lib.json_utils import data_to_object
+
+# These secondary records have the same public fields in Gramps' stored
+# state and in the API.
+_STORED_RECORDS = {
+    "Attribute",
+    "ChildRef",
+    "EventRef",
+    "MediaRef",
+    "Name",
+    "Surname",
+}
+_STORED_TYPES = {
+    cls.__name__: cls
+    for cls in (
+        lib.AttributeType,
+        lib.ChildRefType,
+        lib.EventRoleType,
+        lib.EventType,
+        lib.NameOriginType,
+        lib.NameType,
+    )
+}
+
+
+@lru_cache(maxsize=128)
+def _stored_type(cls, number):
+    """Get Gramps' XML label for a standard type code."""
+    return data_to_object(
+        {"_class": cls.__name__, "value": number, "string": ""}
+    ).xml_str()
 
 
 def default(obj: Any):
@@ -53,6 +85,7 @@ class GrampsJSONEncoder:
         total_items: int = -1,
         etag: Optional[str] = None,
         cache_control: Optional[str] = None,
+        already_extracted: bool = False,
     ) -> Response:
         """Prepare response."""
         if payload is None:
@@ -71,7 +104,7 @@ class GrampsJSONEncoder:
         else:
             self.filter_skip_keys = []
         response_string = json.dumps(
-            self.extract_objects(payload),
+            payload if already_extracted else self.extract_objects(payload),
             ensure_ascii=False,
             sort_keys=True,
             default=default,
@@ -100,6 +133,43 @@ class GrampsJSONEncoder:
             res.headers.add("Cache-Control", "no-cache")
 
         return res
+
+    def project_stored_record(self, data: dict, keys: list[str]) -> dict:
+        """Extract only the requested fields of an already access-checked record."""
+        row = {key: self._stored_value(data[key]) for key in keys if key in data}
+        for key in ("father_handle", "mother_handle"):
+            if key in row and row[key] is None:
+                row[key] = ""
+        return row
+
+    def _stored_value(self, value):
+        if isinstance(value, (list, tuple)):
+            return [self._stored_value(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        name = value["_class"]
+        if name == "Date":
+            record = dict(value)
+            del record["_class"]
+            date = lib.Date.__new__(lib.Date)
+            date.set_object_state(record)
+            return {"year": date.year, **record}
+        if name in _STORED_TYPES:
+            cls = _STORED_TYPES[name]
+            number = value["value"]
+            return (
+                value["string"] if number == cls._CUSTOM else _stored_type(cls, number)
+            )
+        if name in _STORED_RECORDS:
+            record = {
+                key: self._stored_value(item)
+                for key, item in value.items()
+                if key not in ("_class", "thumb")
+            }
+            if "rect" in record and record["rect"] is None:
+                record["rect"] = []
+            return record
+        return self.extract_objects(data_to_object(value), level=1)
 
     def is_null(self, value: Any) -> bool:
         """Test for empty value."""
