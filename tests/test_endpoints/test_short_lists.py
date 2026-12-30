@@ -1,13 +1,21 @@
 """Short lists preserve the bytes and access rules of full-object lists."""
 
 import json
+from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 from gramps.gen.db import DbTxn
 from gramps.gen.lib import Date, Event, EventRef, EventType, Media, MediaRef
+from gramps.gen.user import User
+from gramps.gen.utils.resourcepath import ResourcePath
+from gramps.plugins.importer.importxml import importData
 
+from gramps_webapi.api.cache import request_cache
 from gramps_webapi.api.member_limits import LIGHT_FIELDS
 from gramps_webapi.api.resources.base import GrampsObjectsResource
+from gramps_webapi.auth import add_user
+from gramps_webapi.auth.const import ROLE_ADMIN
 
 from ..birth_date_tree import CHANGED, open_site
 
@@ -15,17 +23,24 @@ NAME_KEYS = (
     "handle,gramps_id,primary_name,alternate_names,death_ref_index,event_ref_list"
 )
 EVENT_KEYS = "date,handle,place,type"
+MEDIA_KEYS = LIGHT_FIELDS["api.people"][1]
+FAMILY_KEYS = LIGHT_FIELDS["api.families"][0]
 LISTS = [
     (endpoint.removeprefix("api."), keys)
     for endpoint, sets in LIGHT_FIELDS.items()
     for keys in sets
 ] + [("people", NAME_KEYS)]
-ROLES = ("owner", "editor", "member", "self", "guest")
+ROLES = ("admin", "owner", "editor", "contributor", "member", "self", "guest")
+SHORTENED_ROLES = {"contributor", "member", "guest"}
+GUEST_HANDLES = {"people": "p-child", "families": "f-home", "events": "e-child"}
 
 
 @pytest.fixture(scope="module")
 def site(tmp_path_factory):
     api = open_site("Short lists", 23, tmp_path_factory.mktemp("short-lists"))
+    with api.app.app_context():
+        add_user("admin", "admin-password", role=ROLE_ADMIN, tree=api.tree_id)
+    api.login("admin")
     with api.database() as db, DbTxn("Plant private links", db) as txn:
         hidden = db.get_event_from_handle("e-dead")
         hidden.set_privacy(True)
@@ -68,32 +83,58 @@ def site(tmp_path_factory):
     return api
 
 
-@pytest.fixture
-def guest_lists(monkeypatch):
-    # Exercise the restricted database behind the Guest route allowlist.
-    monkeypatch.setattr("gramps_webapi.api.guest.is_guest_request", lambda: False)
+def clear_cache(site):
+    with site.app.app_context():
+        request_cache.clear()
 
 
-def compare(site, role, endpoint, keys, **params):
-    query = {"keys": keys, **params}
-    url = f"/api/{endpoint}/"
-    short = site.get(role, url, query_string=query)
-    full = site.get(role, url, query_string={**query, "keys": keys + ",change"})
-    assert short.status_code == full.status_code == 200
-    assert short.headers["X-Total-Count"] == full.headers["X-Total-Count"]
-    rows = full.get_json()
-    for row in rows:
-        del row["change"]
-    assert short.data == json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()
-    assert (
-        short.headers["ETag"] == site.get(role, url, query_string=query).headers["ETag"]
+def answer(response):
+    return (
+        response.status_code,
+        response.data,
+        response.headers.get("X-Total-Count"),
+        response.headers.get("ETag"),
     )
+
+
+@contextmanager
+def object_path(monkeypatch):
+    with monkeypatch.context() as objects:
+        objects.setattr(
+            GrampsObjectsResource, "_short_list_rows", lambda *a, **kw: None
+        )
+        yield
+
+
+def compare(site, monkeypatch, role, endpoint, keys, *, status=200, **params):
+    def read():
+        return site.get(
+            role, f"/api/{endpoint}/", query_string={"keys": keys, **params}
+        )
+
+    clear_cache(site)
+    with object_path(monkeypatch):
+        full = read()
+    clear_cache(site)
+    short = read()
+    assert answer(short) == answer(full)
+    if status is not None:
+        assert short.status_code == status
+    return short
 
 
 @pytest.mark.parametrize("role", ROLES)
 @pytest.mark.parametrize("endpoint,keys", LISTS)
-def test_list_bytes(site, guest_lists, role, endpoint, keys):
-    compare(site, role, endpoint, keys)
+def test_list_bytes(site, monkeypatch, role, endpoint, keys):
+    if role == "guest":
+        compare(site, monkeypatch, role, endpoint, keys, status=403)
+        if endpoint not in GUEST_HANDLES:
+            return
+        compare(
+            site, monkeypatch, role, endpoint, keys, handles=GUEST_HANDLES[endpoint]
+        )
+    else:
+        compare(site, monkeypatch, role, endpoint, keys)
 
 
 @pytest.mark.parametrize(
@@ -109,8 +150,287 @@ def test_list_bytes(site, guest_lists, role, endpoint, keys):
         {"rules": '{"rules":[{"name":"HasType","values":["Birth"]}]}'},
     ],
 )
-def test_list_options(site, guest_lists, params):
-    compare(site, "guest", "events", EVENT_KEYS, **params)
+def test_list_options(site, monkeypatch, params):
+    compare(site, monkeypatch, "member", "events", EVENT_KEYS, **params)
+    status = 200 if {"handles", "gramps_id"} & params.keys() else 403
+    compare(site, monkeypatch, "guest", "events", EVENT_KEYS, status=status, **params)
+
+
+@contextmanager
+def stored_change(site, table, handle, change):
+    stored = site.stored(table, handle)
+    row = json.loads(stored)
+    change(row)
+
+    def write(data):
+        with site.database() as db:
+            db.dbapi.execute(
+                f"UPDATE {table} SET json_data=? WHERE handle=?", [data, handle]
+            )
+            db.dbapi.commit()
+
+    write(json.dumps(row))
+    try:
+        yield
+    finally:
+        write(stored)
+        clear_cache(site)
+
+
+_MISSING = object()
+
+
+@pytest.mark.parametrize(
+    "table,path,value",
+    [
+        ("event", "date.thumb", "marker"),
+        ("event", "description", _MISSING),
+        ("event", "type", _MISSING),
+        ("event", "private", _MISSING),
+        ("event", "date.newyear", _MISSING),
+        ("event", "_class", "Unknown"),
+        ("event", "date._class", "Unknown"),
+        ("event", "date.dateval", [0, 0, 0, "odd"]),
+        ("event", "extra", "marker"),
+        ("person", "event_ref_list.0.role", _MISSING),
+        ("person", "event_ref_list.0.role._class", "NameType"),
+        ("person", "media_list.0.rect", _MISSING),
+        ("person", "media_list.0.rect", [0, 0, 10]),
+        ("person", "death_ref_index", _MISSING),
+        ("person", "primary_name._f", "marker"),
+        ("person", "primary_name", None),
+        ("person", "primary_name", _MISSING),
+        ("person", "primary_name.surname_list.0.primary", "odd"),
+        ("person", "primary_name.note_list", [42]),
+        ("person", "primary_name.citation_list", "odd"),
+        ("person", "event_ref_list.1.attribute_list.0.type.string", _MISSING),
+        ("family", "child_ref_list.0.mrel", _MISSING),
+        ("source", "title", None),
+        ("source", "title", _MISSING),
+    ],
+)
+def test_unfamiliar_records(site, monkeypatch, table, path, value):
+    handle, endpoint, keys = {
+        "event": ("e-child", "events", EVENT_KEYS),
+        "person": (
+            "p-child",
+            "people",
+            MEDIA_KEYS if path.startswith("media_list.") else NAME_KEYS,
+        ),
+        "family": ("f-home", "families", FAMILY_KEYS),
+        "source": ("s-town", "sources", "handle,title"),
+    }[table]
+
+    def change(row):
+        *fields, field = path.split(".")
+        for key in fields:
+            row = row[int(key) if key.isdigit() else key]
+        if value is _MISSING:
+            del row[field]
+        else:
+            row[field] = value
+
+    get_object = GrampsObjectsResource.get_object_from_handle
+    fallbacks = []
+
+    def count(self, handle):
+        fallbacks.append(handle)
+        return get_object(self, handle)
+
+    with stored_change(site, table, handle, change):
+        for role in ROLES:
+            for params in ({"handles": handle}, {}):
+                compare(site, monkeypatch, role, endpoint, keys, status=None, **params)
+        clear_cache(site)
+        with monkeypatch.context() as count_fallbacks:
+            count_fallbacks.setattr(
+                GrampsObjectsResource, "get_object_from_handle", count
+            )
+            site.get(
+                "owner",
+                f"/api/{endpoint}/",
+                query_string={"keys": keys, "handles": handle},
+            )
+        assert fallbacks == [handle]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d.update(date=None),
+        lambda d: d["date"].update(sortval="odd"),
+        lambda d: d["date"].pop("sortval"),
+        lambda d: d.update(gramps_id=42),
+        lambda d: d.pop("description"),
+    ],
+    ids=(
+        "null-date",
+        "odd-sort-value",
+        "missing-sort-value",
+        "odd-id",
+        "missing-description",
+    ),
+)
+def test_sort_with_unfamiliar_values(site, monkeypatch, change):
+    with stored_change(site, "event", "e-child", change):
+        for role in ROLES:
+            compare(
+                site,
+                monkeypatch,
+                role,
+                "events",
+                EVENT_KEYS,
+                status=None,
+                handles="e-child",
+            )
+            for params in (
+                {"sort": "date"},
+                {"sort": "-date"},
+                {"sort": "change,-date", "page": 1, "pagesize": 3},
+                {"sort": "change,-date", "page": 99, "pagesize": 3},
+                {"sort": "gramps_id"},
+            ):
+                compare(
+                    site, monkeypatch, role, "events", EVENT_KEYS, status=None, **params
+                )
+
+
+def test_null_date_uses_empty_date_sort_value(site, monkeypatch):
+    with stored_change(site, "event", "e-child", lambda d: d.update(date=None)):
+        for role in (role for role in ROLES if role != "guest"):
+            response = compare(
+                site, monkeypatch, role, "events", EVENT_KEYS, sort="date"
+            )
+            assert response.json[0]["handle"] == "e-child"
+            assert response.json[0]["date"]["dateval"] == [0, 0, 0, False]
+
+
+def test_only_unfamiliar_row_uses_objects(site, monkeypatch):
+    full_object = GrampsObjectsResource.full_object
+    fallbacks = []
+
+    def count(self, obj, args, **kwargs):
+        fallbacks.append(obj.handle)
+        return full_object(self, obj, args, **kwargs)
+
+    monkeypatch.setattr(GrampsObjectsResource, "full_object", count)
+    with stored_change(
+        site, "event", "e-child", lambda d: d["date"].update(thumb="marker")
+    ):
+        for role in ROLES:
+            fallbacks.clear()
+            query = {"keys": EVENT_KEYS, "handles": "e-death,e-child,e-old"}
+            clear_cache(site)
+            response = site.get(role, "/api/events/", query_string=query)
+            assert response.status_code == 200
+            assert [row["handle"] for row in response.json] == [
+                "e-death",
+                "e-child",
+                "e-old",
+            ]
+            assert fallbacks == ["e-child"]
+            if role != "guest":
+                fallbacks.clear()
+                response = site.get(
+                    role,
+                    "/api/events/",
+                    query_string={"keys": EVENT_KEYS, "sort": "date"},
+                )
+                assert response.status_code == 200
+                assert fallbacks == ["e-child"]
+
+
+def test_unrequested_nested_damage(site, monkeypatch):
+    # Live constructs every field and errors on the invalid Attribute. The
+    # short list may still answer with only the requested, access-checked keys.
+    with stored_change(
+        site,
+        "event",
+        "e-child",
+        lambda d: d.update(
+            attribute_list=[{"_class": "Unknown"}],
+        ),
+    ):
+        for role in ROLES:
+            query = {"keys": EVENT_KEYS, "handles": "e-child"}
+            clear_cache(site)
+            short = site.get(role, "/api/events/", query_string=query)
+            assert short.status_code == 200
+            assert set(short.json[0]) == set(EVENT_KEYS.split(","))
+            assert short.json[0]["date"]["dateval"][0] == (
+                0 if role in SHORTENED_ROLES else 23
+            )
+            clear_cache(site)
+            with object_path(monkeypatch):
+                assert (
+                    site.get(role, "/api/events/", query_string=query).status_code
+                    == 500
+                )
+
+
+def test_saved_object_answer_survives_warm_and_cold(site, monkeypatch):
+    query = {"keys": EVENT_KEYS, "handles": "e-child"}
+    with stored_change(
+        site, "event", "e-child", lambda d: d["date"].update(thumb="marker")
+    ):
+        clear_cache(site)
+        with object_path(monkeypatch):
+            old = site.get("guest", "/api/events/", query_string=query)
+
+        def reject_read(*args, **kwargs):
+            pytest.fail("The warm request should serve the saved object answer")
+
+        with monkeypatch.context() as warm:
+            warm.setattr(GrampsObjectsResource, "_short_list_rows", reject_read)
+            assert answer(
+                site.get("guest", "/api/events/", query_string=query)
+            ) == answer(old)
+        clear_cache(site)
+        cold = site.get("guest", "/api/events/", query_string=query)
+        assert cold.status_code == 200
+        assert "thumb" not in cold.json[0]["date"]
+        assert answer(cold) == answer(old)
+
+
+@pytest.fixture(scope="module")
+def imported_site(tmp_path_factory):
+    example = Path(ResourcePath().doc_dir, "example", "gramps", "example.gramps")
+    if not example.is_file():
+        example = example.with_suffix(".gramps.gz")
+    api = open_site("XML short lists", 23, tmp_path_factory.mktemp("short-lists-xml"))
+    with api.database() as db:
+        importData(db, str(example), User())
+        assert db.get_number_of_people() > len(api.tree.people)
+    return api
+
+
+@pytest.mark.parametrize("fixture", ["site", "imported_site"])
+def test_ordinary_records_need_no_fallbacks(fixture, request, monkeypatch):
+    api = request.getfixturevalue(fixture)
+    api.list_readers(unproven={"events": {"e-recent": None}})
+    full_object = GrampsObjectsResource.full_object
+    fallbacks = []
+
+    def count(self, obj, args, **kwargs):
+        fallbacks.append(self.gramps_class_name)
+        return full_object(self, obj, args, **kwargs)
+
+    monkeypatch.setattr(GrampsObjectsResource, "full_object", count)
+    clear_cache(api)
+    total = 0
+    roles = ("owner",) if fixture == "imported_site" else ROLES
+    for role in roles:
+        for endpoint, keys in LISTS:
+            query = {"keys": keys}
+            if role == "guest":
+                if endpoint not in GUEST_HANDLES:
+                    continue
+                query["handles"] = GUEST_HANDLES[endpoint]
+            response = api.get(role, f"/api/{endpoint}/", query_string=query)
+            assert response.status_code == 200
+            total += int(response.headers["X-Total-Count"])
+    print(f"{fixture}: {len(fallbacks)} object fallbacks across {total} projected rows")
+    assert not fallbacks
 
 
 def test_owner_answer_is_not_shared_with_guest(site, monkeypatch):
@@ -139,11 +459,12 @@ def test_owner_answer_is_not_shared_with_guest(site, monkeypatch):
 
 def test_birth_day_access(site):
     url = f"/api/events/?keys={EVENT_KEYS}&handles=e-child"
-    for role, day in zip(ROLES, (23, 23, 0, 23, 0)):
+    for role in ROLES:
+        day = 0 if role in SHORTENED_ROLES else 23
         response = site.get(role, url)
         assert response.status_code == 200
         row = response.get_json()[0]
-        assert row["date"]["dateval"][0] == day
+        assert row["date"]["dateval"][0] == day, role
         assert row["place"] == ("" if role == "guest" else "pl-town")
 
 

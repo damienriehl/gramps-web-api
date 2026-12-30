@@ -27,7 +27,7 @@ import gramps.gen.lib as lib
 from flask import Response, current_app, json
 from gramps.gen.db import DbBookmarks
 from gramps.gen.lib.baseobj import BaseObject
-from gramps.gen.lib.json_utils import data_to_object
+from gramps.gen.lib.json_utils import DataDict, DataList, data_to_object, object_to_dict
 
 # These secondary records have the same public fields in Gramps' stored
 # state and in the API.
@@ -50,6 +50,113 @@ _STORED_TYPES = {
         lib.NameType,
     )
 }
+
+_JSON_KINDS = {
+    "null": (type(None),),
+    "string": (str,),
+    "integer": (int,),
+    "boolean": (bool,),
+    "number": (int, float),
+    "array": (list, DataList),
+    "object": (dict, DataDict),
+}
+_DATE_PART_KINDS = tuple(map(type, lib.Date.EMPTY))
+
+
+def _field_shape(schema, default=...):
+    """Compile the value kinds and any array item or record constraint."""
+    kinds = {type(default)} if default is not ... else set()
+    items = record_name = None
+    for option in schema.get("oneOf", (schema,)):
+        declared = option.get("type", ())
+        for kind in (declared,) if isinstance(declared, str) else declared:
+            kinds.update(_JSON_KINDS[kind])
+            if kind == "array":
+                items = (
+                    _field_shape(option["items"]),
+                    option.get("minItems", 0),
+                    option.get("maxItems", float("inf")),
+                )
+            elif kind == "object":
+                record_name = option["properties"]["_class"]["enum"][0]
+    return frozenset(kinds), items, record_name
+
+
+@lru_cache(maxsize=None)
+def _stored_shape(name):
+    """Freeze the installed Gramps writer's keys and field shapes once per class."""
+    cls = getattr(lib, name)
+    state = object_to_dict(cls())
+    properties = cls.get_schema()["properties"]
+    # The schema omits stored Date.format and Family.complete. The writer
+    # adds _class and properties such as EventRef.role, and omits private
+    # implementation attributes. Date.year is computed and is never stored.
+    shapes = {
+        key: _field_shape(
+            (
+                {"type": ["null", "string"]}
+                if name == "Date" and key == "format"
+                else properties.get(key, {})
+            ),
+            value,
+        )
+        for key, value in state.items()
+    }
+    return frozenset(state), shapes
+
+
+def _matches_value(value, shape):
+    kinds, items, record_name = shape
+    if type(value) not in kinds:
+        return False
+    if items is not None and value is not None:
+        item_shape, minimum, maximum = items
+        return minimum <= len(value) <= maximum and all(
+            _matches_value(item, item_shape) for item in value
+        )
+    if record_name is not None:
+        return _matches_record(value, record_name)
+    return True
+
+
+def _matches_record(data, name, selected=None):
+    keys, shapes = _stored_shape(name)
+    if not isinstance(data, dict) or data.keys() != keys or data["_class"] != name:
+        return False
+    if selected is not None:
+        # Damage deep inside an unrequested field can make the object path
+        # fail. The projection may still send the requested, access-checked fields.
+        return all(
+            type(value) in shapes[key][0] for key, value in data.items()
+        ) and all(_matches_value(data[key], shapes[key]) for key in selected)
+    if name == "Date":
+        # The schema permits integer and boolean items in any order. The
+        # writer stores one (day, month, year, slash) group per endpoint.
+        parts = data["dateval"]
+        kinds = _DATE_PART_KINDS
+        if data["modifier"] in (lib.Date.MOD_RANGE, lib.Date.MOD_SPAN):
+            kinds = kinds * 2
+        if not isinstance(parts, list) or tuple(map(type, parts)) != kinds:
+            return False
+    return all(_matches_value(value, shapes[key]) for key, value in data.items())
+
+
+_EMPTY_DATE_SORT_VALUE = lib.Date().get_sort_value()
+
+
+def stored_date_sort_value(data):
+    """Return the value used by Event.get_date_object().get_sort_value()."""
+    date = data["date"]
+    if date is None:
+        return _EMPTY_DATE_SORT_VALUE
+    if (
+        not isinstance(date, dict)
+        or date.get("_class") != "Date"
+        or "_object" in date
+        or type(date.get("sortval")) is not int
+    ):
+        raise ValueError("Unrecognized stored date")
+    return date["sortval"]
 
 
 @lru_cache(maxsize=128)
@@ -134,16 +241,18 @@ class GrampsJSONEncoder:
 
         return res
 
-    def project_stored_record(self, data: dict, keys: list[str]) -> dict:
-        """Extract only the requested fields of an already access-checked record."""
-        row = {key: self._stored_value(data[key]) for key in keys if key in data}
+    def project_stored_record(self, data, keys: list[str]) -> Optional[dict]:
+        """Project an access-checked record when it matches the current writer."""
+        if not _matches_record(data, self.gramps_class_name, keys):
+            return None
+        row = {key: self._stored_value(data[key]) for key in keys}
         for key in ("father_handle", "mother_handle"):
             if key in row and row[key] is None:
                 row[key] = ""
         return row
 
     def _stored_value(self, value):
-        if isinstance(value, (list, tuple)):
+        if isinstance(value, list):
             return [self._stored_value(item) for item in value]
         if not isinstance(value, dict):
             return value
@@ -164,12 +273,12 @@ class GrampsJSONEncoder:
             record = {
                 key: self._stored_value(item)
                 for key, item in value.items()
-                if key not in ("_class", "thumb")
+                if key != "_class"
             }
             if "rect" in record and record["rect"] is None:
                 record["rect"] = []
             return record
-        return self.extract_objects(data_to_object(value), level=1)
+        raise AssertionError(f"No short-list projection for {name}")
 
     def is_null(self, value: Any) -> bool:
         """Test for empty value."""

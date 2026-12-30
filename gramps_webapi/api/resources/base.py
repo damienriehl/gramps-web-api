@@ -29,6 +29,7 @@ from gramps.gen.db import DbTxn
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.db.dbconst import CLASS_TO_KEY_MAP
 from gramps.gen.errors import HandleError
+from gramps.gen.lib.json_utils import data_to_object
 from gramps.gen.lib.primaryobj import BasicPrimaryObject as GrampsObject
 from gramps.gen.utils.grampslocale import GrampsLocale
 from marshmallow import Schema
@@ -59,7 +60,7 @@ from ..util import (
 )
 from . import ProtectedResource, Resource
 from .delete import delete_object, remove_deleted_from_search_indices
-from .emit import GrampsJSONEncoder
+from .emit import GrampsJSONEncoder, stored_date_sort_value
 from .filters import apply_filter
 from .match import match_dates
 from .schemas import DateFormatQueryArgs
@@ -616,12 +617,25 @@ class GrampsObjectsQueryArgs(DateFormatQueryArgs):
 class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
     """Resource for multiple objects."""
 
-    def _short_list_rows(self, keys, handles=None, sort=None, locale=glocale):
+    def _short_list_rows(
+        self, keys, args, *, handles=None, total=None, sort=None, locale=glocale
+    ):
         """Project stored records through the same database as the object path."""
         if keys is None:
             return None
         db = self.db_handle
         obj_key = CLASS_TO_KEY_MAP[self.gramps_class_name]
+        self.filter_only_keys = keys
+
+        def load_object(handle):
+            try:
+                return self.get_object_from_handle(handle)
+            except HandleError:
+                return None
+
+        def extract(obj):
+            return self.extract_objects(self.full_object(obj, args, locale=locale))
+
         try:
             if handles is not None:
                 rows = []
@@ -630,32 +644,66 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                         data = db._get_raw_data(obj_key, handle)
                     except HandleError:
                         continue
-                    if data is not None:
-                        if not isinstance(data, dict):
-                            return None
-                        rows.append(self.project_stored_record(data, keys))
-                return rows
+                    if data is None:
+                        continue
+                    row = self.project_stored_record(data, keys)
+                    if row is not None:
+                        rows.append(row)
+                    elif (obj := load_object(handle)) is not None:
+                        rows.append(extract(obj))
+                return rows, len(rows) if total is None else total
 
             sort_keys = get_raw_sort_key_functions(self.gramps_class_name, locale)
             if self.gramps_class_name == "Tag":
                 sort_keys["name"] = lambda data: locale.sort_key(data["name"])
             elif self.gramps_class_name == "Event":
-                sort_keys["date"] = lambda data: data["date"]["sortval"]
+                sort_keys["date"] = stored_date_sort_value
             order = _parse_sort_keys(sort, sort_keys)
             if order is None:
                 return None
             sort_values = [sort_keys[name] for name, _ in order]
+            kinds = {"gramps_id": str, "name": str, "change": int, "private": bool}
+            sort_fields = [(name, kinds[name]) for name, _ in order if name in kinds]
+            sort_date = any(name == "date" for name, _ in order)
             ordered = []
-            for handle, data in db._iter_raw_data(obj_key):
-                if not isinstance(data, dict):
+            for _, data in db._iter_raw_data(obj_key):
+                if (
+                    not isinstance(data, dict)
+                    or data.get("_class") != self.gramps_class_name
+                    or type(data.get("handle")) is not str
+                    or any(
+                        type(data.get(name)) is not kind for name, kind in sort_fields
+                    )
+                ):
                     return None
-                # Keep only the projection and sort keys between records.
-                values = tuple(key(data) for key in sort_values)
-                ordered.append((handle, values, self.project_stored_record(data, keys)))
-            ordered.sort(key=itemgetter(0))
-            for index, (_, reverse) in enumerate(order):
-                ordered.sort(key=lambda row: row[1][index], reverse=reverse)
-            return [row[2] for row in ordered]
+                try:
+                    values = tuple(key(data) for key in sort_values)
+                except (KeyError, TypeError, ValueError):
+                    return None
+                row = self.project_stored_record(data, keys)
+                handle = data["handle"]
+                obj = None
+                if row is None:
+                    # Use the same access-checked state as the live iterator.
+                    # Construct before paging, but only extract selected rows.
+                    obj = data_to_object(data)
+                    handle = obj.handle
+                    if sort_date and data["date"] is None:
+                        obj.get_date_object()  # live date sorting fills in a null date
+                ordered.append((handle, values, row, obj))
+            try:
+                ordered.sort(key=itemgetter(0))
+                for index, (_, reverse) in enumerate(order):
+                    ordered.sort(key=lambda row: row[1][index], reverse=reverse)
+            except (TypeError, ValueError):
+                return None
+            total = len(ordered)
+            if args["page"] > 0:
+                offset = (args["page"] - 1) * args["pagesize"]
+                ordered = ordered[offset : offset + args["pagesize"]]
+            return [
+                row if row is not None else extract(obj) for _, _, row, obj in ordered
+            ], total
         except NotImplementedError:
             # Older backends may only be able to supply full objects.
             return None
@@ -708,9 +756,11 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                 total = len(handles)
                 offset = (args["page"] - 1) * args["pagesize"]
                 handles = handles[offset : offset + args["pagesize"]]
-            rows = self._short_list_rows(keys, handles=handles)
+            rows = self._short_list_rows(
+                keys, args, handles=handles, total=total, locale=locale
+            )
             if rows is not None:
-                return self._short_list_response(rows, total)
+                return self._short_list_response(*rows)
             for handle in handles:
                 try:
                     obj = self.get_object_from_handle(handle)
@@ -766,9 +816,11 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     )
             if page is not None:
                 page_handles, total_items = page
-                rows = self._short_list_rows(keys, handles=page_handles)
+                rows = self._short_list_rows(
+                    keys, args, handles=page_handles, total=total_items, locale=locale
+                )
                 if rows is not None:
-                    return self._short_list_response(rows, total_items)
+                    return self._short_list_response(*rows)
                 objects = []
                 for handle in page_handles:
                     try:
@@ -827,13 +879,9 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     total_items=filtered_total,
                 )
         else:
-            rows = self._short_list_rows(keys, sort=sort, locale=locale)
+            rows = self._short_list_rows(keys, args, sort=sort, locale=locale)
             if rows is not None:
-                total_items = len(rows)
-                if args["page"] > 0:
-                    offset = (args["page"] - 1) * args["pagesize"]
-                    rows = rows[offset : offset + args["pagesize"]]
-                return self._short_list_response(rows, total_items)
+                return self._short_list_response(*rows)
             # load all objects to memory
             objects_name = GRAMPS_OBJECT_PLURAL[self.gramps_class_name]
             iter_objects_method = self.db_handle.method("iter_%s", objects_name)
