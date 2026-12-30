@@ -40,7 +40,7 @@ from ..auth import require_permissions
 from ..birth_date_wall import refuse_borrowed_births, refuse_less_exact
 from ..blueprint import api_blueprint
 from ..cache import request_cache_decorator
-from ..member_limits import chart_error, limit_page, list_cap
+from ..member_limits import chart_error, is_metered_chart, limit_page, list_cap
 from ..name_format import validate_name_format
 from ..tasks import (
     run_task,
@@ -60,7 +60,8 @@ from .delete import delete_object, remove_deleted_from_search_indices
 from .emit import GrampsJSONEncoder
 from .filters import apply_filter
 from .match import match_dates
-from .schemas import DateFormatQueryArgs
+from .own_family import OwnFamilyScope
+from .schemas import DateFormatQueryArgs, OwnFamilyQueryArgs
 from .sort import page_handles_in_sql, sort_handles_by_raw_data, sort_objects
 from .util import (
     abort_with_message,
@@ -594,6 +595,10 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
     @request_cache_decorator
     def get(self, args: dict) -> ResponseReturnValue:
         """Get all objects."""
+        return self._get_unscoped(args)
+
+    def _get_unscoped(self, args: dict) -> ResponseReturnValue:
+        """Serve the regular list, lookup, or filtered page."""
         limit_page(args)
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]
@@ -797,3 +802,78 @@ class GrampsObjectProtectedResource(GrampsObjectResource, ProtectedResource):
 
 class GrampsObjectsProtectedResource(GrampsObjectsResource, ProtectedResource):
     """Resource for a multiple objects, requiring authentication."""
+
+
+class OwnFamilyObjectsQueryArgs(GrampsObjectsQueryArgs, OwnFamilyQueryArgs):
+    """Query arguments for object lists that the map can scope."""
+
+
+class OwnFamilyObjectsProtectedResource(GrampsObjectsProtectedResource):
+    """Protected object lists used by the own-family map."""
+
+    @api_blueprint.response(200, Schema(many=True))
+    @api_blueprint.arguments(OwnFamilyObjectsQueryArgs, location="query")
+    @request_cache_decorator
+    def get(self, args: dict) -> ResponseReturnValue:
+        """Get objects, optionally scoped to the family of a person."""
+        if "own_family" not in args:
+            return self._get_unscoped(args)
+        if (
+            "profile" in args
+            or args["backlinks"]
+            or set(args.get("extend", [])) - {"tag_list"}
+        ):
+            abort_with_message(422, "Own-family lists only support tag_list expansion")
+
+        limit_page(args)
+        locale = get_locale_for_language(
+            args["locale"], default=True, date_format=args["date_format"]
+        )
+        db = self.db_handle
+        scope = OwnFamilyScope(db, args["own_family"])
+        records = getattr(
+            scope,
+            {"Person": "people", "Family": "families", "Event": "events"}[
+                self.gramps_class_name
+            ],
+        )
+        handles = (
+            [handle for handle in dict.fromkeys(args["handles"]) if handle in records]
+            if "handles" in args
+            else sorted(records)
+        )
+        if "gramps_id" in args:
+            handles = [
+                handle
+                for handle in handles
+                if records[handle].gramps_id == args["gramps_id"]
+            ]
+        if "filter" in args or "rules" in args:
+            # Keep the same chart ceiling even when the scope trims the chart.
+            candidates = (
+                sorted(db.get_person_handles())
+                if handles and is_metered_chart()
+                else handles
+            )
+            matching = set(apply_filter(db, args, self.gramps_class_name, candidates))
+            refused = chart_error(len(matching))
+            if refused is not None:
+                return refused
+            handles = [handle for handle in handles if handle in matching]
+        objects = [scope.map_record(records[handle]) for handle in handles]
+        if args["dates"]:
+            objects = self.match_dates(objects, args["dates"])
+        if "sort" in args or "handles" not in args:
+            objects = self.sort_objects(
+                objects, args.get("sort", ["gramps_id"]), locale=locale
+            )
+        total_items = len(objects)
+        if args["page"]:
+            offset = (args["page"] - 1) * args["pagesize"]
+            objects = objects[offset : offset + args["pagesize"]]
+        return self.response(
+            200,
+            [self.full_object(obj, args, locale=locale) for obj in objects],
+            args,
+            total_items=total_items,
+        )

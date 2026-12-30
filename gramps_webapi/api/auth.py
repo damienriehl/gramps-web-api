@@ -50,6 +50,19 @@ from ..single_tree import get_single_tree_id
 CLAIM_LOCALE = "locale"
 CLAIM_RESET_BINDING = "reset_binding"
 
+OWN_FAMILY_READS = frozenset(
+    {"api.people", "api.families", "api.events", "api.places-coordinates"}
+)
+
+
+def is_own_family_read() -> bool:
+    """Whether the request uses the map's own-family scope."""
+    return (
+        request.method in {"GET", "HEAD"}
+        and request.endpoint in OWN_FAMILY_READS
+        and "own_family" in request.args
+    )
+
 
 def locale_claims(locale: str | None) -> dict:
     """Return the JWT claims that carry the language of an e-mail link."""
@@ -158,6 +171,8 @@ def jwt_required(func):
         verify_jwt_in_request()
         claims = get_jwt()
         if claims.get(CLAIM_LIMITED_SCOPE):
+            if is_own_family_read():
+                abort(403)
             raise NoAuthorizationError
         return func(*args, **kwargs)
 

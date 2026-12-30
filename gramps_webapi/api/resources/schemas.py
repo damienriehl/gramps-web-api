@@ -56,6 +56,21 @@ class DateFormatQueryArgs(Schema):
     )
 
 
+class OwnFamilyQueryArgs(Schema):
+    """Scope a map read to the family of a person in the caller's view."""
+
+    own_family = fields.Str(
+        metadata={
+            "description": (
+                "Gramps ID for the IsOwnFamilyOf rule. An unknown or hidden "
+                "person yields an empty list. On object lists only tag_list "
+                "may be extended and profiles and backlinks are unavailable. "
+                "Rules that reference other saved filters are unavailable."
+            )
+        },
+    )
+
+
 class DateFormatsQueryArgs(Schema):
     """Query arguments for listing date display formats."""
 

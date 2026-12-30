@@ -11,7 +11,7 @@ from flask import Response, current_app, g, request
 from flask_caching import Cache
 from gramps.gen.errors import HandleError
 
-from gramps_webapi.api.auth import has_permissions
+from gramps_webapi.api.auth import has_permissions, is_own_family_read
 from gramps_webapi.api.faces import FACE_DETECTION_VERSION
 from gramps_webapi.api.image import PDF_RENDER_VERSION
 from gramps_webapi.api.util import (
@@ -115,7 +115,9 @@ def make_cache_key_request(*args, **kwargs):
 
 def skip_cache_condition_request(*args, **kwargs) -> bool:
     """Condition to skip caching for a request."""
-    return get_db_last_change_timestamp(get_tree_from_jwt_or_fail()) is None
+    return is_own_family_read() or (
+        get_db_last_change_timestamp(get_tree_from_jwt_or_fail()) is None
+    )
 
 
 def skip_cache_missing_media(*args, **kwargs) -> bool:
@@ -156,7 +158,7 @@ def request_cache_decorator(f: Callable) -> Callable:
 
     A cache key determines the response, so its hash is a valid ETag that,
     unlike the hash of the body, is known before the view runs.
-    If caching is skipped, the response keeps its body-hash ETag.
+    Uncached ordinary responses keep their body-hash ETag.
     """
     cached_f = _request_cached(f)
 
@@ -165,7 +167,10 @@ def request_cache_decorator(f: Callable) -> Callable:
         g.pop("request_cache_key", None)
         rv = cached_f(*args, **kwargs)
         cache_key = g.pop("request_cache_key", None)
-        if (
+        if is_own_family_read() and isinstance(rv, Response):
+            rv.headers["Cache-Control"] = "private, no-store"
+            rv.headers.pop("ETag", None)
+        elif (
             cache_key
             and isinstance(rv, Response)
             and rv.status_code == 200

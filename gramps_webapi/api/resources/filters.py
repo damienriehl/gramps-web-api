@@ -31,12 +31,12 @@ from functools import cache, lru_cache
 from typing import Any, NoReturn
 
 import gramps.gen.filters as filters
-from flask import Response, abort
+from flask import Response, abort, has_request_context, request
 from gramps.gen.db import Database
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.errors import FilterError, HandleError
 from gramps.gen.filters import GenericFilter
-from gramps.gen.filters.rules import Rule
+from gramps.gen.filters.rules import MatchesFilterBase, Rule
 from gramps.gen.lib import Family, Person
 from gramps.gen.lib.primaryobj import PrimaryObject
 from gramps.gen.relationship import RelationshipCalculator
@@ -81,7 +81,7 @@ from ...types import Handle
 from ..access import RestrictedDb
 from ..blueprint import api_blueprint
 from ..util import abort_with_message, get_locale_for_language
-from ..auth import require_permissions
+from ..auth import is_own_family_read, require_permissions
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
 from .filter_param_types import (
@@ -293,12 +293,29 @@ class IsOwnFamilyOf(Rule):
     )
 
     def prepare(self, db: DbReadBase, user) -> None:
-        self.selected_handles: set[Handle] = set()
+        self.selected_people: dict[Handle, Person] = {}
         if not self.list or not self.list[0]:
             return
-        start = db.get_person_from_gramps_id(self.list[0])
+        gramps_id = self.list[0]
+        if (
+            has_request_context()
+            and is_own_family_read()
+            and isinstance(gramps_id, str)
+        ):
+            # A list can carry both the map scope and the same rule in a filter.
+            matches = request.environ.setdefault("gramps_webapi.own_family", {})
+            key = (db, gramps_id)
+            if key not in matches:
+                matches[key] = self._select_people(db, gramps_id)
+            self.selected_people = matches[key]
+        else:
+            self.selected_people = self._select_people(db, gramps_id)
+
+    @staticmethod
+    def _select_people(db: DbReadBase, gramps_id: str) -> dict[Handle, Person]:
+        start = db.get_person_from_gramps_id(gramps_id)
         if start is None:
-            return
+            return {}
 
         @cache
         def get_person(handle: Handle) -> Person | None:
@@ -368,15 +385,22 @@ class IsOwnFamilyOf(Rule):
             if (person := get_person(handle)) is not None:
                 matches.update(children(person))
 
-        self.selected_handles = {
-            handle for handle in matches if get_person(handle) is not None
+        return {
+            handle: person
+            for handle in matches
+            if (person := get_person(handle)) is not None
         }
 
     def reset(self) -> None:
-        self.selected_handles.clear()
+        self.selected_people = {}
+
+    @property
+    def selected_handles(self) -> set[Handle]:
+        """Let Gramps skip loading unrelated people when applying this rule."""
+        return set(self.selected_people)
 
     def apply_to_one(self, db: DbReadBase, person: PrimaryObject) -> bool:
-        return person.handle in self.selected_handles
+        return person.handle in self.selected_people
 
 
 class MatchesQuery(GoqlRule):
@@ -670,6 +694,14 @@ def get_custom_filters(
     return filter_list
 
 
+def _refuse_shared_filter_rules(namespace: str, rule_class: type[Rule]) -> None:
+    """Keep Gramps from resolving named dependencies through mutable global rules."""
+    if issubclass(rule_class, MatchesFilterBase) or any(
+        param["type"] == "filter" for param in get_param_types(namespace, rule_class)
+    ):
+        abort_with_message(422, "Own-family rules cannot reference other saved filters")
+
+
 def _validate_rule_parms(
     rule_parms: dict[str, Any], namespace: str, path: RequestPath = ()
 ) -> tuple[type[Rule], list[str]]:
@@ -690,6 +722,8 @@ def _validate_rule_parms(
     if rule_class is None:
         abort(404)
     assert rule_class is not None
+    if has_request_context() and is_own_family_read():
+        _refuse_shared_filter_rules(namespace, rule_class)
     values = rule_parms.get("values", [])
     str_values = []
     for value in values:
@@ -858,10 +892,21 @@ def apply_filter(
     `<param_prefix>rules`; an error's `messages` names the parameter the
     client sent.
     """
-    filters.reload_custom_filters()
+    scoped = is_own_family_read() if has_request_context() else False
+    if not scoped:
+        filters.reload_custom_filters()
     if args.get("filter"):
-        for filter_class in filters.CustomFilters.get_filters(namespace):
+        if scoped:
+            # Applying a saved filter mutates its rule instances.
+            custom_filters = filters.FilterList(filters.CUSTOM_FILTERS)
+            custom_filters.load()
+        else:
+            custom_filters = filters.CustomFilters
+        for filter_class in custom_filters.get_filters(namespace):
             if args["filter"] == filter_class.get_name():
+                if scoped:
+                    for rule in filter_class.get_rules():
+                        _refuse_shared_filter_rules(namespace, type(rule))
                 try:
                     return filter_class.apply(db_handle, id_list=handles)
                 except _RULE_VALUE_ERRORS as exc:

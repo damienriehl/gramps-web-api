@@ -55,7 +55,7 @@ from ..auth.const import (
     PERM_VIEW_PRIVATE,
 )
 from . import reading_state
-from .auth import account_authorizes
+from .auth import account_authorizes, is_own_family_read
 from .guest import APP_ROUTES, CHART_RULES, chart_rules
 from .guest_limits import DAY, WINDOWS, clear_guest, list_units, parse_limits
 from .ratelimiter import limiter
@@ -290,6 +290,8 @@ def relative(account: str, permissions: set[str]) -> bool:
 def _projection(params: set[str]) -> set[str]:
     """Only accept known parameters supplied once each."""
     args = request.args
+    if is_own_family_read():
+        params = params | {"own_family"}
     if args.keys() - params or any(len(values) != 1 for _, values in args.lists()):
         return set()
     return set(args.get("keys", "").split(","))
@@ -376,8 +378,13 @@ def limit_query(args: dict) -> None:
         args["count"] = True
 
 
+def is_metered_chart() -> bool:
+    """Whether this request uses the member chart allowance."""
+    return bool(g.get("member_reader")) and _kind() == "chart"
+
+
 def chart_error(count: int) -> Response | None:
-    if g.get("member_reader") and _kind() == "chart" and count > CHART_MAX:
+    if is_metered_chart() and count > CHART_MAX:
         return _error(422, "chart_too_large", "Please choose fewer generations.")
     return None
 

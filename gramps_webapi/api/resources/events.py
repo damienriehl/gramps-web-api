@@ -38,7 +38,7 @@ from . import ProtectedResource
 from .base import (
     GrampsObjectProtectedResource,
     GrampsObjectResourceHelper,
-    GrampsObjectsProtectedResource,
+    OwnFamilyObjectsProtectedResource,
 )
 from .emit import GrampsJSONEncoder
 from .schemas import SpanSchema
@@ -80,7 +80,7 @@ class EventResource(GrampsObjectProtectedResource, EventResourceHelper):
     """Event resource."""
 
 
-class EventsResource(GrampsObjectsProtectedResource, EventResourceHelper):
+class EventsResource(OwnFamilyObjectsProtectedResource, EventResourceHelper):
     """Events resource."""
 
 

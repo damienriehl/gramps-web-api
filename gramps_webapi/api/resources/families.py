@@ -33,6 +33,7 @@ from .base import (
     GrampsObjectProtectedResource,
     GrampsObjectResourceHelper,
     GrampsObjectsProtectedResource,
+    OwnFamilyObjectsProtectedResource,
 )
 from .util import (
     get_extended_attributes,
@@ -79,7 +80,7 @@ class FamilyResource(GrampsObjectProtectedResource, FamilyResourceHelper):
     """Family resource."""
 
 
-class FamiliesResource(GrampsObjectsProtectedResource, FamilyResourceHelper):
+class FamiliesResource(OwnFamilyObjectsProtectedResource, FamilyResourceHelper):
     """Families resource."""
 
     def post(self) -> ResponseReturnValue:

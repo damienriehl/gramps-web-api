@@ -16,7 +16,7 @@ from flask_jwt_extended.exceptions import JWTExtendedException
 from jwt.exceptions import PyJWTError
 
 from ..auth.const import CLAIM_LIMITED_SCOPE, PERM_VIEW_PRIVATE
-from .auth import has_permissions
+from .auth import has_permissions, is_own_family_read
 from .util import abort_with_message
 
 Check = Callable[[], bool]
@@ -164,7 +164,8 @@ def refuse_guest_routes() -> None:
     allowed = GUEST_ROUTES.get(endpoint)
     method = "GET" if request.method == "HEAD" else request.method
     if (
-        allowed is None
+        is_own_family_read()
+        or allowed is None
         or method not in allowed.methods
         or (allowed.check is not None and not allowed.check())
     ):

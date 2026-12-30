@@ -26,6 +26,7 @@ from flask import Response, jsonify
 from gramps.gen.const import GRAMPS_LOCALE as glocale
 from gramps.gen.lib import Place
 from gramps.gen.utils.grampslocale import GrampsLocale
+from marshmallow import EXCLUDE
 
 from ..blueprint import api_blueprint
 from ..cache import request_cache_decorator
@@ -36,7 +37,8 @@ from .base import (
     GrampsObjectResourceHelper,
     GrampsObjectsProtectedResource,
 )
-from .schemas import PlaceCoordinatesSchema
+from .own_family import OwnFamilyScope
+from .schemas import OwnFamilyQueryArgs, PlaceCoordinatesSchema
 from .util import (
     get_extended_attributes,
     get_place_coordinates,
@@ -78,11 +80,18 @@ class PlaceCoordinatesResource(ProtectedResource):
     """Place coordinates resource."""
 
     @api_blueprint.response(200, PlaceCoordinatesSchema(many=True))
+    @api_blueprint.arguments(OwnFamilyQueryArgs, location="query", unknown=EXCLUDE)
     @request_cache_decorator
-    def get(self) -> Response:
-        """Get the name and coordinates of all places, in no particular order."""
+    def get(self, args: dict) -> Response:
+        """Get place coordinates, optionally for one person's own family."""
+        db = get_db_handle()
+        selected = (
+            OwnFamilyScope(db, args["own_family"]).places()
+            if "own_family" in args
+            else db.iter_places()
+        )
         places = []
-        for place in get_db_handle().iter_places():
+        for place in selected:
             latitude, longitude = get_place_coordinates(place)
             places.append(
                 {

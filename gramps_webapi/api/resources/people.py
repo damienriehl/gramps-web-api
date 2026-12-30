@@ -29,7 +29,7 @@ from gramps.gen.utils.grampslocale import GrampsLocale
 from .base import (
     GrampsObjectProtectedResource,
     GrampsObjectResourceHelper,
-    GrampsObjectsProtectedResource,
+    OwnFamilyObjectsProtectedResource,
 )
 from .util import (
     get_extended_attributes,
@@ -92,5 +92,5 @@ class PersonResource(GrampsObjectProtectedResource, PersonResourceHelper):
     """Person resource."""
 
 
-class PeopleResource(GrampsObjectsProtectedResource, PersonResourceHelper):
+class PeopleResource(OwnFamilyObjectsProtectedResource, PersonResourceHelper):
     """People resource."""
