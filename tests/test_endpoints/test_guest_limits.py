@@ -1,6 +1,8 @@
 """A Guest who reads very much gets a short break. Nobody else is counted."""
 
+import json
 from unittest.mock import patch
+from urllib.parse import urlencode
 from uuid import uuid4
 
 import pytest
@@ -141,6 +143,25 @@ def test_a_list_costs_by_its_records(site):
     assert site(f"/people/?handles={','.join(site.handles)}").status_code == 200
     # 1 for the request and 2 for its 12 records
     assert _read(site, 4) == [200, 200, 200, 429]
+
+
+@pytest.mark.parametrize("form", ["direct", "nested", "combined"])
+def test_guest_cannot_use_own_family(site, form):
+    own_family = {"name": "IsOwnFamilyOf", "values": ["I_INVENTED"]}
+    chart_rule = {
+        "name": "IsLessThanNthGenerationAncestorOf",
+        "values": ["I_INVENTED", 2, True],
+    }
+    rules = {
+        "direct": [own_family],
+        "nested": [{"rules": [own_family]}],
+        "combined": [chart_rule, own_family],
+    }[form]
+    query = urlencode({"rules": json.dumps({"rules": rules})})
+    answer = site(f"/people/?{query}")
+    assert answer.status_code == 403
+    assert answer.json["error"]["message"] == "Guests cannot use this"
+    assert site(f"/people/?{query}", name="member").status_code == 200
 
 
 def test_the_network_limit_covers_several_accounts(site):

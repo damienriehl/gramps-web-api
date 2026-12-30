@@ -25,18 +25,19 @@ import inspect
 import json
 import os
 import re
-from collections import defaultdict
-from collections.abc import Callable
-from functools import lru_cache
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterator
+from functools import cache, lru_cache
 from typing import Any, NoReturn
 
 import gramps.gen.filters as filters
 from flask import Response, abort
 from gramps.gen.db import Database
 from gramps.gen.db.base import DbReadBase
-from gramps.gen.errors import FilterError
+from gramps.gen.errors import FilterError, HandleError
 from gramps.gen.filters import GenericFilter
 from gramps.gen.filters.rules import Rule
+from gramps.gen.lib import Family, Person
 from gramps.gen.lib.primaryobj import PrimaryObject
 from gramps.gen.relationship import RelationshipCalculator
 from gramps.gen.proxy.proxybase import ProxyDbBase
@@ -280,6 +281,104 @@ class ConnectionPathBetween(Rule):
         return person.handle in self.selected_handles
 
 
+class IsOwnFamilyOf(Rule):
+    """Match the starting person's own family in the caller's database view."""
+
+    labels = ["ID:"]
+    name = "Own family of <person>"
+    category = "Relationship filters"
+    description = (
+        "Matches the person, their ancestors and the children of those ancestors, "
+        "the partners of those people, and the person's children and grandchildren"
+    )
+
+    def prepare(self, db: DbReadBase, user) -> None:
+        self.selected_handles: set[Handle] = set()
+        if not self.list or not self.list[0]:
+            return
+        start = db.get_person_from_gramps_id(self.list[0])
+        if start is None:
+            return
+
+        @cache
+        def get_person(handle: Handle) -> Person | None:
+            if handle == start.handle:
+                return start
+            try:
+                return db.get_person_from_handle(handle)
+            except HandleError:
+                return None
+
+        @cache
+        def get_family(handle: Handle) -> Family | None:
+            try:
+                return db.get_family_from_handle(handle)
+            except HandleError:
+                return None
+
+        def partner_families(person: Person) -> Iterator[Family]:
+            for handle in person.get_family_handle_list():
+                if (family := get_family(handle)) is not None:
+                    yield family
+
+        def parents(family: Family) -> set[Handle]:
+            return {
+                handle
+                for handle in (family.father_handle, family.mother_handle)
+                if handle
+            }
+
+        def children(person: Person) -> set[Handle]:
+            return {
+                ref.ref
+                for family in partner_families(person)
+                for ref in family.get_child_ref_list()
+                if ref.ref
+            }
+
+        ancestors: list[Person] = []
+        visited = {start.handle}
+        pending = deque([start])
+        while pending:
+            person = pending.popleft()
+            for family_handle in person.get_parent_family_handle_list():
+                family = get_family(family_handle)
+                if family is None:
+                    continue
+                for handle in parents(family) - visited:
+                    visited.add(handle)
+                    if (parent := get_person(handle)) is not None:
+                        ancestors.append(parent)
+                        pending.append(parent)
+
+        # Partners apply only to the reader, ancestors and their children.
+        core = {start.handle}
+        for ancestor in ancestors:
+            core.add(ancestor.handle)
+            core.update(children(ancestor))
+        matches = set(core)
+        for handle in core:
+            if (person := get_person(handle)) is not None:
+                for family in partner_families(person):
+                    matches.update(parents(family))
+
+        own_children = children(start)
+        matches.update(own_children)
+        for handle in own_children:
+            if (person := get_person(handle)) is not None:
+                matches.update(children(person))
+
+        self.selected_handles = {
+            handle for handle in matches if get_person(handle) is not None
+        }
+
+    def reset(self) -> None:
+        self.selected_handles.clear()
+
+    def apply_to_one(self, db: DbReadBase, person: PrimaryObject) -> bool:
+        return person.handle in self.selected_handles
+
+
 class MatchesQuery(GoqlRule):
     """Rule that matches objects against a GOQL expression."""
 
@@ -325,6 +424,7 @@ _ADDITIONAL_RULES: dict[str, list[type[Rule]]] = {
     "Person": [
         HasAssociationType,
         ConnectionPathBetween,
+        IsOwnFamilyOf,
         _matches_query_rule(PERSON, "People"),
     ],
     "Family": [_matches_query_rule(FAMILY, "Families")],

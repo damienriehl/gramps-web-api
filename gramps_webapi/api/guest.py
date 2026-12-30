@@ -63,8 +63,8 @@ def _named_or_charted_people() -> bool:
     return _named_records() or chart_rules()
 
 
-def chart_rules() -> bool:
-    """Recognize the family-link rules used by charts."""
+def chart_rules(allowed_rules: frozenset[str] = CHART_RULES) -> bool:
+    """Recognize the allowed family-link rules used by charts."""
     if "filter" in request.args or len(request.args.getlist("rules")) != 1:
         return False
     try:
@@ -73,7 +73,7 @@ def chart_rules() -> bool:
             bool(rules["rules"])
             and not rules.get("invert")
             and all(
-                rule["name"] in CHART_RULES and not rule.get("regex")
+                rule["name"] in allowed_rules and not rule.get("regex")
                 for rule in rules["rules"]
             )
         )

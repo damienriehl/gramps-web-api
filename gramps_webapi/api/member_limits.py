@@ -56,7 +56,7 @@ from ..auth.const import (
 )
 from . import reading_state
 from .auth import account_authorizes
-from .guest import APP_ROUTES, chart_rules
+from .guest import APP_ROUTES, CHART_RULES, chart_rules
 from .guest_limits import DAY, WINDOWS, clear_guest, list_units, parse_limits
 from .ratelimiter import limiter
 
@@ -166,6 +166,7 @@ SINGLES = {f"api.{name}" for name in """
 """.split()}
 COMPANION_READS = LISTS | SINGLES | {"api.search"}
 CHART_MAX = 1000
+MEMBER_CHART_RULES = CHART_RULES | {"IsOwnFamilyOf"}
 
 # Only these endpoints can change data. Other POSTs, including queries
 # and chat, can still have their answers withheld.
@@ -336,7 +337,7 @@ def _kind() -> str:
     if (
         request.endpoint == "api.people"
         and not {"handles", "gramps_id"} & request.args.keys()
-        and chart_rules()
+        and chart_rules(MEMBER_CHART_RULES)
     ):
         return "chart"
     if kind != "own":

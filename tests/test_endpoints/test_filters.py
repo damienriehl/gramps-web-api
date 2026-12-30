@@ -26,17 +26,22 @@ import os
 import struct
 import sys
 import tempfile
-import uuid
 import unittest
+import uuid
 from unittest.mock import patch
 
 import gramps.gen.filters.rules.person as person_rules
+from gramps.gen.db import DbTxn
 from gramps.gen.db.generic import DbGeneric
+from gramps.gen.db.utils import make_database
 from gramps.gen.filters.rules import Rule
+from gramps.gen.lib import ChildRef, Family, Person
 from gramps.gen.plug import BasePluginManager
 from gramps.gen.utils.grampslocale import GrampsLocale
 from jsonschema import validate
 
+from gramps_webapi.api.access import AccessPolicy, RestrictedDb
+from gramps_webapi.api.guest import is_guest_request
 from gramps_webapi.api.resources.filters import (
     _RULE_CLASS_CACHE,
     get_addon_translation,
@@ -1629,6 +1634,153 @@ class TestMatchesQuery(unittest.TestCase):
         """A missing expression returns 422."""
         status, _ = self._query("/api/people/", {"rules": [{"name": "MatchesQuery"}]})
         assert status == 422
+
+
+class TestOwnFamily(unittest.TestCase):
+    """Own-family requests against an invented pedigree."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.client = get_test_client()
+        cls.db = make_database("sqlite")
+        cls.addClassCleanup(cls.db.close)
+        cls.db.load(":memory:")
+        families = [
+            (("I_GREAT2",), ("I_GREAT", "I_GREAT_AUNT")),
+            (("I_GREAT_AUNT", "I_GREAT_UNCLE"), ("I_DISTANT_COUSIN",)),
+            (("I_GREAT",), ("I_GRAND",)),
+            (("I_GRAND",), ("I_PARENT_A", "I_AUNT")),
+            (("I_OTHER_GRAND",), ("I_PARENT_C",)),
+            (("I_PARENT_A", "I_PARENT_B"), ("I_READER", "I_SIBLING", "I_PRIVATE")),
+            (("I_PARENT_C",), ("I_READER",)),
+            (("I_PARENT_A",), ("I_HALF_A",)),
+            (("I_PARENT_B",), ("I_HALF_B",)),
+            (("I_READER", "I_PARTNER"), ("I_CHILD",)),
+            (("I_PARTNER_PARENT",), ("I_PARTNER",)),
+            (("I_CHILD", "I_CHILD_PARTNER"), ("I_GRANDCHILD",)),
+            (("I_GRANDCHILD",), ("I_GREAT_GRANDCHILD",)),
+            (("I_LOOP_A",), ("I_LOOP_B",)),
+            (("I_LOOP_B",), ("I_LOOP_A",)),
+        ]
+        ids = {pid for family in families for side in family for pid in side}
+        people = {}
+        with DbTxn("Add invented pedigree", cls.db) as trans:
+            for pid in sorted(ids | {"I_SOLO"}):
+                person = Person()
+                person.set_gramps_id(pid)
+                person.set_privacy(pid == "I_PRIVATE")
+                cls.db.add_person(person, trans)
+                people[pid] = person
+            for (first, *second), children in families:
+                family = Family()
+                family.set_father_handle(people[first].handle)
+                if second:
+                    family.set_mother_handle(people[second[0]].handle)
+                for pid in children:
+                    ref = ChildRef()
+                    ref.set_reference_handle(people[pid].handle)
+                    family.add_child_ref(ref)
+                cls.db.add_family(family, trans)
+                for pid in (first, *second):
+                    people[pid].add_family_handle(family.handle)
+                for pid in children:
+                    people[pid].add_parent_family_handle(family.handle)
+            for person in people.values():
+                cls.db.commit_person(person, trans)
+
+    expected = set("""
+        I_READER I_GREAT2 I_GREAT I_GRAND I_OTHER_GRAND I_PARENT_A I_PARENT_B
+        I_PARENT_C I_GREAT_AUNT I_GREAT_UNCLE I_AUNT I_SIBLING I_PRIVATE
+        I_HALF_A I_HALF_B I_PARTNER I_CHILD I_GRANDCHILD
+    """.split())
+
+    @staticmethod
+    def _rule(pid):
+        return {"name": "IsOwnFamilyOf", "values": [pid]}
+
+    def _get(self, rules, db=None, **query):
+        role = ROLE_OWNER if db is None else ROLE_GUEST
+        with patch(
+            "gramps_webapi.api.resources.base.get_db_handle",
+            return_value=self.db if db is None else db,
+        ):
+            rv = self.client.get(
+                "/api/people/",
+                query_string={
+                    "rules": json.dumps({"rules": rules}),
+                    "keys": "gramps_id",
+                    **query,
+                },
+                headers=fetch_header(self.client, role=role),
+            )
+        assert rv.status_code == 200, rv.json
+        return [person["gramps_id"] for person in rv.json], rv.headers["X-Total-Count"]
+
+    def test_exact_family(self):
+        """Include both lines, half-siblings, collateral partners, and two descendant generations."""
+        ids, total = self._get([self._rule("I_READER")])
+        assert set(ids) == self.expected
+        assert int(total) == len(self.expected)
+
+    def test_parent_cycle(self):
+        ids, _ = self._get([self._rule("I_LOOP_A")])
+        assert ids == ["I_LOOP_A", "I_LOOP_B"]
+
+    def test_no_family_and_missing_ids(self):
+        assert self._get([self._rule("I_SOLO")]) == (["I_SOLO"], "1")
+        for values in (["I_UNKNOWN"], [""], []):
+            assert self._get([{"name": "IsOwnFamilyOf", "values": values}]) == ([], "0")
+
+    def test_private_person_is_absent_from_results_and_count(self):
+        db = RestrictedDb(
+            self.db, AccessPolicy(view_private=False, full_birth_dates=True)
+        )
+        ids, total = self._get([self._rule("I_READER")], db=db)
+        assert set(ids) == self.expected - {"I_PRIVATE"}
+        assert int(total) == len(ids)
+        assert self._get([self._rule("I_PRIVATE")], db=db) == ([], "0")
+
+    def test_combines_with_another_rule_and_paging(self):
+        rules = [
+            self._rule("I_READER"),
+            {"name": "MatchesQuery", "values": ["gramps_id != 'I_READER'"]},
+        ]
+        ids, total = self._get(rules, sort="-gramps_id", page=2, pagesize=4)
+        assert ids == sorted(self.expected - {"I_READER"}, reverse=True)[4:8]
+        assert int(total) == len(self.expected) - 1
+
+    def test_saved_rule_is_forbidden_to_guest(self):
+        client = get_single_tree_test_client()
+        owner = fetch_header(client)
+        url = "/api/filters/people"
+        name = "Invented own family"
+        nested = "Invented nested family"
+        for filter_name, rule in (
+            (name, self._rule("I_SOLO")),
+            (nested, {"name": "MatchesFilter", "values": [name]}),
+        ):
+            rv = client.post(
+                url, json={"name": filter_name, "rules": [rule]}, headers=owner
+            )
+            assert rv.status_code == 201, rv.json
+            self.addCleanup(client.delete, url + "/" + filter_name, headers=owner)
+
+        query = {"filter": nested, "keys": "gramps_id"}
+        with patch(
+            "gramps_webapi.api.resources.base.get_db_handle", return_value=self.db
+        ):
+            rv = client.get("/api/people/", query_string=query, headers=owner)
+        assert rv.status_code == 200, rv.json
+        assert rv.json == [{"gramps_id": "I_SOLO"}]
+        # This test module disables the Guest route guard by default.
+        with patch("gramps_webapi.api.guest.is_guest_request", is_guest_request):
+            rv = client.get(
+                "/api/people/",
+                query_string=query,
+                headers=fetch_header(client, role=ROLE_GUEST),
+            )
+        assert rv.status_code == 403, rv.json
+        assert rv.json["error"]["message"] == "Guests cannot use this"
 
 
 class TestRuleParamTypes(unittest.TestCase):
