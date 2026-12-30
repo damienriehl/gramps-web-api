@@ -60,7 +60,7 @@ from ..util import (
 )
 from . import ProtectedResource, Resource
 from .delete import delete_object, remove_deleted_from_search_indices
-from .emit import GrampsJSONEncoder, stored_date_sort_value
+from .emit import GrampsJSONEncoder, matches_stored_record, stored_date_sort_value
 from .filters import apply_filter
 from .match import match_dates
 from .schemas import DateFormatQueryArgs
@@ -627,12 +627,6 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
         obj_key = CLASS_TO_KEY_MAP[self.gramps_class_name]
         self.filter_only_keys = keys
 
-        def load_object(handle):
-            try:
-                return self.get_object_from_handle(handle)
-            except HandleError:
-                return None
-
         def extract(obj):
             return self.extract_objects(self.full_object(obj, args, locale=locale))
 
@@ -640,6 +634,8 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
             if handles is not None:
                 rows = []
                 for handle in handles:
+                    if not handle:
+                        continue
                     try:
                         data = db._get_raw_data(obj_key, handle)
                     except HandleError:
@@ -649,7 +645,16 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     row = self.project_stored_record(data, keys)
                     if row is not None:
                         rows.append(row)
-                    elif (obj := load_object(handle)) is not None:
+                        continue
+                    try:
+                        obj = (
+                            data_to_object(data)
+                            if isinstance(data, dict) and data
+                            else self.get_object_from_handle(handle)
+                        )
+                    except HandleError:
+                        continue
+                    if obj is not None:
                         rows.append(extract(obj))
                 return rows, len(rows) if total is None else total
 
@@ -665,6 +670,7 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
             kinds = {"gramps_id": str, "name": str, "change": int, "private": bool}
             sort_fields = [(name, kinds[name]) for name, _ in order if name in kinds]
             sort_date = any(name == "date" for name, _ in order)
+            page = args["page"]
             ordered = []
             for _, data in db._iter_raw_data(obj_key):
                 if (
@@ -680,12 +686,18 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     values = tuple(key(data) for key in sort_values)
                 except (KeyError, TypeError, ValueError):
                     return None
-                row = self.project_stored_record(data, keys)
                 handle = data["handle"]
+                if page:
+                    # The object sort loads even off-page records. Let it
+                    # handle unusual state that could fail during that load.
+                    if not matches_stored_record(data, self.gramps_class_name):
+                        return None
+                    ordered.append((handle, values, data, None))
+                    continue
+                row = self.project_stored_record(data, keys)
                 obj = None
                 if row is None:
                     # Use the same access-checked state as the live iterator.
-                    # Construct before paging, but only extract selected rows.
                     obj = data_to_object(data)
                     handle = obj.handle
                     if sort_date and data["date"] is None:
@@ -698,9 +710,12 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
             except (TypeError, ValueError):
                 return None
             total = len(ordered)
-            if args["page"] > 0:
-                offset = (args["page"] - 1) * args["pagesize"]
+            if page:
+                offset = (page - 1) * args["pagesize"]
                 ordered = ordered[offset : offset + args["pagesize"]]
+                return [
+                    self.project_stored_record(data, keys) for _, _, data, _ in ordered
+                ], total
             return [
                 row if row is not None else extract(obj) for _, _, row, obj in ordered
             ], total
@@ -708,10 +723,8 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
             # Older backends may only be able to supply full objects.
             return None
 
-    def _short_list_response(self, rows, total=None):
+    def _short_list_response(self, rows, total):
         """Send a projection with the normal list response headers."""
-        if total is None:
-            total = len(rows)
         return self.response(
             200,
             rows,

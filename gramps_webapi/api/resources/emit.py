@@ -21,6 +21,7 @@
 
 import hashlib
 from functools import lru_cache
+from operator import itemgetter
 from typing import Any, Optional
 
 import gramps.gen.lib as lib
@@ -29,16 +30,6 @@ from gramps.gen.db import DbBookmarks
 from gramps.gen.lib.baseobj import BaseObject
 from gramps.gen.lib.json_utils import DataDict, DataList, data_to_object, object_to_dict
 
-# These secondary records have the same public fields in Gramps' stored
-# state and in the API.
-_STORED_RECORDS = {
-    "Attribute",
-    "ChildRef",
-    "EventRef",
-    "MediaRef",
-    "Name",
-    "Surname",
-}
 _STORED_TYPES = {
     cls.__name__: cls
     for cls in (
@@ -49,6 +40,42 @@ _STORED_TYPES = {
         lib.NameOriginType,
         lib.NameType,
     )
+}
+
+# Gramps' stored fields understood by the projection. An installed writer
+# with a different shape must use the full object encoder.
+_STORED_FIELDS = {
+    "Attribute": "_class citation_list note_list private type value",
+    "ChildRef": "_class citation_list frel mrel note_list private ref",
+    "Date": "_class calendar dateval format modifier newyear quality sortval text",
+    "Event": (
+        "_class attribute_list change citation_list date description gramps_id "
+        "handle media_list note_list place private tag_list type"
+    ),
+    "EventRef": "_class attribute_list citation_list note_list private ref role",
+    "Family": (
+        "_class attribute_list change child_ref_list citation_list complete "
+        "event_ref_list father_handle gramps_id handle lds_ord_list media_list "
+        "mother_handle note_list private tag_list type"
+    ),
+    "MediaRef": "_class attribute_list citation_list note_list private rect ref",
+    "Name": (
+        "_class call citation_list date display_as famnick first_name group_as "
+        "nick note_list private sort_as suffix surname_list title type"
+    ),
+    "Person": (
+        "_class address_list alternate_names attribute_list birth_ref_index "
+        "change citation_list death_ref_index event_ref_list family_list gender "
+        "gramps_id handle lds_ord_list media_list note_list parent_family_list "
+        "person_ref_list primary_name private tag_list urls"
+    ),
+    "Source": (
+        "_class abbrev attribute_list author change gramps_id handle media_list "
+        "note_list private pubinfo reporef_list tag_list title"
+    ),
+    "Surname": "_class connector origintype prefix primary surname",
+    "Tag": "_class change color handle name priority",
+    **dict.fromkeys(_STORED_TYPES, "_class string value"),
 }
 
 _JSON_KINDS = {
@@ -84,9 +111,15 @@ def _field_shape(schema, default=...):
 
 @lru_cache(maxsize=None)
 def _stored_shape(name):
-    """Freeze the installed Gramps writer's keys and field shapes once per class."""
+    """Compile field shapes for a writer with the expected stored fields."""
+    fields = _STORED_FIELDS.get(name)
+    if fields is None:
+        return None
+    keys = frozenset(fields.split())
     cls = getattr(lib, name)
     state = object_to_dict(cls())
+    if state.keys() != keys:
+        return None
     properties = cls.get_schema()["properties"]
     # The schema omits stored Date.format and Family.complete. The writer
     # adds _class and properties such as EventRef.role, and omits private
@@ -102,7 +135,19 @@ def _stored_shape(name):
         )
         for key, value in state.items()
     }
-    return frozenset(state), shapes
+    scalar_kinds = {
+        key: next(iter(kinds))
+        for key, (kinds, items, record_name) in shapes.items()
+        if len(kinds) == 1 and items is None and record_name is None
+    }
+    scalar_values = itemgetter(*scalar_kinds) if len(scalar_kinds) > 1 else None
+    remaining = tuple(
+        key
+        for key in shapes
+        if (scalar_values is None or key not in scalar_kinds)
+        and (name != "Date" or key != "dateval")
+    )
+    return keys, shapes, scalar_values, tuple(scalar_kinds.values()), remaining
 
 
 def _matches_value(value, shape):
@@ -111,24 +156,30 @@ def _matches_value(value, shape):
         return False
     if items is not None and value is not None:
         item_shape, minimum, maximum = items
-        return minimum <= len(value) <= maximum and all(
-            _matches_value(item, item_shape) for item in value
+        return minimum <= len(value) <= maximum and (
+            not value or all(_matches_value(item, item_shape) for item in value)
         )
     if record_name is not None:
-        return _matches_record(value, record_name)
+        return matches_stored_record(value, record_name)
     return True
 
 
-def _matches_record(data, name, selected=None):
-    keys, shapes = _stored_shape(name)
-    if not isinstance(data, dict) or data.keys() != keys or data["_class"] != name:
+def matches_stored_record(data, name, selected=None):
+    """Check that a record can be read using the known stored fields."""
+    shape = _stored_shape(name)
+    if shape is None or not isinstance(data, dict):
+        return False
+    keys, shapes, scalar_values, scalar_kinds, remaining = shape
+    if data.keys() != keys or data["_class"] != name:
+        return False
+    if scalar_values and tuple(map(type, scalar_values(data))) != scalar_kinds:
         return False
     if selected is not None:
         # Damage deep inside an unrequested field can make the object path
         # fail. The projection may still send the requested, access-checked fields.
-        return all(
-            type(value) in shapes[key][0] for key, value in data.items()
-        ) and all(_matches_value(data[key], shapes[key]) for key in selected)
+        return all(type(data[key]) in shapes[key][0] for key in remaining) and all(
+            _matches_value(data[key], shapes[key]) for key in selected
+        )
     if name == "Date":
         # The schema permits integer and boolean items in any order. The
         # writer stores one (day, month, year, slash) group per endpoint.
@@ -138,7 +189,9 @@ def _matches_record(data, name, selected=None):
             kinds = kinds * 2
         if not isinstance(parts, list) or tuple(map(type, parts)) != kinds:
             return False
-    return all(_matches_value(value, shapes[key]) for key, value in data.items())
+    return not remaining or all(
+        _matches_value(data[key], shapes[key]) for key in remaining
+    )
 
 
 _EMPTY_DATE_SORT_VALUE = lib.Date().get_sort_value()
@@ -243,7 +296,7 @@ class GrampsJSONEncoder:
 
     def project_stored_record(self, data, keys: list[str]) -> Optional[dict]:
         """Project an access-checked record when it matches the current writer."""
-        if not _matches_record(data, self.gramps_class_name, keys):
+        if not matches_stored_record(data, self.gramps_class_name, keys):
             return None
         row = {key: self._stored_value(data[key]) for key in keys}
         for key in ("father_handle", "mother_handle"):
@@ -262,6 +315,7 @@ class GrampsJSONEncoder:
             del record["_class"]
             date = lib.Date.__new__(lib.Date)
             date.set_object_state(record)
+            record.pop("thumb", None)
             return {"year": date.year, **record}
         if name in _STORED_TYPES:
             cls = _STORED_TYPES[name]
@@ -269,16 +323,14 @@ class GrampsJSONEncoder:
             return (
                 value["string"] if number == cls._CUSTOM else _stored_type(cls, number)
             )
-        if name in _STORED_RECORDS:
-            record = {
-                key: self._stored_value(item)
-                for key, item in value.items()
-                if key != "_class"
-            }
-            if "rect" in record and record["rect"] is None:
-                record["rect"] = []
-            return record
-        raise AssertionError(f"No short-list projection for {name}")
+        record = {
+            key: self._stored_value(item)
+            for key, item in value.items()
+            if key not in ("_class", "thumb")
+        }
+        if "rect" in record and record["rect"] is None:
+            record["rect"] = []
+        return record
 
     def is_null(self, value: Any) -> bool:
         """Test for empty value."""

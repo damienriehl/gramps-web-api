@@ -1,12 +1,13 @@
 """Short lists preserve the bytes and access rules of full-object lists."""
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
 from gramps.gen.db import DbTxn
 from gramps.gen.lib import Date, Event, EventRef, EventType, Media, MediaRef
+from gramps.gen.lib.json_utils import object_to_dict
 from gramps.gen.user import User
 from gramps.gen.utils.resourcepath import ResourcePath
 from gramps.plugins.importer.importxml import importData
@@ -14,6 +15,7 @@ from gramps.plugins.importer.importxml import importData
 from gramps_webapi.api.cache import request_cache
 from gramps_webapi.api.member_limits import LIGHT_FIELDS
 from gramps_webapi.api.resources.base import GrampsObjectsResource
+from gramps_webapi.api.resources.emit import _stored_shape
 from gramps_webapi.auth import add_user
 from gramps_webapi.auth.const import ROLE_ADMIN
 
@@ -251,7 +253,7 @@ def test_unfamiliar_records(site, monkeypatch, table, path, value):
                 f"/api/{endpoint}/",
                 query_string={"keys": keys, "handles": handle},
             )
-        assert fallbacks == [handle]
+        assert not fallbacks
 
 
 @pytest.mark.parametrize(
@@ -303,6 +305,29 @@ def test_null_date_uses_empty_date_sort_value(site, monkeypatch):
             )
             assert response.json[0]["handle"] == "e-child"
             assert response.json[0]["date"]["dateval"] == [0, 0, 0, False]
+
+
+def test_date_page_projects_only_selected_records(site, monkeypatch):
+    project = GrampsObjectsResource.project_stored_record
+    projected = []
+
+    def count(self, data, keys):
+        projected.append(data["handle"])
+        return project(self, data, keys)
+
+    monkeypatch.setattr(GrampsObjectsResource, "project_stored_record", count)
+    response = compare(
+        site,
+        monkeypatch,
+        "member",
+        "events",
+        EVENT_KEYS,
+        sort="-date,gramps_id",
+        page=2,
+        pagesize=2,
+    )
+    assert projected == [row["handle"] for row in response.json]
+    assert len(projected) == 2
 
 
 def test_only_unfamiliar_row_uses_objects(site, monkeypatch):
@@ -366,30 +391,70 @@ def test_unrequested_nested_damage(site, monkeypatch):
                     site.get(role, "/api/events/", query_string=query).status_code
                     == 500
                 )
+            if role != "guest":
+                compare(
+                    site,
+                    monkeypatch,
+                    role,
+                    "events",
+                    EVENT_KEYS,
+                    status=500,
+                    sort="date",
+                    page=99,
+                )
 
 
-def test_saved_object_answer_survives_warm_and_cold(site, monkeypatch):
+@pytest.mark.parametrize("cls,field", [(Date, "thumb"), (Event, "new_field")])
+@pytest.mark.parametrize("written", [False, True])
+def test_writer_with_extra_field_uses_object_encoder(
+    site, monkeypatch, cls, field, written
+):
     query = {"keys": EVENT_KEYS, "handles": "e-child"}
-    with stored_change(
-        site, "event", "e-child", lambda d: d["date"].update(thumb="marker")
-    ):
-        clear_cache(site)
-        with object_path(monkeypatch):
-            old = site.get("guest", "/api/events/", query_string=query)
+    init = cls.__init__
 
-        def reject_read(*args, **kwargs):
-            pytest.fail("The warm request should serve the saved object answer")
+    def writer_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        setattr(self, field, "marker")
 
-        with monkeypatch.context() as warm:
-            warm.setattr(GrampsObjectsResource, "_short_list_rows", reject_read)
-            assert answer(
-                site.get("guest", "/api/events/", query_string=query)
-            ) == answer(old)
-        clear_cache(site)
-        cold = site.get("guest", "/api/events/", query_string=query)
-        assert cold.status_code == 200
-        assert "thumb" not in cold.json[0]["date"]
-        assert answer(cold) == answer(old)
+    def change(data):
+        record = data["date"] if cls is Date else data
+        record[field] = object_to_dict(cls())[field]
+
+    def reject_read(*args, **kwargs):
+        pytest.fail("The warm request should serve the saved object answer")
+
+    full_object = GrampsObjectsResource.full_object
+    extracted = []
+
+    def count(self, obj, args, **kwargs):
+        extracted.append(obj.handle)
+        return full_object(self, obj, args, **kwargs)
+
+    monkeypatch.setattr(cls, "__init__", writer_init)
+    _stored_shape.cache_clear()
+    record = (
+        stored_change(site, "event", "e-child", change) if written else nullcontext()
+    )
+    try:
+        with record:
+            clear_cache(site)
+            with object_path(monkeypatch):
+                old = site.get("guest", "/api/events/", query_string=query)
+            with monkeypatch.context() as warm:
+                warm.setattr(GrampsObjectsResource, "_short_list_rows", reject_read)
+                assert answer(
+                    site.get("guest", "/api/events/", query_string=query)
+                ) == answer(old)
+            clear_cache(site)
+            monkeypatch.setattr(GrampsObjectsResource, "full_object", count)
+            cold = site.get("guest", "/api/events/", query_string=query)
+            assert cold.status_code == 200
+            row = cold.json[0]
+            assert field not in (row["date"] if cls is Date else row)
+            assert answer(cold) == answer(old)
+            assert extracted == ["e-child"]
+    finally:
+        _stored_shape.cache_clear()
 
 
 @pytest.fixture(scope="module")
