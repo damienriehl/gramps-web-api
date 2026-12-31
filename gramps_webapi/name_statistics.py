@@ -37,9 +37,7 @@ def defer_name_statistics(db, *, sqlite):
             original = read()
         if original == current:
             return
-        if sqlite:
-            _save_sqlite_changes(db, original, current)
-        else:
+        if not sqlite or not _save_sqlite_changes(db, original, current):
             save(gender_stats)
         if gender_stats.stats is deferred:
             deferred.original = current.copy()
@@ -53,24 +51,22 @@ def defer_name_statistics(db, *, sqlite):
 
 
 def _save_sqlite_changes(db, original, current):
-    """Replace the changed rows together without rewriting unrelated counts."""
+    """Save small changes and let Gramps handle larger ones."""
     changed = {
         name: counts for name, counts in current.items() if original.get(name) != counts
     }
     # A different writer may have inserted even a name absent from our snapshot.
     replaced = [*changed, *(original.keys() - current.keys())]
+    if len(replaced) > 500:
+        # Each filtered delete scans the unindexed table.
+        return False
+    placeholders = ", ".join("?" for _ in replaced)
+    predicate = f"given_name IN ({placeholders})"
+    if None in replaced:
+        predicate += " OR given_name IS NULL"
     db._txn_begin()
     try:
-        if None in replaced:
-            # The Gramps schema permits NULL in older or externally edited trees.
-            db.dbapi.execute("DELETE FROM gender_stats WHERE given_name IS NULL")
-            replaced.remove(None)
-        for start in range(0, len(replaced), 500):
-            names = replaced[start : start + 500]
-            placeholders = ", ".join("?" for _ in names)
-            db.dbapi.execute(
-                f"DELETE FROM gender_stats WHERE given_name IN ({placeholders})", names
-            )
+        db.dbapi.execute(f"DELETE FROM gender_stats WHERE {predicate}", replaced)
         for name, counts in changed.items():
             db.dbapi.execute(
                 "INSERT INTO gender_stats (given_name, female, male, unknown) "
@@ -81,3 +77,4 @@ def _save_sqlite_changes(db, original, current):
     except Exception:
         db._txn_abort()
         raise
+    return True

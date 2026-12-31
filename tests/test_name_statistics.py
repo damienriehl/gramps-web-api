@@ -90,7 +90,7 @@ def test_name_edit_writes_only_changed_rows(tree, statements):
         for sql in statements
         if "gender_stats" in sql and sql.startswith(("INSERT", "UPDATE", "DELETE"))
     ]
-    assert writes
+    assert sum(sql.startswith("DELETE") for sql in writes) == 1
     assert all(
         "Ploverwick" not in sql and sql != "DELETE FROM gender_stats" for sql in writes
     )
@@ -99,6 +99,26 @@ def test_name_edit_writes_only_changed_rows(tree, statements):
         ("Quillwick", 0, 0, 0),
         ("Wrenwick", 1, 0, 0),
     ]
+
+
+@pytest.mark.parametrize("count", [500, 501])
+def test_bulk_save_at_batch_limit(tree, statements, count):
+    with opened(tree) as db, DbTxn("Add an invented person", db) as txn:
+        add_person(db, txn)
+
+    names = [f"Quillwisp{i:03}" for i in range(count)]
+    statements.clear()
+    with opened(tree) as db, DbTxn("Save invented names", db) as txn:
+        for name in names:
+            db.genderStats.count_name(name, Person.UNKNOWN)
+        db.add_note(Note("Invented bulk update"), txn)
+
+    deletes = [sql for sql in statements if sql.startswith("DELETE FROM gender_stats")]
+    assert stored_rows(tree) == [("Quillwick", 1, 0, 0)] + [
+        (name, 0, 0, 1) for name in names
+    ]
+    assert len(deletes) == 1
+    assert (deletes[0] == "DELETE FROM gender_stats") == (count == 501)
 
 
 def test_writable_close_preserves_another_handles_unrelated_counts(tree):
