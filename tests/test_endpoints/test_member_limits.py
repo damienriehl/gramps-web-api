@@ -1294,7 +1294,7 @@ def test_news_large_page(site, monkeypatch, changes_per_transaction):
     rows = [row for response in old_pages for row in response.json]
     if changes_per_transaction == 4:
         assert answer.json == rows
-        assert limiter.storage.get(key) == 4 < old_price == 10
+        assert limiter.storage.get(key) == old_price == 10
     else:
         # Keep the first 81 rows whole, then 32 changes, then one per row.
         assert [len(row["changes"]) for row in answer.json] == [50] * 81 + [32] + [
@@ -1307,11 +1307,11 @@ def test_news_large_page(site, monkeypatch, changes_per_transaction):
                 "changes": old["changes"][: len(new["changes"])],
                 "partial": True,
             }
-        assert limiter.storage.get(key) == 5 < old_price == 50
+        assert limiter.storage.get(key) == 10 < old_price == 50
 
 
 def test_news_large_page_still_pauses_copying(site, monkeypatch):
-    site.app = site.start(MEMBER_EXTREME_CHART="8,80,800")
+    site.app = site.start(MEMBER_EXTREME_CHART="15,80,800")
     mock_news(site, monkeypatch, [5] * 2000)
     assert site("/news/?pagesize=1000&page=1").status_code == 200
     refused = site("/news/?pagesize=1000&page=2")
