@@ -26,6 +26,8 @@ from __future__ import annotations
 import pickle
 from collections import defaultdict
 from contextlib import contextmanager
+from itertools import chain, groupby, islice
+from operator import itemgetter
 from time import time_ns
 from typing import Any
 
@@ -50,6 +52,7 @@ from sqlalchemy import (
     PrimaryKeyConstraint,
     Text,
     and_,
+    case,
     create_engine,
     inspect,
     or_,
@@ -74,6 +77,18 @@ _ = glocale.translation.gettext
 # parameters, so this stays clear of both SQLite's expression depth limit and
 # the 999 parameter limit of SQLite versions before 3.32.
 CHANGES_QUERY_CHUNK_SIZE = 200
+
+NEWS_CLASSES = (
+    "Person",
+    "Family",
+    "Event",
+    "Media",
+    "Place",
+    "Note",
+    "Source",
+    "Citation",
+    "Repository",
+)
 
 
 def string_to_data_or_list(string: str):
@@ -813,6 +828,106 @@ class DbUndoSQLWeb(DbUndoSQL):
                 transaction._to_dict(changes[transaction.id])
                 for transaction in transactions
             ], count
+
+    def get_news_transactions(
+        self,
+        page: int,
+        pagesize: int,
+        max_id: int | None,
+        count: int,
+        change_cap: int | None,
+    ) -> list[dict[str, Any]]:
+        """Read a page of change headers without loading any record contents."""
+        offset = (page - 1) * pagesize
+        row_count = min(pagesize, count - offset)
+        if max_id is None or row_count <= 0:
+            return []
+        with self.session_scope() as session:
+            # Pin the page to the state used for its ETag and total count.
+            transactions = (
+                self._transactions_query(session)
+                .with_entities(
+                    Transaction.id,
+                    Transaction.connection_id,
+                    Transaction.first,
+                    Transaction.last,
+                    Transaction.timestamp,
+                    Transaction.undo,
+                    func.substr(Transaction.description, 1, 3).label("prefix"),
+                    Connection.user_id,
+                )
+                .filter(Transaction.id <= max_id)
+                .order_by(Transaction.id.desc())
+                .limit(pagesize)
+                .offset(offset)
+                .subquery()
+            )
+            # A legacy null first ID covers the connection. Keep an indexable
+            # range on (connection_id, id) for normal transactions, even
+            # when many transactions share the same connection.
+            first_id = func.coalesce(transactions.c.first, -(2**63))
+            last_id = case(
+                (transactions.c.first.is_(None), 2**63 - 1), else_=transactions.c.last
+            )
+            query = (
+                select(
+                    transactions.c.id,
+                    transactions.c.timestamp,
+                    transactions.c.undo,
+                    transactions.c.prefix,
+                    transactions.c.user_id,
+                    Change.obj_class,
+                    Change.obj_handle,
+                    Change.trans_type,
+                )
+                .outerjoin(
+                    Change,
+                    and_(
+                        Change.connection_id == transactions.c.connection_id,
+                        Change.id.between(first_id, last_id),
+                        Change.obj_class.in_(NEWS_CLASSES),
+                    ),
+                )
+                .order_by(transactions.c.id.desc(), Change.id)
+            )
+            news = []
+            remaining = change_cap
+            with session.execute(query.execution_options(yield_per=1000)) as rows:
+                for index, (_, changes) in enumerate(groupby(rows, itemgetter(0)), 1):
+                    head = next(changes)
+                    # Empty transactions use one slot in the change budget.
+                    # Reserve a slot for every later transaction on the page.
+                    slots_reserved = row_count - index
+                    limit = (
+                        None
+                        if remaining is None
+                        else max(0, remaining - slots_reserved)
+                    )
+                    headers = (
+                        chain((head,), changes)
+                        if head.obj_class is not None
+                        else iter(())
+                    )
+                    item = {
+                        "timestamp": head.timestamp / 1e9,
+                        "undo": bool(head.undo),
+                        "applied": head.prefix == "ft-",
+                        "user_id": head.user_id,
+                        "changes": [
+                            {
+                                "obj_class": row.obj_class,
+                                "obj_handle": row.obj_handle,
+                                "trans_type": row.trans_type,
+                            }
+                            for row in islice(headers, limit)
+                        ],
+                    }
+                    if next(headers, None) is not None:
+                        item["partial"] = True
+                    if remaining is not None:
+                        remaining -= max(1, len(item["changes"]))
+                    news.append(item)
+            return news
 
     def get_transaction(
         self,

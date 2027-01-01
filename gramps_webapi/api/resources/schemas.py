@@ -2302,6 +2302,54 @@ class HistoryUserSchema(_Base):
     )
 
 
+class NewsUserSchema(HistoryUserSchema):
+    """The author of a transaction in the news."""
+
+    name = fields.Str(
+        allow_none=True,
+        metadata={"description": "Account name, or null for an e-mail address."},
+    )
+
+
+class NewsChangeSchema(_Base):
+    """The identity and action of a change in a news transaction."""
+
+    obj_class = fields.Str(metadata={"description": "Class of the changed record."})
+    obj_handle = fields.Str(metadata={"description": "Handle of the changed record."})
+    trans_type = fields.Int(
+        metadata={"description": "Change type: 0 (add), 1 (update), or 2 (delete)."}
+    )
+
+
+class NewsTransactionSchema(_Base):
+    """A transaction in the news."""
+
+    timestamp = fields.Float(
+        metadata={"description": "Unix timestamp when the transaction was committed."}
+    )
+    undo = fields.Bool(metadata={"description": "Whether this is an undo action."})
+    applied = fields.Bool(
+        metadata={"description": "Whether this applies a suggestion."}
+    )
+    own = fields.Bool(
+        metadata={"description": "Whether the requester made this change."}
+    )
+    user = fields.Nested(
+        NewsUserSchema,
+        allow_none=True,
+        metadata={"description": "Account that made the change, if known."},
+    )
+    changes = fields.List(
+        fields.Nested(NewsChangeSchema),
+        metadata={"description": "Changed records in transaction order."},
+    )
+    partial = fields.Bool(
+        metadata={
+            "description": "Present and true when the change cap truncated this row."
+        }
+    )
+
+
 class ObjectChangeSchema(_Base):
     """A single change to one object, as returned by the object history endpoint."""
 

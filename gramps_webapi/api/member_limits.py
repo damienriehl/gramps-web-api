@@ -348,10 +348,8 @@ def _kind() -> str:
 
 
 def list_cap() -> int | None:
-    """Cap full lists, overviews and news even when the request omits a page."""
-    if g.get("member_reader") and (
-        request.endpoint == "api.news" or _kind() not in ("light", "chart", "home")
-    ):
+    """Cap full lists and overviews even when the request omits a page."""
+    if g.get("member_reader") and _kind() not in ("light", "chart", "home"):
         return current_app.config["MEMBER_LIST_CAP"]
     return None
 

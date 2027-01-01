@@ -47,7 +47,7 @@ from gramps.gen.lib import (
 )
 from sqlalchemy import text
 
-from gramps_webapi.undodb import DbUndoSQL, DbUndoSQLWeb
+from gramps_webapi.undodb import DbUndoSQL, DbUndoSQLWeb, Transaction
 
 
 def dict_factory(cursor, row):
@@ -361,6 +361,29 @@ class TestGetTransactions(unittest.TestCase):
         assert transaction["description"] == "Add note"
         assert [change["obj_class"] for change in transaction["changes"]] == ["Note"]
         assert undodb.get_transaction(99) is None
+
+    def test_news_preserves_legacy_transaction_ranges(self):
+        undodb = self.db.get_undodb()
+        with DbTxn("Add tag", self.db) as trans:
+            tag = Tag()
+            tag.set_name("Invented tag")
+            self.db.add_tag(tag, trans)
+        with undodb.session_scope() as session:
+            legacy = session.get(Transaction, 2)
+            legacy.first = legacy.last = None
+            legacy.undo = 1
+            legacy.description = "ft-invented suggestion"
+        max_id, count = undodb.get_transactions_state()
+
+        news = undodb.get_news_transactions(1, 1000, max_id, count, 5000)
+        assert [[change["obj_class"] for change in row["changes"]] for row in news] == [
+            [],
+            ["Place"],
+            ["Person", "Note", "Place"],
+            ["Person"],
+        ]
+        assert news[2]["undo"] and news[2]["applied"]
+        assert not any("partial" in row for row in news)
 
     def test_changes_of_chunked_transactions(self):
         undodb = self.db.get_undodb()
