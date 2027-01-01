@@ -19,6 +19,7 @@
 
 """Base for Gramps object API resources."""
 
+from operator import itemgetter
 from typing import TypeVar
 
 from flask import abort, request
@@ -26,7 +27,9 @@ from flask_jwt_extended import get_jwt_identity
 from gramps.gen.const import GRAMPS_LOCALE as glocale
 from gramps.gen.db import DbTxn
 from gramps.gen.db.base import DbReadBase
+from gramps.gen.db.dbconst import CLASS_TO_KEY_MAP
 from gramps.gen.errors import HandleError
+from gramps.gen.lib.json_utils import data_to_object
 from gramps.gen.lib.primaryobj import BasicPrimaryObject as GrampsObject
 from gramps.gen.utils.grampslocale import GrampsLocale
 from marshmallow import Schema
@@ -40,7 +43,13 @@ from ..auth import require_permissions
 from ..birth_date_wall import refuse_borrowed_births, refuse_less_exact
 from ..blueprint import api_blueprint
 from ..cache import request_cache_decorator
-from ..member_limits import chart_error, is_metered_chart, limit_page, list_cap
+from ..member_limits import (
+    LIGHT_FIELDS,
+    chart_error,
+    is_metered_chart,
+    limit_page,
+    list_cap,
+)
 from ..name_format import validate_name_format
 from ..tasks import (
     run_task,
@@ -57,12 +66,18 @@ from ..util import (
 )
 from . import ProtectedResource, Resource
 from .delete import delete_object, remove_deleted_from_search_indices
-from .emit import GrampsJSONEncoder
+from .emit import GrampsJSONEncoder, matches_stored_record, stored_date_sort_value
 from .filters import apply_filter
 from .match import match_dates
 from .own_family import OwnFamilyScope
 from .schemas import DateFormatQueryArgs, OwnFamilyQueryArgs
-from .sort import page_handles_in_sql, sort_handles_by_raw_data, sort_objects
+from .sort import (
+    _parse_sort_keys,
+    get_raw_sort_key_functions,
+    page_handles_in_sql,
+    sort_handles_by_raw_data,
+    sort_objects,
+)
 from .util import (
     abort_with_message,
     add_object,
@@ -79,6 +94,25 @@ from .util import (
 )
 
 T = TypeVar("T", bound=GrampsObject)
+
+_SHORT_FIELDS = {
+    endpoint: {frozenset(fields.split(",")) for fields in projections}
+    for endpoint, projections in LIGHT_FIELDS.items()
+}
+# The companion's family projection is already in LIGHT_FIELDS.
+_SHORT_FIELDS["api.people"].add(
+    frozenset(
+        (
+            "handle",
+            "gramps_id",
+            "primary_name",
+            "alternate_names",
+            "death_ref_index",
+            "event_ref_list",
+        )
+    )
+)
+_SHORT_LIST_ARGS = {"keys", "jwt", "handles", "sort", "page", "pagesize"}
 
 
 class GrampsObjectResourceHelper(GrampsJSONEncoder):
@@ -590,6 +624,121 @@ class GrampsObjectsQueryArgs(DateFormatQueryArgs):
 class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
     """Resource for multiple objects."""
 
+    def _short_list_rows(
+        self, keys, args, *, handles=None, total=None, sort=None, locale=glocale
+    ):
+        """Project stored records through the same database as the object path."""
+        if keys is None:
+            return None
+        db = self.db_handle
+        obj_key = CLASS_TO_KEY_MAP[self.gramps_class_name]
+        self.filter_only_keys = keys
+
+        def extract(obj):
+            return self.extract_objects(self.full_object(obj, args, locale=locale))
+
+        try:
+            if handles is not None:
+                rows = []
+                for handle in handles:
+                    if not handle:
+                        continue
+                    try:
+                        data = db._get_raw_data(obj_key, handle)
+                    except HandleError:
+                        continue
+                    if data is None:
+                        continue
+                    row = self.project_stored_record(data, keys)
+                    if row is not None:
+                        rows.append(row)
+                        continue
+                    try:
+                        obj = (
+                            data_to_object(data)
+                            if isinstance(data, dict) and data
+                            else self.get_object_from_handle(handle)
+                        )
+                    except HandleError:
+                        continue
+                    if obj is not None:
+                        rows.append(extract(obj))
+                return rows, len(rows) if total is None else total
+
+            sort_keys = get_raw_sort_key_functions(self.gramps_class_name, locale)
+            if self.gramps_class_name == "Tag":
+                sort_keys["name"] = lambda data: locale.sort_key(data["name"])
+            elif self.gramps_class_name == "Event":
+                sort_keys["date"] = stored_date_sort_value
+            order = _parse_sort_keys(sort, sort_keys)
+            if order is None:
+                return None
+            sort_values = [sort_keys[name] for name, _ in order]
+            kinds = {"gramps_id": str, "name": str, "change": int, "private": bool}
+            sort_fields = [(name, kinds[name]) for name, _ in order if name in kinds]
+            sort_date = any(name == "date" for name, _ in order)
+            page = args["page"]
+            ordered = []
+            for _, data in db._iter_raw_data(obj_key):
+                if (
+                    not isinstance(data, dict)
+                    or data.get("_class") != self.gramps_class_name
+                    or type(data.get("handle")) is not str
+                    or any(
+                        type(data.get(name)) is not kind for name, kind in sort_fields
+                    )
+                ):
+                    return None
+                try:
+                    values = tuple(key(data) for key in sort_values)
+                except (KeyError, TypeError, ValueError):
+                    return None
+                handle = data["handle"]
+                if page:
+                    # The object sort loads even off-page records. Let it
+                    # handle unusual state that could fail during that load.
+                    if not matches_stored_record(data, self.gramps_class_name):
+                        return None
+                    ordered.append((handle, values, data, None))
+                    continue
+                row = self.project_stored_record(data, keys)
+                obj = None
+                if row is None:
+                    # Use the same access-checked state as the live iterator.
+                    obj = data_to_object(data)
+                    handle = obj.handle
+                    if sort_date and data["date"] is None:
+                        obj.get_date_object()  # live date sorting fills in a null date
+                ordered.append((handle, values, row, obj))
+            try:
+                ordered.sort(key=itemgetter(0))
+                for index, (_, reverse) in enumerate(order):
+                    ordered.sort(key=lambda row: row[1][index], reverse=reverse)
+            except (TypeError, ValueError):
+                return None
+            total = len(ordered)
+            if page:
+                offset = (page - 1) * args["pagesize"]
+                ordered = ordered[offset : offset + args["pagesize"]]
+                return [
+                    self.project_stored_record(data, keys) for _, _, data, _ in ordered
+                ], total
+            return [
+                row if row is not None else extract(obj) for _, _, row, obj in ordered
+            ], total
+        except NotImplementedError:
+            # Older backends may only be able to supply full objects.
+            return None
+
+    def _short_list_response(self, rows, total):
+        """Send a projection with the normal list response headers."""
+        return self.response(
+            200,
+            rows,
+            total_items=total,
+            already_extracted=True,
+        )
+
     @api_blueprint.response(200, Schema(many=True))
     @api_blueprint.arguments(GrampsObjectsQueryArgs, location="query")
     @request_cache_decorator
@@ -614,6 +763,14 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                 total_items=1,
             )
 
+        keys = args.get("keys")
+        if (
+            not keys
+            or frozenset(keys) not in _SHORT_FIELDS.get(request.endpoint, ())
+            or not request.args.keys() <= _SHORT_LIST_ARGS
+        ):
+            keys = None
+
         if "handles" in args:
             objects = []
             handles = args["handles"]
@@ -623,6 +780,11 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                 total = len(handles)
                 offset = (args["page"] - 1) * args["pagesize"]
                 handles = handles[offset : offset + args["pagesize"]]
+            rows = self._short_list_rows(
+                keys, args, handles=handles, total=total, locale=locale
+            )
+            if rows is not None:
+                return self._short_list_response(*rows)
             for handle in handles:
                 try:
                     obj = self.get_object_from_handle(handle)
@@ -678,6 +840,11 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     )
             if page is not None:
                 page_handles, total_items = page
+                rows = self._short_list_rows(
+                    keys, args, handles=page_handles, total=total_items, locale=locale
+                )
+                if rows is not None:
+                    return self._short_list_response(*rows)
                 objects = []
                 for handle in page_handles:
                     try:
@@ -736,6 +903,9 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     total_items=filtered_total,
                 )
         else:
+            rows = self._short_list_rows(keys, args, sort=sort, locale=locale)
+            if rows is not None:
+                return self._short_list_response(*rows)
             # load all objects to memory
             objects_name = GRAMPS_OBJECT_PLURAL[self.gramps_class_name]
             iter_objects_method = self.db_handle.method("iter_%s", objects_name)
@@ -860,6 +1030,8 @@ class OwnFamilyObjectsProtectedResource(GrampsObjectsProtectedResource):
             if refused is not None:
                 return refused
             handles = [handle for handle in handles if handle in matching]
+        # The scope also prunes relationships inside the selected records.
+        # Stored projections would preserve those out-of-scope links.
         objects = [scope.map_record(records[handle]) for handle in handles]
         if args["dates"]:
             objects = self.match_dates(objects, args["dates"])

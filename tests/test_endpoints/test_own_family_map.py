@@ -22,6 +22,7 @@ from gramps.gen.lib import (
 )
 
 from gramps_webapi.api.access import AccessPolicy
+from gramps_webapi.api.cache import request_cache
 from gramps_webapi.api.member_limits import storage
 from gramps_webapi.app import create_app
 from gramps_webapi.auth import add_user, get_guid, user_db
@@ -331,6 +332,59 @@ def test_scoped_responses_are_private_and_not_stored(site, route):
     assert response.cache_control.private
     assert response.cache_control.no_store
     assert response.get_etag() == (None, None)
+
+
+@pytest.mark.parametrize("use_saved_name", [True, False])
+def test_saved_family_rule_list_uses_current_definition(
+    site, tmp_path, monkeypatch, use_saved_name
+):
+    from gramps_webapi.api.resources import filters as api_filters
+
+    path = str(tmp_path / "filters.xml")
+    monkeypatch.setattr(api_filters.filters, "CUSTOM_FILTERS", path)
+    name = "Veluna's branch"
+
+    def save(root):
+        saved = api_filters.filters.FilterList(path)
+        saved.add(
+            "Person",
+            api_filters.build_filter(
+                {"name": name, "rules": [{"name": "IsOwnFamilyOf", "values": [root]}]},
+                "Person",
+            ),
+        )
+        saved.save()
+
+    reference = {"name": "MatchesFilter", "values": [name]}
+    query = (
+        {"filter": name}
+        if use_saved_name
+        else {"rules": json.dumps({"rules": [reference]})}
+    )
+
+    def read_list():
+        return read(site, "people", scope=None, **query)
+
+    def handles(response):
+        assert response.status_code == 200
+        return {row["handle"] for row in response.json}
+
+    with site[1].app_context():
+        request_cache.clear()
+    save("I_root")
+    before = read_list()
+    assert "root" in handles(before)
+    save("I_outside_parent")
+    after = read_list()
+    with site[1].app_context():
+        request_cache.clear()
+    expected = read_list()
+    assert "outside_parent" in handles(expected)
+    assert handles(after) == handles(expected)
+    assert after.data == expected.data
+    assert after.headers.get("X-Total-Count") == expected.headers.get("X-Total-Count")
+    assert after.get_etag() == expected.get_etag()
+    assert after.get_etag() != before.get_etag()
 
 
 def test_saved_rules_are_loaded_for_the_scoped_request(site, tmp_path, monkeypatch):

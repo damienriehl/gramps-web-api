@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from functools import wraps
 from typing import Callable, Collection
 
 from flask import Response, current_app, g, request
 from flask_caching import Cache
+from gramps.gen import filters
 from gramps.gen.errors import HandleError
 
 from gramps_webapi.api.auth import has_permissions, is_own_family_read
@@ -46,9 +48,13 @@ def _hash_request_args() -> str:
     # Exclude jwt (auth token) and checksum (frontend cache-busting hint;
     # the authoritative checksum is read from the DB in make_cache_key_thumbnails).
     excluded = {"jwt", "checksum"}
-    query_args = list(
-        (k, v) for (k, v) in request.args.items(multi=True) if k not in excluded
-    )
+    # The parser can use the first value of a repeated argument. Group
+    # repeats to preserve their order and avoid keys from the old value sort.
+    query_args = [
+        (key, values[0] if len(values) == 1 else tuple(values))
+        for key, values in request.args.lists()
+        if key not in excluded
+    ]
     args_as_sorted_tuple = tuple(sorted(query_args))
     args_as_bytes = str(args_as_sorted_tuple).encode()
     arg_hash = hashlib.md5(args_as_bytes)
@@ -104,6 +110,15 @@ def make_cache_key_request(*args, **kwargs):
         permission_hash += f":{request_cache_part(tree_id)}"
     revision = tree_cache_revision(get_db_manager(tree_id).path)
     cache_key = tree_id + str(revision) + request.path + arg_hash + permission_hash
+    if {"filter", "rules"} & request.args.keys():
+        # Inline rules can also reference saved filters. Their definitions are
+        # stored separately from the tree, so a filter edit has its own revision.
+        try:
+            stat = os.stat(os.path.expanduser(filters.CUSTOM_FILTERS))
+            filter_revision = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+        except FileNotFoundError:
+            filter_revision = None
+        cache_key += f":filters:{filter_revision}"
     if g.get("member_reader"):
         # A cached editor list must never bypass a relative's cap.
         cache_key += f":member:{current_app.config['MEMBER_LIST_CAP']}"
