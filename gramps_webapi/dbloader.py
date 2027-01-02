@@ -28,6 +28,7 @@ import logging
 import os
 import tempfile
 import threading
+from contextlib import nullcontext
 from uuid import uuid4
 
 # Guard against registering plugins more than once per process.
@@ -51,6 +52,7 @@ from gramps.gen.user import UserBase
 from gramps.gen.utils.config import get_researcher
 from gramps.gen.utils.configmanager import ConfigManager
 
+from .name_statistics import defer_name_statistics
 from .tree_changes import mark_tree_change
 from .undodb import DbUndoSQLWeb
 
@@ -251,14 +253,20 @@ class WebDbSessionManager:
         # always use DMODE_R in load to avoid writing a lock file,
         # unless when upgrading the db
         mode_load = DBMODE_W if force_schema_upgrade else DBMODE_R
-        self.dbstate.db.load(
-            filename,
-            callback=self.user.callback,
-            mode=mode_load,
-            username=username,
-            password=password,
-            force_schema_upgrade=force_schema_upgrade,
+        stats = (
+            defer_name_statistics(db, sqlite=dbid == "sqlite")
+            if not force_schema_upgrade
+            else nullcontext()
         )
+        with stats:
+            db.load(
+                filename,
+                callback=self.user.callback,
+                mode=mode_load,
+                username=username,
+                password=password,
+                force_schema_upgrade=force_schema_upgrade,
+            )
         # set readonly correctly again
         self.dbstate.db.readonly = mode == DBMODE_R
 
