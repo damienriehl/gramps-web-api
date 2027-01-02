@@ -81,6 +81,11 @@ class TestUpload(unittest.TestCase):
         cls.dbman.remove_database(cls.name)
         shutil.rmtree(cls.media_base_dir)
 
+    def _revision_count(self, headers):
+        rv = self.client.get("/api/transactions/history/", headers=headers)
+        self.assertEqual(rv.status_code, 200)
+        return int(rv.headers["X-Total-Count"])
+
     def test_upload_new_media(self):
         """Add new media object."""
         img, checksum, size = get_image(0)
@@ -111,7 +116,7 @@ class TestUpload(unittest.TestCase):
         self.assertEqual(res["checksum"], checksum)
 
     def test_update_media_file(self):
-        """Update a media file."""
+        """Replacing a media file creates exactly one revision."""
         img, checksum, size = get_image(1)
         # create
         headers = get_headers(self.client, "admin", "123")
@@ -147,6 +152,7 @@ class TestUpload(unittest.TestCase):
         self.assertEqual(rv.status_code, 409)
         new_img.seek(0)
         # now it should work
+        revisions_before = self._revision_count(headers)
         rv = self.client.put(
             f"/api/media/{handle}/file",
             data=new_img.read(),
@@ -154,6 +160,7 @@ class TestUpload(unittest.TestCase):
             content_type="image/jpeg",
         )
         self.assertEqual(rv.status_code, 200)
+        self.assertEqual(self._revision_count(headers), revisions_before + 1)
         # get the object
         rv = self.client.get(f"/api/media/{handle}", headers=headers)
         self.assertEqual(rv.status_code, 200)
@@ -162,7 +169,7 @@ class TestUpload(unittest.TestCase):
         self.assertEqual(res["path"], f"{new_checksum}.jpg")
 
     def test_upload_missing_file(self):
-        """Upload a missing media file."""
+        """Restore a missing media file without creating a revision."""
         img, checksum, size = get_image(3)
         # create
         headers = get_headers(self.client, "admin", "123")
@@ -190,6 +197,7 @@ class TestUpload(unittest.TestCase):
         # check that fetching file returns 404
         rv = self.client.get(f"/api/media/{handle}/file", headers=headers)
         self.assertEqual(rv.status_code, 404)
+        revisions_before = self._revision_count(headers)
         img.seek(0)
         rv = self.client.put(
             f"/api/media/{handle}/file?uploadmissing=1",
@@ -200,6 +208,8 @@ class TestUpload(unittest.TestCase):
         self.assertEqual(rv.status_code, 200)
         rv = self.client.get(f"/api/media/{handle}/file", headers=headers)
         self.assertEqual(rv.status_code, 200)
+        self.assertEqual(rv.data, img.getvalue())
+        self.assertEqual(self._revision_count(headers), revisions_before)
 
     def test_upload_missing_file_windows_path(self):
         """A missing file with a Windows path is stored in a folder (#187)."""

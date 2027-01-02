@@ -429,6 +429,13 @@ class DbUndoSQL(DbUndo):
         self._last_id = last_id
         return last_id - 1
 
+    def commit(self, txn: DbTxn, msg: str) -> None:
+        """Record commits with undo entries and batches that can omit them."""
+        if txn.first is None and not txn.batch:
+            self._pending.clear()  # discard changes left by aborted transactions
+            return
+        super().commit(txn, msg)
+
     def _after_commit(
         self, transaction: DbTxn, undo: bool = False, redo: bool = False
     ) -> None:
