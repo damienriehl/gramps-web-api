@@ -1091,20 +1091,24 @@ class RestrictedDb(DbReadBase):
         return self.__db.undodb.get_transactions_state()
 
     def news(
-        self, page: int, pagesize: int, known_count: Optional[int] = None
-    ) -> tuple[list[dict], int]:
+        self,
+        page: int,
+        pagesize: int,
+        max_id: Optional[int],
+        count: int,
+        change_cap: Optional[int],
+    ) -> list[dict]:
         """Return the newest transactions without any old or new value.
 
         This is all that such a reader gets of the tree's history.
         """
         self.__require_all_records()
-        return self.__db.undodb.get_transactions(
+        return self.__db.undodb.get_news_transactions(
             page=page,
             pagesize=pagesize,
-            old_data=False,
-            new_data=False,
-            ascending=False,
-            known_count=known_count,
+            max_id=max_id,
+            count=count,
+            change_cap=change_cap,
         )
 
     def __require_all_records(self) -> None:

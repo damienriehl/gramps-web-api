@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 from gramps.gen.db import DbTxn
 from gramps.gen.db.utils import open_database
-from gramps.gen.lib import Person, Source, Surname
+from gramps.gen.lib import Note, Person, Source, Surname
 
 from gramps_webapi.api.ratelimiter import limiter, limiter_per_tree, limiter_per_user
 from gramps_webapi.app import create_app
@@ -1196,22 +1196,37 @@ def test_source_titles(site):
 
 def mock_news(site, monkeypatch, sizes):
     from types import SimpleNamespace
+
+    from sqlalchemy import insert
+
     from gramps_webapi.api.resources import history
+    from gramps_webapi.undodb import Change, Connection, DbUndoSQLWeb, Transaction
 
-    change = {"obj_class": "Person", "obj_handle": site.handles[0], "trans_type": 1}
-    transactions = [
-        {"connection": {"user_id": None}, "timestamp": 1, "changes": [change] * size}
-        for size in sizes
-    ]
-
-    def get_transactions(page, pagesize, **kwargs):
-        start = (page - 1) * pagesize
-        return transactions[start : start + pagesize], len(sizes)
-
-    undo = SimpleNamespace(
-        get_transactions_state=lambda: (1, len(sizes)),
-        get_transactions=get_transactions,
-    )
+    undo = DbUndoSQLWeb(None, "sqlite://")
+    with undo.session_scope() as session:
+        session.execute(insert(Connection), [{"id": 1}])
+        if sizes:
+            session.execute(
+                insert(Transaction),
+                [
+                    {"connection_id": 1, "first": 1, "last": size, "timestamp": index}
+                    for index, size in reversed(list(enumerate(sizes)))
+                ],
+            )
+        if max(sizes, default=0):
+            session.execute(
+                insert(Change),
+                [
+                    {
+                        "id": index,
+                        "connection_id": 1,
+                        "obj_class": "Person",
+                        "obj_handle": f"invented-{index}",
+                        "trans_type": 1,
+                    }
+                    for index in range(1, max(sizes) + 1)
+                ],
+            )
     monkeypatch.setattr(history, "get_db_handle", lambda: SimpleNamespace(undodb=undo))
     monkeypatch.setattr(history, "get_user_dict", lambda ids: {})
 
@@ -1264,6 +1279,75 @@ def test_oversized_news(site, monkeypatch, mode, sizes):
     assert not any("partial" in item for item in full.json)
 
 
+@pytest.mark.parametrize("changes_per_transaction", [4, 50])
+def test_news_large_page(site, monkeypatch, changes_per_transaction):
+    mock_news(site, monkeypatch, [changes_per_transaction] * 1000)
+    old_pages = [site(f"/news/?page={page}&pagesize=100") for page in range(1, 11)]
+    assert all(response.status_code == 200 for response in old_pages)
+    key = f"member-reading:{site.ids['member']}:chart:day"
+    old_price = limiter.storage.get(key)
+    limiter.storage.reset()
+
+    answer = site("/news/?pagesize=1000")
+    assert answer.status_code == 200
+    assert answer.headers["X-Total-Count"] == "1000"
+    rows = [row for response in old_pages for row in response.json]
+    if changes_per_transaction == 4:
+        assert answer.json == rows
+        assert limiter.storage.get(key) == old_price == 10
+    else:
+        # Keep the first 81 rows whole, then 32 changes, then one per row.
+        assert [len(row["changes"]) for row in answer.json] == [50] * 81 + [32] + [
+            1
+        ] * 918
+        assert answer.json[:81] == rows[:81]
+        for new, old in zip(answer.json[81:], rows[81:], strict=True):
+            assert new == {
+                **old,
+                "changes": old["changes"][: len(new["changes"])],
+                "partial": True,
+            }
+        assert limiter.storage.get(key) == 10 < old_price == 50
+
+
+def test_news_large_page_still_pauses_copying(site, monkeypatch):
+    site.app = site.start(MEMBER_EXTREME_CHART="15,80,800")
+    mock_news(site, monkeypatch, [5] * 2000)
+    assert site("/news/?pagesize=1000&page=1").status_code == 200
+    refused = site("/news/?pagesize=1000&page=2")
+    assert refused.status_code == 403
+    assert refused.json["error"]["type"] == "member_paused"
+    assert site("/news/?pagesize=1000&page=2").status_code == 403
+
+
+def test_news_bulk_import_is_one_partial_transaction(site):
+    from gramps_webapi.api.util import close_db
+
+    with site.app.app_context():
+        db = (
+            WebDbManager(name=TREE).get_db(user_id=site.ids["owner"], readonly=False).db
+        )
+        try:
+            with DbTxn("Synthetic import", db) as txn:
+                handles = [db.add_note(Note(), txn) for _ in range(5001)]
+        finally:
+            close_db(db)
+
+    path = "/news/?pagesize=1"
+    answer = site(path)
+    assert answer.status_code == 200
+    (row,) = answer.json
+    assert row["partial"] is True
+    assert [change["obj_handle"] for change in row["changes"]] == handles[:5000]
+    assert all(
+        change.keys() == {"obj_class", "obj_handle", "trans_type"}
+        for change in row["changes"]
+    )
+    (row,) = site(path, name="owner").json
+    assert "partial" not in row and row["own"]
+    assert [change["obj_handle"] for change in row["changes"]] == handles
+
+
 @pytest.mark.parametrize("people,units", [(3300, 321), (6000, 339), (31000, 539)])
 def test_first_visit(site, monkeypatch, people, units):
     from flask import request
@@ -1314,11 +1398,11 @@ def test_first_visit(site, monkeypatch, people, units):
     assert chart == units
 
 
-def test_history_paging(site, monkeypatch):
-    from gramps_webapi.api.resources import history
+def test_history_and_news_skip_the_generic_list_cap(site, monkeypatch):
+    from gramps_webapi.api import member_limits
 
     calls = []
-    monkeypatch.setattr(history, "limit_page", calls.append)
+    monkeypatch.setattr(member_limits, "list_cap", lambda: calls.append(True))
     assert site("/transactions/history/", "editor").status_code == 200
     assert (
         site(
@@ -1326,9 +1410,8 @@ def test_history_paging(site, monkeypatch):
         ).status_code
         == 200
     )
+    assert site("/news/?pagesize=1000").status_code == 200
     assert not calls
-    assert site("/news/").status_code == 200
-    assert len(calls) == 1
 
 
 def test_filtered_sort(site, monkeypatch):

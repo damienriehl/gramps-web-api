@@ -107,4 +107,30 @@ def test_news_name_records_and_say_nothing_else(site, changed):
     assert site("/news/?pagesize=1", ROLE_OWNER).json[0]["own"] is True
     assert update["user"].keys() == {"name", "full_name"}
     assert "description" not in json.dumps(answer.json)
-    assert site("/news/?pagesize=1000", ROLE_MEMBER).status_code == 422
+    assert site("/news/?pagesize=1000", ROLE_MEMBER).status_code == 200
+    assert site("/news/?pagesize=1001", ROLE_MEMBER).status_code == 422
+
+
+def test_news_etag_changes_after_edit(site, changed):
+    handle, _, _ = changed
+    path = "/news/?pagesize=1000"
+    before = site(path, ROLE_MEMBER)
+    assert before.status_code == 200
+    conditional = {"HTTP_IF_NONE_MATCH": before.headers["ETag"]}
+    unchanged = site(path, ROLE_MEMBER, environ_overrides=conditional)
+    assert unchanged.status_code == 304
+    assert unchanged.headers["X-Total-Count"] == before.headers["X-Total-Count"]
+
+    person = site(f"/people/{handle}", ROLE_OWNER).json
+    saved = site(
+        f"/people/{handle}",
+        ROLE_OWNER,
+        "PUT",
+        json={**person, "_class": "Person", "private": True},
+    )
+    assert saved.status_code == 200
+    after = site(path, ROLE_MEMBER, environ_overrides=conditional)
+    assert after.status_code == 200
+    assert after.headers["ETag"] != before.headers["ETag"]
+    assert int(after.headers["X-Total-Count"]) == len(before.json) + 1
+    assert site(path, ROLE_GUEST).status_code == 403

@@ -351,10 +351,8 @@ def _kind() -> str:
 
 
 def list_cap() -> int | None:
-    """Cap full lists, overviews and news even when the request omits a page."""
-    if g.get("member_reader") and (
-        request.endpoint == "api.news" or _kind() not in ("light", "chart", "home")
-    ):
+    """Cap full lists and overviews even when the request omits a page."""
+    if g.get("member_reader") and _kind() not in ("light", "chart", "home"):
         return current_app.config["MEMBER_LIST_CAP"]
     return None
 
@@ -661,7 +659,10 @@ def _price(response: Response) -> tuple[str, int]:
             return counter, sum(len(item["steps"]) for item in data)
         if request.endpoint == "api.news":
             changes = sum(max(1, len(item["changes"])) for item in data)
-            return counter, max(1, list_units(changes, LIGHT_ROWS_PER_UNIT))
+            # One large page costs at least as many units as it has hundreds of rows.
+            return counter, max(
+                1, list_units(changes, LIGHT_ROWS_PER_UNIT), list_units(len(data), 100)
+            )
         if request.endpoint == "api.transactions_history":
             return counter, sum(max(1, len(item.get("changes", []))) for item in data)
         return counter, len(data)

@@ -21,7 +21,6 @@
 
 import hashlib
 import json
-from itertools import islice
 from typing import Dict
 
 from flask import Response
@@ -56,29 +55,19 @@ from ..util import (
     get_tree_from_jwt_or_fail,
 )
 from ..blueprint import api_blueprint
-from ..member_limits import limit_page, news_change_cap
+from ..member_limits import news_change_cap
 from . import ProtectedResource
-from .schemas import HistoryUserSchema, ObjectChangeSchema, UndoTransactionSchema
+from .schemas import (
+    HistoryUserSchema,
+    NewsTransactionSchema,
+    ObjectChangeSchema,
+    UndoTransactionSchema,
+)
 from .util import etag_unchanged, reverse_transaction
 
 # The history keeps values that somebody removed on purpose, such as an address or a
 # phone number. Only the people who look after the tree may read it.
 HISTORY_PERMISSIONS = [PERM_VIEW_PRIVATE, PERM_EDIT_OBJ]
-
-# The records that the news name. A change to anything else is not news.
-NEWS_CLASSES = frozenset(
-    {
-        "Person",
-        "Family",
-        "Event",
-        "Media",
-        "Place",
-        "Note",
-        "Source",
-        "Citation",
-        "Repository",
-    }
-)
 
 trans_code = {"delete": TXNDEL, "add": TXNADD, "update": TXNUPD}
 OBJECT_CLASSES = sorted(set(KEY_TO_CLASS_MAP.values()))
@@ -203,20 +192,28 @@ class TransactionsHistoryResource(ProtectedResource):
 class NewsQueryArgs(Schema):
     """Query arguments for GET /news/."""
 
-    page = fields.Integer(load_default=1, validate=validate.Range(min=1))
-    pagesize = fields.Integer(load_default=20, validate=validate.Range(min=1, max=100))
+    page = fields.Integer(
+        load_default=1,
+        validate=validate.Range(min=1),
+        metadata={"description": "Page of transactions, newest first."},
+    )
+    pagesize = fields.Integer(
+        load_default=20,
+        validate=validate.Range(min=1, max=1000),
+        metadata={"description": "Number of transactions per page, up to 1,000."},
+    )
 
 
 class NewsResource(ProtectedResource):
     """Who changed which kind of record, and nothing of what the records say."""
 
+    @api_blueprint.response(200, NewsTransactionSchema(many=True))
     @api_blueprint.arguments(NewsQueryArgs, location="query")
     def get(self, args: Dict) -> Response:
-        """Return up to 100 transactions without messages or record contents.
+        """Return up to 1,000 transactions without messages or record contents.
 
         Metered readers receive up to 5,000 changes per page.
         """
-        limit_page(args)
         require_permissions([PERM_VIEW_PRIVATE])
         db_handle = get_db_handle()
         restricted = isinstance(db_handle, RestrictedDb)
@@ -226,55 +223,33 @@ class NewsResource(ProtectedResource):
             else db_handle.undodb.get_transactions_state()
         )
         own_id = get_jwt_identity()
-        remaining = news_change_cap()
+        change_cap = news_change_cap()
         etag = transactions_etag(
-            {**args, "news": own_id, "change_cap": remaining}, max_id, count
+            {**args, "news": own_id, "change_cap": change_cap}, max_id, count
         )
         if etag_unchanged(etag):
             return transactions_response(None, count=count, etag=etag)
-        if restricted:
-            transactions, count = db_handle.news(
-                page=args["page"], pagesize=args["pagesize"], known_count=count
-            )
-        else:
-            transactions, count = db_handle.undodb.get_transactions(
-                page=args["page"],
-                pagesize=args["pagesize"],
-                old_data=False,
-                new_data=False,
-                ascending=False,
-                known_count=count,
-            )
-        user_dict = get_user_dict(transaction_user_ids(transactions))
-        news = []
-        for index, transaction in enumerate(transactions, start=1):
-            # Even a transaction with no visible changes costs one row.
-            later = len(transactions) - index
-            limit = None if remaining is None else max(0, remaining - later)
-            item = news_transaction(transaction, user_dict, own_id, limit)
-            news.append(item)
-            if remaining is not None:
-                remaining -= max(1, len(item["changes"]))
+        read_news = (
+            db_handle.news if restricted else db_handle.undodb.get_news_transactions
+        )
+        transactions = read_news(
+            **args, max_id=max_id, count=count, change_cap=change_cap
+        )
+        user_dict = get_user_dict({row["user_id"] for row in transactions})
+        news = [news_transaction(row, user_dict, own_id) for row in transactions]
         return transactions_response(json.dumps(news), count=count, etag=etag)
 
 
-def news_transaction(
-    transaction: Dict, user_dict: Dict, own_id: str, limit: int | None = None
-) -> Dict:
+def news_transaction(transaction: Dict, user_dict: Dict, own_id: str) -> Dict:
     """Name the author and the changed records. Leave out every other value."""
-    user_id = transaction["connection"]["user_id"]
+    user_id = transaction["user_id"]
     user = user_dict.get(user_id) or {}
     name = user.get("name") or ""
-    changes = (
-        {key: change[key] for key in ("obj_class", "obj_handle", "trans_type")}
-        for change in transaction["changes"]
-        if change["obj_class"] in NEWS_CLASSES
-    )
-    item = {
+    return {
         "timestamp": transaction["timestamp"],
-        "undo": bool(transaction.get("undo")),
+        "undo": transaction["undo"],
         # The service that applies a relative's suggestion marks its transactions so.
-        "applied": (transaction.get("description") or "").startswith("ft-"),
+        "applied": transaction["applied"],
         "own": user_id is not None and str(user_id) == str(own_id),
         # Somebody may sign in with an address, and that is not for other readers.
         "user": user
@@ -283,11 +258,9 @@ def news_transaction(
             "full_name": user.get("full_name"),
         }
         or None,
-        "changes": list(islice(changes, limit)),
+        "changes": transaction["changes"],
+        **({"partial": True} if transaction.get("partial") else {}),
     }
-    if next(changes, None) is not None:
-        item["partial"] = True
-    return item
 
 
 class ObjectHistoryQueryArgs(Schema):
