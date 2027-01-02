@@ -113,6 +113,15 @@ def _dump(value: Any) -> str | None:
 def error_payload(exc: BaseException) -> Any:
     """Return the API error shape of an exception, or its message."""
     if isinstance(exc, HTTPException):
+        payload = (
+            exc.response.get_json(silent=True) if exc.response is not None else None
+        )
+        if (
+            isinstance(payload, dict)
+            and isinstance(payload.get("error"), dict)
+            and "conflicts" in payload["error"]
+        ):
+            return payload
         return {"error": {"code": exc.code, "message": exc.description}}
     # TaskError carries the payload as its only argument
     if len(exc.args) == 1 and isinstance(exc.args[0], dict) and "error" in exc.args[0]:

@@ -85,6 +85,8 @@ from .sort import (
 from .util import (
     abort_with_message,
     add_object,
+    add_transaction_record_versions,
+    check_record_version,
     filter_missing_files,
     fix_object_dict,
     get_backlinks,
@@ -121,26 +123,6 @@ _SHORT_LIST_ARGS = {"keys", "jwt", "handles", "sort", "page", "pagesize"}
 _OBJECT_OUTPUT_FIELDS = ("backlinks", "extended", "profile", "soundex")
 
 
-def _add_record_versions(value):
-    """Attach versions to records, including records inside an extended section."""
-    if isinstance(value, TableObject):
-        if not hasattr(value, "_record_version"):
-            record = value
-            if any(key in vars(value) for key in _OBJECT_OUTPUT_FIELDS):
-                record = copy(value)
-                for key in _OBJECT_OUTPUT_FIELDS:
-                    vars(record).pop(key, None)
-            # The encoder drops the leading underscore on output. Gramps
-            # excludes private attributes from the object's stored state.
-            value._record_version = hash_object(record)
-    elif isinstance(value, list):
-        for item in value:
-            _add_record_versions(item)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _add_record_versions(item)
-
-
 class GrampsObjectResourceHelper(GrampsJSONEncoder):
     """Gramps object helper class."""
 
@@ -155,10 +137,36 @@ class GrampsObjectResourceHelper(GrampsJSONEncoder):
             if isinstance(db, RestrictedDb):
                 db.record_version_hash = hash_object
 
+    def _add_record_versions(self, value):
+        """Attach versions to records, including records in extended sections."""
+        if isinstance(value, TableObject):
+            if hasattr(value, "_record_version"):
+                return
+            db = self.db_handle
+            version = (
+                db.stored_record_version(value) if isinstance(db, RestrictedDb) else None
+            )
+            if version is None:
+                record = value
+                if any(key in vars(value) for key in _OBJECT_OUTPUT_FIELDS):
+                    record = copy(value)
+                    for key in _OBJECT_OUTPUT_FIELDS:
+                        vars(record).pop(key, None)
+                version = hash_object(record)
+            # The encoder drops the leading underscore on output. Gramps
+            # excludes private attributes from the object's stored state.
+            value._record_version = version
+        elif isinstance(value, list):
+            for item in value:
+                self._add_record_versions(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                self._add_record_versions(item)
+
     def full_object(self, obj: T, args: dict, locale: GrampsLocale = glocale) -> T:
         """Get the full object with extended attributes and backlinks."""
         if self.include_record_versions:
-            _add_record_versions(obj)
+            self._add_record_versions(obj)
         if args.get("backlinks"):
             obj.backlinks = get_backlinks(self.db_handle, obj.handle)
         if args.get("soundex"):
@@ -169,7 +177,7 @@ class GrampsObjectResourceHelper(GrampsJSONEncoder):
             obj.soundex = get_soundex(self.db_handle, obj, self.gramps_class_name)
         obj = self.object_extend(obj, args, locale=locale)
         if self.include_record_versions and hasattr(obj, "extended"):
-            _add_record_versions(obj.extended)
+            self._add_record_versions(obj.extended)
         if args.get("profile") and (
             "all" in args["profile"] or "references" in args["profile"]
         ):
@@ -469,6 +477,7 @@ class GrampsObjectResource(GrampsObjectResourceHelper, Resource):
 
         A stale record_version returns 409 with reason record_changed and
         current_change in the error body. If-Match still uses the plain GET ETag.
+        A successful versioned save includes record_version in each new snapshot.
         """
         require_permissions([PERM_EDIT_OBJ])
         payload = request.json
@@ -484,12 +493,8 @@ class GrampsObjectResource(GrampsObjectResourceHelper, Resource):
             stored = get_object_or_none(db_handle, self.gramps_class_name, handle)
             if stored is None:
                 abort(404)
-            if has_version and version != hash_object(stored):
-                abort_with_message(
-                    409,
-                    "The record changed since it was read.",
-                    extra={"reason": "record_changed", "current_change": stored.change},
-                )
+            if has_version:
+                check_record_version(stored, version)
             if etags:
                 visible = stored
                 if isinstance(read_db, RestrictedDb):
@@ -525,6 +530,8 @@ class GrampsObjectResource(GrampsObjectResourceHelper, Resource):
             tree=tree,
             user_id=user_id,
         )
+        if has_version:
+            add_transaction_record_versions(trans_dict)
         return self.response(200, trans_dict, total_items=len(trans_dict))
 
 
@@ -1001,8 +1008,6 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
         if self.gramps_class_name == "Media" and args.get("filemissing"):
             objects = filter_missing_files(objects)
 
-        if self.include_record_versions:
-            _add_record_versions(objects)
         if args["dates"]:
             objects = self.match_dates(objects, args["dates"])
 
@@ -1121,8 +1126,6 @@ class OwnFamilyObjectsProtectedResource(GrampsObjectsProtectedResource):
             handles = [handle for handle in handles if handle in matching]
         # The scope also prunes relationships inside the selected records.
         # Stored projections would preserve those out-of-scope links.
-        if self.include_record_versions:
-            _add_record_versions([records[handle] for handle in handles])
         objects = [scope.map_record(records[handle]) for handle in handles]
         if args["dates"]:
             objects = self.match_dates(objects, args["dates"])
@@ -1134,6 +1137,11 @@ class OwnFamilyObjectsProtectedResource(GrampsObjectsProtectedResource):
         if args["page"]:
             offset = (args["page"] - 1) * args["pagesize"]
             objects = objects[offset : offset + args["pagesize"]]
+        if self.include_record_versions:
+            for obj in objects:
+                stored = records[obj.handle]
+                self._add_record_versions(stored)
+                obj._record_version = stored._record_version
         return self.response(
             200,
             [self.full_object(obj, args, locale=locale) for obj in objects],

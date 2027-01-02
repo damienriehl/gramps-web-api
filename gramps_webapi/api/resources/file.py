@@ -48,7 +48,13 @@ from ..util import (
     get_tree_from_jwt_or_fail,
 )
 from . import ProtectedResource
-from .util import transaction_to_json, update_object
+from .db_backend import lock_record_for_update
+from .util import (
+    add_transaction_record_versions,
+    check_record_version,
+    transaction_to_json,
+    update_object,
+)
 
 
 class MediaFileGetQueryArgs(Schema):
@@ -75,6 +81,11 @@ class MediaFilePutQueryArgs(Schema):
         load_default=False,
         metadata={
             "description": "If true, upload a missing file for an existing media object without modifying the object record."
+        },
+    )
+    record_version = fields.String(
+        metadata={
+            "description": "Refuse the upload if the media record no longer has this version."
         },
     )
 
@@ -112,67 +123,80 @@ class MediaFileResource(ProtectedResource):
             obj: Media = db_handle.get_media_from_handle(handle)
         except HandleError:
             abort(HTTPStatus.NOT_FOUND)
-        checksum_old = obj.checksum
-        for etag in request.if_match:
-            if etag != checksum_old:
-                abort_with_message(412, "ETag mismatch. Resource has been modified.")
+        if obj is None:
+            abort(HTTPStatus.NOT_FOUND)
+        etags = tuple(request.if_match)
+        version = args.get("record_version")
+        if version is None and any(etag != obj.checksum for etag in etags):
+            abort_with_message(412, "ETag mismatch. Resource has been modified.")
         mime = request.mimetype
         if not mime:
             abort_with_message(HTTPStatus.NOT_ACCEPTABLE, "Media type not recognized")
         checksum, size, f = process_file(request.stream)
         tree = get_tree_from_jwt_or_fail()
-        media_handler = get_media_handler(db_handle, tree)
-        file_handler = media_handler.get_file_handler(handle, db_handle=db_handle)
-        if checksum == obj.checksum:
-            if not args.get("uploadmissing") or file_handler.file_exists():
-                # don't allow PUTting if the file didn't change
+        db_handle = get_db_handle(readonly=False)
+        trans_dict = None
+        # The upload body arrived before the lock. Use the current record for
+        # both the preconditions and the file fields.
+        with f, DbTxn("Edit Media Object", db_handle) as trans:
+            lock_record_for_update(db_handle, "media", handle)
+            try:
+                obj = db_handle.get_media_from_handle(handle)
+            except HandleError:
+                abort(HTTPStatus.NOT_FOUND)
+            if version is not None:
+                check_record_version(obj, version)
+            if any(etag != obj.checksum for etag in etags):
+                abort_with_message(412, "ETag mismatch. Resource has been modified.")
+
+            media_handler = get_media_handler(db_handle, tree)
+            file_handler = media_handler.get_file_handler(handle, db_handle=db_handle)
+            if checksum == obj.checksum and (
+                not args["uploadmissing"] or file_handler.file_exists()
+            ):
                 abort_with_message(
                     HTTPStatus.CONFLICT,
                     "Uploaded file has the same checksum as the existing media object",
                 )
-            # we're uploading a missing file!
-            # new size will add to the quota
-            check_quota_media(to_add=size, tree=tree)
-            # use existing path
-            path = obj.get_path()
-            try:
-                media_handler.upload_file(f, checksum, mime, path=path)
-            except ValueError:
-                abort_with_message(HTTPStatus.FORBIDDEN, "File access not allowed")
-            add_tree_usage_media(tree, size)
-            run_task(update_media_usage_task, tree=tree, user_id=get_jwt_identity())
-            return Response(status=200)
-        if args.get("uploadmissing"):
-            abort_with_message(
-                HTTPStatus.CONFLICT, "Uploaded file has the wrong checksum"
-            )
-        # we're updating an existing file
-        if not get_extension(mime):
-            abort_with_message(
-                HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Media type not supported"
-            )
-        try:
-            size_old = file_handler.get_file_size()
-        except FileNotFoundError:
-            size_old = 0
-        size_delta = size - size_old
-        if size_delta > 0:
-            check_quota_media(to_add=size_delta, tree=tree)
-        media_handler.upload_file(f, checksum, mime)
-        obj.set_checksum(checksum)
-        path = media_handler.get_default_filename(checksum, mime)
-        obj.set_path(path)
-        obj.set_mime_type(mime)
-        db_handle_writable = get_db_handle(readonly=False)
-        with DbTxn("Edit Media Object", db_handle_writable) as trans:
-            try:
-                update_object(db_handle_writable, obj, trans)
-            except (AttributeError, ValueError) as exc:
-                abort_with_message(400, "Error while updating object")
-            trans_dict = transaction_to_json(trans)
+            if args["uploadmissing"]:
+                if checksum != obj.checksum:
+                    abort_with_message(
+                        HTTPStatus.CONFLICT, "Uploaded file has the wrong checksum"
+                    )
+                size_delta = size
+                check_quota_media(to_add=size_delta, tree=tree)
+                try:
+                    media_handler.upload_file(f, checksum, mime, path=obj.get_path())
+                except ValueError:
+                    abort_with_message(HTTPStatus.FORBIDDEN, "File access not allowed")
+            else:
+                if not get_extension(mime):
+                    abort_with_message(
+                        HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Media type not supported"
+                    )
+                try:
+                    size_old = file_handler.get_file_size()
+                except FileNotFoundError:
+                    size_old = 0
+                size_delta = size - size_old
+                if size_delta > 0:
+                    check_quota_media(to_add=size_delta, tree=tree)
+                media_handler.upload_file(f, checksum, mime)
+                obj.set_checksum(checksum)
+                obj.set_path(media_handler.get_default_filename(checksum, mime))
+                obj.set_mime_type(mime)
+                try:
+                    update_object(db_handle, obj, trans)
+                except (AttributeError, ValueError):
+                    abort_with_message(400, "Error while updating object")
+                trans_dict = transaction_to_json(trans)
         if size_delta > 0:
             add_tree_usage_media(tree, size_delta)
         run_task(update_media_usage_task, tree=tree, user_id=get_jwt_identity())
+        if trans_dict is None:
+            return Response(status=200)
+        if version is not None:
+            add_transaction_record_versions(trans_dict)
         return Response(
             response=json.dumps(trans_dict), status=200, mimetype="application/json"
         )

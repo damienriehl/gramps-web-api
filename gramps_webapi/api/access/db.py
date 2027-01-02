@@ -165,6 +165,7 @@ class RestrictedDb(DbReadBase):
         self.__db = db
         self.__policy = policy
         self.record_version_hash: Callable[[PrimaryObject], str] | None = None
+        self.__version_sources: dict[int, tuple[PrimaryObject, RawData]] = {}
         self.__not_living = not_living
         # shortens living people's birth dates, None if the policy shows them
         self.__birth_dates = (
@@ -570,16 +571,21 @@ class RestrictedDb(DbReadBase):
         return DataDict(clean)
 
     def __visible_object(self, class_name: str, data: RawData) -> PrimaryObject:
-        """Use the same stored snapshot for the version and the visible fields."""
-        version = (
-            self.record_version_hash(data_to_object(data))
-            if self.record_version_hash is not None
-            else None
-        )
-        obj = data_to_object(self.__sanitize(class_name, data))
-        if version is not None:
-            obj._record_version = version
+        """Keep the stored snapshot only when visible fields differ."""
+        visible = self.__sanitize(class_name, data)
+        obj = data_to_object(visible)
+        if self.record_version_hash is not None and visible != data:
+            # Key by object identity since the same handle can be read again
+            # after a concurrent edit. Keep the original object alive as well.
+            self.__version_sources[id(obj)] = (obj, data)
         return obj
+
+    def stored_record_version(self, obj: PrimaryObject) -> str | None:
+        """Hash a changed projection's stored snapshot without reading it again."""
+        snapshot = self.__version_sources.get(id(obj))
+        if snapshot is not None and self.record_version_hash is not None:
+            return self.record_version_hash(data_to_object(snapshot[1]))
+        return None
 
     def __child_ref_visible(self, family_handle: str, person_handle: str) -> bool:
         """Whether the family's reference to the child isn't private."""

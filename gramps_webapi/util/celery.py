@@ -6,7 +6,7 @@ from celery import Task
 from celery import current_app as current_celery_app
 from werkzeug.exceptions import HTTPException
 
-from .task_state import run_tracked
+from .task_state import error_payload, run_tracked
 
 
 class TaskError(Exception):
@@ -78,7 +78,7 @@ def create_celery(app):
                     # shape. It must be raised, not stored via update_state:
                     # Celery can only decode serialised exceptions in exception
                     # states, and chokes on a plain dict when reading it back.
-                    payload = {"error": {"code": exc.code, "message": exc.description}}
+                    payload = error_payload(exc)
                     if (exc.code or 500) < 500:
                         raise TaskRejection(payload) from exc
                     raise TaskError(payload) from exc

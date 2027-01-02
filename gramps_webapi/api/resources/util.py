@@ -62,7 +62,12 @@ from gramps.gen.lib import (
 )
 
 # from gramps.gen.lib.serialize import to_json
-from gramps.gen.lib.json_utils import object_to_dict, object_to_string, remove_object
+from gramps.gen.lib.json_utils import (
+    data_to_object,
+    object_to_dict,
+    object_to_string,
+    remove_object,
+)
 from gramps.gen.lib.primaryobj import BasicPrimaryObject as GrampsObject
 from gramps.gen.plug import BasePluginManager
 from gramps.gen.relationship import get_relationship_calculator
@@ -2041,6 +2046,23 @@ def hash_object(obj: GrampsObject) -> str:
     """Generate a SHA256 hash for a Gramps object's data."""
     data = object_to_string(obj).encode()
     return sha256(data).hexdigest()
+
+
+def check_record_version(obj: GrampsObject, version: str | None) -> None:
+    """Refuse to replace a stored record that has changed."""
+    if version != hash_object(obj):
+        abort_with_message(
+            409,
+            "The record changed since it was read.",
+            extra={"reason": "record_changed", "current_change": obj.change},
+        )
+
+
+def add_transaction_record_versions(transaction: TransactionJson) -> None:
+    """Add response-only versions of the new record snapshots."""
+    for item in transaction:
+        if (new := item["new"]) is not None:
+            new["record_version"] = hash_object(data_to_object(new))
 
 
 def filter_missing_files(objects: list[Media]) -> list[Media]:
