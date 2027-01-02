@@ -24,7 +24,7 @@ from gramps_webapi.api.util import (
 )
 from gramps_webapi.auth import get_all_user_details
 from gramps_webapi.api.birth_date_access import request_cache_part, shortening_is_on
-from gramps_webapi.auth.const import PERM_VIEW_PRIVATE
+from gramps_webapi.auth.const import PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
 from gramps_webapi.const import MIME_PDF
 from gramps_webapi.single_tree import get_single_tree_id
 from gramps_webapi.tree_changes import tree_cache_revision, tree_last_change
@@ -103,6 +103,8 @@ def make_cache_key_request(*args, **kwargs):
     # this will be "1" if the user can view private records. The other key names
     # the access rules, so that answers made under older rules are never used
     permission_hash = "1" if has_permissions({PERM_VIEW_PRIVATE}) else "guest-2"
+    if "versions" in request.args:
+        permission_hash += f":versions:{int(has_permissions({PERM_EDIT_OBJ}))}"
 
     tree_id = get_tree_from_jwt_or_fail()
     if shortening_is_on():

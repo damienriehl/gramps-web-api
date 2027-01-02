@@ -59,7 +59,7 @@ from ..blueprint import api_blueprint
 from ..member_limits import limit_page, news_change_cap
 from . import ProtectedResource
 from .schemas import HistoryUserSchema, ObjectChangeSchema, UndoTransactionSchema
-from .util import etag_unchanged, reverse_transaction
+from .util import etag_unchanged, get_object_or_none, reverse_transaction
 
 # The history keeps values that somebody removed on purpose, such as an address or a
 # phone number. Only the people who look after the tree may read it.
@@ -476,7 +476,10 @@ class UndoQueryArgs(Schema):
     force = fields.Boolean(
         load_default=False,
         metadata={
-            "description": "If true, force the undo even if there are conflicts."
+            "description": (
+                "If true, skip the object state and reference conflict checks. "
+                "Deleting a record in a forced undo can leave dangling references."
+            )
         },
     )
     message = fields.String(
@@ -491,7 +494,7 @@ class TransactionUndoResource(ProtectedResource):
     """Resource for undoing transactions."""
 
     def get(self, transaction_id: int) -> ResponseReturnValue:
-        """Check if a transaction can be undone without conflicts."""
+        """Check for conflicts such as external references to deleted records."""
         require_permissions(HISTORY_PERMISSIONS)
 
         # Get the transaction to check
@@ -508,12 +511,14 @@ class TransactionUndoResource(ProtectedResource):
         # Check each change in the transaction for conflicts
         conflicts: list[dict] = []
         can_undo_without_force = True
+        changes = [
+            change
+            for change in transaction["changes"]
+            if str(change["obj_class"]) != str(REFERENCE_KEY)
+        ]
+        changed = {(change["obj_class"], change["obj_handle"]) for change in changes}
 
-        for change in transaction["changes"]:
-            # Skip reference entries as they are handled automatically by the database
-            if str(change["obj_class"]) == str(REFERENCE_KEY):
-                continue
-
+        for change in changes:
             class_name = change["obj_class"]
             handle = change["obj_handle"]
 
@@ -559,6 +564,34 @@ class TransactionUndoResource(ProtectedResource):
                             }
                         )
                         can_undo_without_force = False
+                    if change["trans_type"] == TXNADD:
+                        for ref_class, ref_handle in sorted(
+                            db_handle.find_backlink_handles(handle)
+                        ):
+                            if (ref_class, ref_handle) in changed:
+                                continue
+                            referrer = get_object_or_none(
+                                db_handle, ref_class, ref_handle
+                            )
+                            if (
+                                referrer is None
+                                or (class_name, handle)
+                                not in referrer.get_referenced_handles_recursively()
+                            ):
+                                continue
+                            conflicts.append(
+                                {
+                                    "change_index": len(conflicts),
+                                    "object_class": class_name,
+                                    "handle": handle,
+                                    "conflict_type": "external_reference",
+                                    "description": (
+                                        f"{ref_class} {ref_handle} still refers "
+                                        "to this object"
+                                    ),
+                                }
+                            )
+                            can_undo_without_force = False
                 except Exception as e:
                     if "No handle function found" in str(e):
                         # Skip objects we can't check (like references)
@@ -577,13 +610,7 @@ class TransactionUndoResource(ProtectedResource):
         result = {
             "transaction_id": transaction_id,
             "can_undo_without_force": can_undo_without_force,
-            "total_changes": len(
-                [
-                    c
-                    for c in transaction["changes"]
-                    if str(c["obj_class"]) != str(REFERENCE_KEY)
-                ]
-            ),
+            "total_changes": len(changes),
             "conflicts_count": len(conflicts),
             "conflicts": conflicts,
         }
@@ -637,6 +664,7 @@ class TransactionUndoResource(ProtectedResource):
             user_id=user_id,
             payload=reversed_payload,
             force=args["force"],
+            guard_references=not args["force"],
             message=message,
             token_version=get_jwt()[CLAIM_TOKEN_VERSION],
         )

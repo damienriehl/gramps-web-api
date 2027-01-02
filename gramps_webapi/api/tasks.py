@@ -1290,6 +1290,7 @@ def process_transactions(
     token_version: int | None = None,
     less_exact: bool = False,
     ask_less_exact: bool = False,
+    guard_references: bool = False,
 ):
     """Process a set of database transactions, updating search indices as needed."""
     _require_job_authorization(
@@ -1302,6 +1303,7 @@ def process_transactions(
             payload=payload,
             force=force,
             message=message,
+            guard_references=guard_references,
             less_exact=less_exact,
             ask_less_exact=ask_less_exact,
         )

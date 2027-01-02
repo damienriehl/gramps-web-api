@@ -118,6 +118,18 @@ def _where(db: Any, condition: str) -> tuple[str, list[Union[str, int]]]:
     return sql, params
 
 
+def lock_record_for_update(db: Any, table: str, handle: str) -> None:
+    """Keep a stored-record check and its write in the same writer lock."""
+    if is_sqlite(db):
+        # A deferred transaction does not take the writer lock until a write.
+        db.dbapi.execute("DELETE FROM reference WHERE 1 = 0")
+    elif has_secondary_columns(db):
+        where, params = _where(db, "handle = ?")
+        db.dbapi.execute(
+            f"SELECT handle FROM {table}{where} FOR UPDATE", [handle, *params]
+        )
+
+
 def sql_sorted_handles(
     db: Any,
     table: str,

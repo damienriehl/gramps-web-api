@@ -205,3 +205,19 @@ class TestOpenapiOperationIds(unittest.TestCase):
                     ],
                     expected_ref,
                 )
+
+    def test_record_versions_are_documented(self):
+        for name, (segment, _, _) in OBJECT_ROUTES.items():
+            with self.subTest(object_class=name):
+                for path in (f"/api/{segment}/", f"/api/{segment}/{{handle}}"):
+                    params = self._operation(path, "get")["parameters"]
+                    version = next(
+                        param for param in params if param["name"] == "versions"
+                    )
+                    self.assertEqual(version["schema"]["type"], "boolean")
+                component = self.spec["components"]["schemas"][name]
+                self.assertEqual(
+                    component["properties"]["record_version"]["type"], "string"
+                )
+                put = self._operation(f"/api/{segment}/{{handle}}", "put")
+                self.assertIn("record_version", put["requestBody"]["description"])

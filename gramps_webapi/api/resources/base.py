@@ -19,6 +19,7 @@
 
 """Base for Gramps object API resources."""
 
+from copy import copy
 from operator import itemgetter
 from typing import TypeVar
 
@@ -27,19 +28,21 @@ from flask_jwt_extended import get_jwt_identity
 from gramps.gen.const import GRAMPS_LOCALE as glocale
 from gramps.gen.db import DbTxn
 from gramps.gen.db.base import DbReadBase
-from gramps.gen.db.dbconst import CLASS_TO_KEY_MAP
+from gramps.gen.db.dbconst import CLASS_TO_KEY_MAP, KEY_TO_NAME_MAP
 from gramps.gen.errors import HandleError
 from gramps.gen.lib.json_utils import data_to_object
 from gramps.gen.lib.primaryobj import BasicPrimaryObject as GrampsObject
+from gramps.gen.lib.tableobj import TableObject
 from gramps.gen.utils.grampslocale import GrampsLocale
 from marshmallow import Schema
 from webargs import fields, validate
 
 from gramps_webapi.types import ResponseReturnValue
 
-from ...auth.const import PERM_ADD_OBJ, PERM_DEL_OBJ, PERM_EDIT_OBJ
+from ...auth.const import PERM_ADD_OBJ, PERM_DEL_OBJ, PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
 from ...const import GRAMPS_OBJECT_PLURAL
-from ..auth import require_permissions
+from ..access import RestrictedDb
+from ..auth import has_permissions, require_permissions
 from ..birth_date_wall import refuse_borrowed_births, refuse_less_exact
 from ..blueprint import api_blueprint
 from ..cache import request_cache_decorator
@@ -65,6 +68,7 @@ from ..util import (
     update_usage_people,
 )
 from . import ProtectedResource, Resource
+from .db_backend import lock_record_for_update
 from .delete import delete_object, remove_deleted_from_search_indices
 from .emit import GrampsJSONEncoder, matches_stored_record, stored_date_sort_value
 from .filters import apply_filter
@@ -85,6 +89,7 @@ from .util import (
     fix_object_dict,
     get_backlinks,
     get_extended_attributes,
+    get_object_or_none,
     get_reference_profile_for_object,
     get_soundex,
     hash_object,
@@ -113,15 +118,47 @@ _SHORT_FIELDS["api.people"].add(
     )
 )
 _SHORT_LIST_ARGS = {"keys", "jwt", "handles", "sort", "page", "pagesize"}
+_OBJECT_OUTPUT_FIELDS = ("backlinks", "extended", "profile", "soundex")
+
+
+def _add_record_versions(value):
+    """Attach versions to records, including records inside an extended section."""
+    if isinstance(value, TableObject):
+        if not hasattr(value, "_record_version"):
+            record = value
+            if any(key in vars(value) for key in _OBJECT_OUTPUT_FIELDS):
+                record = copy(value)
+                for key in _OBJECT_OUTPUT_FIELDS:
+                    vars(record).pop(key, None)
+            # The encoder drops the leading underscore on output. Gramps
+            # excludes private attributes from the object's stored state.
+            value._record_version = hash_object(record)
+    elif isinstance(value, list):
+        for item in value:
+            _add_record_versions(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _add_record_versions(item)
 
 
 class GrampsObjectResourceHelper(GrampsJSONEncoder):
     """Gramps object helper class."""
 
     gramps_class_name: str
+    include_record_versions = False
+
+    def enable_record_versions(self, args: dict) -> None:
+        """Opt in to stored hashes only for users who may edit records."""
+        if args.get("versions") and has_permissions({PERM_EDIT_OBJ, PERM_VIEW_PRIVATE}):
+            self.include_record_versions = True
+            db = self.db_handle
+            if isinstance(db, RestrictedDb):
+                db.record_version_hash = hash_object
 
     def full_object(self, obj: T, args: dict, locale: GrampsLocale = glocale) -> T:
         """Get the full object with extended attributes and backlinks."""
+        if self.include_record_versions:
+            _add_record_versions(obj)
         if args.get("backlinks"):
             obj.backlinks = get_backlinks(self.db_handle, obj.handle)
         if args.get("soundex"):
@@ -131,6 +168,8 @@ class GrampsObjectResourceHelper(GrampsJSONEncoder):
                 )
             obj.soundex = get_soundex(self.db_handle, obj, self.gramps_class_name)
         obj = self.object_extend(obj, args, locale=locale)
+        if self.include_record_versions and hasattr(obj, "extended"):
+            _add_record_versions(obj.extended)
         if args.get("profile") and (
             "all" in args["profile"] or "references" in args["profile"]
         ):
@@ -211,7 +250,21 @@ class GrampsObjectResourceHelper(GrampsJSONEncoder):
         return query_method(handle)
 
 
-class GrampsObjectQueryArgs(DateFormatQueryArgs):
+class VersionedObjectQueryArgs(DateFormatQueryArgs):
+    """Shared arguments for reading stored Gramps objects."""
+
+    versions = fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "If true, include a stored record_version for editors, "
+                "including full records in extended."
+            )
+        },
+    )
+
+
+class GrampsObjectQueryArgs(VersionedObjectQueryArgs):
     """Query arguments for GET /object/<handle>."""
 
     backlinks = fields.Boolean(
@@ -335,9 +388,8 @@ def object_request_body(gramps_class_name: str) -> dict:
 
     The payload is the object itself, so it is documented by referencing
     the object's already-registered component schema rather than an
-    opaque `type: object`. The schema is shared with the response, so it
-    also lists the read-only fields (`backlinks`, `extended`, `profile`)
-    that the server adds on output and ignores on input.
+    opaque `type: object`. The schema is shared with the response and
+    includes response decorations and the optional PUT version precondition.
     """
     return {
         "required": True,
@@ -350,7 +402,9 @@ def object_request_body(gramps_class_name: str) -> dict:
         },
         "description": (
             f"The {gramps_class_name} object to store. The `_class` field is "
-            f"optional; if present it must be `{gramps_class_name}`."
+            f"optional; if present it must be `{gramps_class_name}`. "
+            "PUT accepts the optional `record_version` returned by GET with "
+            "`versions=1`. Omit it from POST."
         ),
     }
 
@@ -363,6 +417,7 @@ class GrampsObjectResource(GrampsObjectResourceHelper, Resource):
     @request_cache_decorator
     def get(self, args: dict, handle: str) -> ResponseReturnValue:
         """Get the object."""
+        self.enable_record_versions(args)
         try:
             obj = self.get_object_from_handle(handle)
         except HandleError:
@@ -410,21 +465,51 @@ class GrampsObjectResource(GrampsObjectResourceHelper, Resource):
         return self.response(200, trans_dict, total_items=len(trans_dict))
 
     def put(self, handle: str) -> ResponseReturnValue:
-        """Modify an existing object."""
+        """Modify an existing object.
+
+        A stale record_version returns 409 with reason record_changed and
+        current_change in the error body. If-Match still uses the plain GET ETag.
+        """
         require_permissions([PERM_EDIT_OBJ])
-        try:
-            obj_old = self.get_object_from_handle(handle)
-        except HandleError:
-            abort(404)
-        get_etag = hash_object(obj_old)
-        for etag in request.if_match:
-            if etag != get_etag:
-                abort_with_message(412, "Resource does not match provided ETag")
-        obj = self._parse_object()
-        if not obj:
-            abort_with_message(400, "Empty object")
+        payload = request.json
+        has_version = isinstance(payload, dict) and "record_version" in payload
+        version = payload.pop("record_version") if has_version else None
+        etags = tuple(request.if_match)
+        read_db = self.db_handle
         db_handle = self.db_handle_writable
         with DbTxn(f"Edit {self.gramps_class_name}", db_handle) as trans:
+            if has_version or etags:
+                table = KEY_TO_NAME_MAP[CLASS_TO_KEY_MAP[self.gramps_class_name]]
+                lock_record_for_update(db_handle, table, handle)
+            stored = get_object_or_none(db_handle, self.gramps_class_name, handle)
+            if stored is None:
+                abort(404)
+            if has_version and version != hash_object(stored):
+                abort_with_message(
+                    409,
+                    "The record changed since it was read.",
+                    extra={"reason": "record_changed", "current_change": stored.change},
+                )
+            if etags:
+                visible = stored
+                if isinstance(read_db, RestrictedDb):
+                    # Legacy ETags hash the visible object, even for a filtered editor.
+                    visible = get_object_or_none(
+                        RestrictedDb(db_handle, read_db.policy),
+                        self.gramps_class_name,
+                        handle,
+                    )
+                current_etag = hash_object(visible)
+                if any(etag != current_etag for etag in etags):
+                    abort_with_message(412, "Resource does not match provided ETag")
+            if has_version:
+                for key in _OBJECT_OUTPUT_FIELDS:
+                    payload.pop(key, None)
+            obj = self._parse_object()
+            if not obj:
+                abort_with_message(400, "Empty object")
+            if (has_version or etags) and obj.handle != handle:
+                abort_with_message(400, "Object handle does not match request path")
             refuse_less_exact(db_handle, self.gramps_class_name, obj)
             try:
                 update_object(db_handle, obj, trans)
@@ -443,7 +528,7 @@ class GrampsObjectResource(GrampsObjectResourceHelper, Resource):
         return self.response(200, trans_dict, total_items=len(trans_dict))
 
 
-class GrampsObjectsQueryArgs(DateFormatQueryArgs):
+class GrampsObjectsQueryArgs(VersionedObjectQueryArgs):
     """Query arguments for GET /objects/."""
 
     backlinks = fields.Boolean(
@@ -748,6 +833,7 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
 
     def _get_unscoped(self, args: dict) -> ResponseReturnValue:
         """Serve the regular list, lookup, or filtered page."""
+        self.enable_record_versions(args)
         limit_page(args)
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]
@@ -915,6 +1001,8 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
         if self.gramps_class_name == "Media" and args.get("filemissing"):
             objects = filter_missing_files(objects)
 
+        if self.include_record_versions:
+            _add_record_versions(objects)
         if args["dates"]:
             objects = self.match_dates(objects, args["dates"])
 
@@ -999,6 +1087,7 @@ class OwnFamilyObjectsProtectedResource(GrampsObjectsProtectedResource):
         locale = get_locale_for_language(
             args["locale"], default=True, date_format=args["date_format"]
         )
+        self.enable_record_versions(args)
         db = self.db_handle
         scope = OwnFamilyScope(db, args["own_family"])
         records = getattr(
@@ -1032,6 +1121,8 @@ class OwnFamilyObjectsProtectedResource(GrampsObjectsProtectedResource):
             handles = [handle for handle in handles if handle in matching]
         # The scope also prunes relationships inside the selected records.
         # Stored projections would preserve those out-of-scope links.
+        if self.include_record_versions:
+            _add_record_versions([records[handle] for handle in handles])
         objects = [scope.map_record(records[handle]) for handle in handles]
         if args["dates"]:
             objects = self.match_dates(objects, args["dates"])
