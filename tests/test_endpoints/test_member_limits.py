@@ -1279,45 +1279,60 @@ def test_oversized_news(site, monkeypatch, mode, sizes):
     assert not any("partial" in item for item in full.json)
 
 
-@pytest.mark.parametrize("changes_per_transaction", [4, 50])
-def test_news_large_page(site, monkeypatch, changes_per_transaction):
-    mock_news(site, monkeypatch, [changes_per_transaction] * 1000)
-    old_pages = [site(f"/news/?page={page}&pagesize=100") for page in range(1, 11)]
-    assert all(response.status_code == 200 for response in old_pages)
+@pytest.mark.parametrize(
+    "dense_rows,first_size,units",
+    [((0,), 1, 6), ((100,), 1, 6), ((0, 100), 1, 10), ((), 40, 5), ((), 41, 6)],
+)
+def test_news_large_page_matches_two_small_pages(
+    site, monkeypatch, dense_rows, first_size, units
+):
+    sizes = [first_size] * 100 + [1] * 100
+    for index in dense_rows:
+        sizes[index] = 5000
+    mock_news(site, monkeypatch, sizes)
+    small = [site(f"/news/?page={page}&pagesize=100") for page in (1, 2)]
+    assert all(response.status_code == 200 for response in small)
+    rows = small[0].json + small[1].json
+    assert [i for i, row in enumerate(rows) if row.get("partial")] == list(dense_rows)
+    assert all(len(rows[i]["changes"]) == 4901 for i in dense_rows)
     key = f"member-reading:{site.ids['member']}:chart:day"
-    old_price = limiter.storage.get(key)
+    assert limiter.storage.get(key) == units
     limiter.storage.reset()
 
-    answer = site("/news/?pagesize=1000")
-    assert answer.status_code == 200
-    assert answer.headers["X-Total-Count"] == "1000"
-    rows = [row for response in old_pages for row in response.json]
-    if changes_per_transaction == 4:
-        assert answer.json == rows
-        assert limiter.storage.get(key) == old_price == 10
-    else:
-        # Keep the first 81 rows whole, then 32 changes, then one per row.
-        assert [len(row["changes"]) for row in answer.json] == [50] * 81 + [32] + [
-            1
-        ] * 918
-        assert answer.json[:81] == rows[:81]
-        for new, old in zip(answer.json[81:], rows[81:], strict=True):
-            assert new == {
-                **old,
-                "changes": old["changes"][: len(new["changes"])],
-                "partial": True,
-            }
-        assert limiter.storage.get(key) == 10 < old_price == 50
+    large = site("/news/?pagesize=200")
+    assert large.status_code == 200
+    assert large.headers["X-Total-Count"] == "200"
+    assert large.json == rows
+    assert limiter.storage.get(key) == units
+
+
+def test_news_odd_last_large_page_matches_two_small_pages(site, monkeypatch):
+    mock_news(site, monkeypatch, [1] * 300 + [5000, 0, 1])
+    small = [site(f"/news/?page={page}&pagesize=100") for page in (3, 4)]
+    assert all(response.status_code == 200 for response in small)
+    assert [len(response.json) for response in small] == [100, 3]
+    last_rows = small[1].json
+    assert [len(row["changes"]) for row in last_rows] == [4998, 0, 1]
+    assert last_rows[0]["partial"] is True
+    key = f"member-reading:{site.ids['member']}:chart:day"
+    assert limiter.storage.get(key) == 6
+    limiter.storage.reset()
+
+    large = site("/news/?page=2&pagesize=200")
+    assert large.status_code == 200
+    assert large.headers["X-Total-Count"] == "303"
+    assert large.json == small[0].json + last_rows
+    assert limiter.storage.get(key) == 6
 
 
 def test_news_large_page_still_pauses_copying(site, monkeypatch):
     site.app = site.start(MEMBER_EXTREME_CHART="15,80,800")
-    mock_news(site, monkeypatch, [5] * 2000)
-    assert site("/news/?pagesize=1000&page=1").status_code == 200
-    refused = site("/news/?pagesize=1000&page=2")
+    mock_news(site, monkeypatch, [50] * 400)
+    assert site("/news/?pagesize=200&page=1").status_code == 200
+    refused = site("/news/?pagesize=200&page=2")
     assert refused.status_code == 403
     assert refused.json["error"]["type"] == "member_paused"
-    assert site("/news/?pagesize=1000&page=2").status_code == 403
+    assert site("/news/?pagesize=200&page=2").status_code == 403
 
 
 def test_news_bulk_import_is_one_partial_transaction(site):
@@ -1410,7 +1425,7 @@ def test_history_and_news_skip_the_generic_list_cap(site, monkeypatch):
         ).status_code
         == 200
     )
-    assert site("/news/?pagesize=1000").status_code == 200
+    assert site("/news/?pagesize=200").status_code == 200
     assert not calls
 
 

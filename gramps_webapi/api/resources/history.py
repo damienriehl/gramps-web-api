@@ -39,6 +39,7 @@ from ...auth.const import (
     PERM_VIEW_PRIVATE,
 )
 from ...types import ResponseReturnValue
+from ...undodb import NEWS_BATCH_SIZE
 from ..access import RestrictedDb
 from ..auth import require_permissions
 from ..cache import get_user_dict
@@ -200,8 +201,8 @@ class NewsQueryArgs(Schema):
     )
     pagesize = fields.Integer(
         load_default=20,
-        validate=validate.Range(min=1, max=1000),
-        metadata={"description": "Number of transactions per page, up to 1,000."},
+        validate=validate.Range(min=1, max=2 * NEWS_BATCH_SIZE),
+        metadata={"description": "Number of transactions per page, up to 200."},
     )
 
 
@@ -211,9 +212,10 @@ class NewsResource(ProtectedResource):
     @api_blueprint.response(200, NewsTransactionSchema(many=True))
     @api_blueprint.arguments(NewsQueryArgs, location="query")
     def get(self, args: Dict) -> Response:
-        """Return up to 1,000 transactions without messages or record contents.
+        """Return up to 200 transactions without messages or record contents.
 
-        Metered readers receive up to 5,000 changes per page.
+        Metered readers receive up to 5,000 changes per group of 100
+        transactions, starting at the first transaction on the page.
         """
         require_permissions([PERM_VIEW_PRIVATE])
         db_handle = get_db_handle()

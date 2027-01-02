@@ -19,9 +19,10 @@
 
 """Count what leaves the API, without retaining any request details.
 
-Light lists and news cost one chart unit per 1,000 rows or changes, rounded
-up per answer. News costs at least one unit and counts empty transactions
-as one change. A list of stories costs one chart unit per event.
+Light lists cost one chart unit per 1,000 rows, rounded up per answer.
+News costs one chart unit per 1,000 changes, rounded up for each batch
+of up to 100 transactions, with a minimum of one unit per answer.
+Empty transactions count as one change. A list of stories costs one chart unit per event.
 
 Sync reads count against the signed-in account's limits. On Member GETs,
 a verified companion can move full tree records (including media records)
@@ -54,6 +55,7 @@ from ..auth.const import (
     PERM_EDIT_OTHER_USER,
     PERM_VIEW_PRIVATE,
 )
+from ..undodb import NEWS_BATCH_SIZE
 from . import reading_state
 from .auth import account_authorizes, is_own_family_read
 from .guest import APP_ROUTES, CHART_RULES, chart_rules
@@ -365,7 +367,7 @@ def limit_page(args: dict) -> None:
 
 
 def news_change_cap() -> int | None:
-    """Limit a metered news page to 5,000 changes, or five chart units."""
+    """Limit each metered news batch to 5,000 changes, or five chart units."""
     return 5000 if g.get("member_reader") else None
 
 
@@ -658,11 +660,14 @@ def _price(response: Response) -> tuple[str, int]:
         if request.endpoint == "api.relation-paths":
             return counter, sum(len(item["steps"]) for item in data)
         if request.endpoint == "api.news":
-            changes = sum(max(1, len(item["changes"])) for item in data)
-            # One large page costs at least as many units as it has hundreds of rows.
-            return counter, max(
-                1, list_units(changes, LIGHT_ROWS_PER_UNIT), list_units(len(data), 100)
-            )
+            units = 0
+            for start in range(0, len(data), NEWS_BATCH_SIZE):
+                changes = sum(
+                    max(1, len(item["changes"]))
+                    for item in data[start : start + NEWS_BATCH_SIZE]
+                )
+                units += list_units(changes, LIGHT_ROWS_PER_UNIT)
+            return counter, max(1, units)
         if request.endpoint == "api.transactions_history":
             return counter, sum(max(1, len(item.get("changes", []))) for item in data)
         return counter, len(data)

@@ -78,6 +78,7 @@ _ = glocale.translation.gettext
 # the 999 parameter limit of SQLite versions before 3.32.
 CHANGES_QUERY_CHUNK_SIZE = 200
 
+NEWS_BATCH_SIZE = 100
 NEWS_CLASSES = (
     "Person",
     "Family",
@@ -898,13 +899,16 @@ class DbUndoSQLWeb(DbUndoSQL):
                 .order_by(transactions.c.id.desc(), Change.id)
             )
             news = []
-            remaining = change_cap
+            batch_end = 0
             with session.execute(query.execution_options(yield_per=1000)) as rows:
                 for index, (_, changes) in enumerate(groupby(rows, itemgetter(0)), 1):
+                    if index > batch_end:
+                        batch_end = min(batch_end + NEWS_BATCH_SIZE, row_count)
+                        remaining = change_cap
                     head = next(changes)
                     # Empty transactions use one slot in the change budget.
-                    # Reserve a slot for every later transaction on the page.
-                    slots_reserved = row_count - index
+                    # Reserve a slot for every later transaction in this batch.
+                    slots_reserved = batch_end - index
                     limit = (
                         None
                         if remaining is None
@@ -934,6 +938,8 @@ class DbUndoSQLWeb(DbUndoSQL):
                     if remaining is not None:
                         remaining -= max(1, len(item["changes"]))
                     news.append(item)
+                    if index == row_count:
+                        break
             return news
 
     def get_transaction(

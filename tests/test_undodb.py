@@ -375,7 +375,7 @@ class TestGetTransactions(unittest.TestCase):
             legacy.description = "ft-invented suggestion"
         max_id, count = undodb.get_transactions_state()
 
-        news = undodb.get_news_transactions(1, 1000, max_id, count, 5000)
+        news = undodb.get_news_transactions(1, 200, max_id, count, 5000)
         assert [[change["obj_class"] for change in row["changes"]] for row in news] == [
             [],
             ["Place"],
