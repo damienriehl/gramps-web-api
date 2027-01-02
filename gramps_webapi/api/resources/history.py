@@ -47,7 +47,8 @@ from ..tasks import (
     make_task_response,
     process_transactions,
     run_task,
-    old_unchanged,
+    undo_conflicts,
+    undo_reference_key,
 )
 from ..util import (
     abort_with_message,
@@ -449,7 +450,10 @@ class UndoQueryArgs(Schema):
     force = fields.Boolean(
         load_default=False,
         metadata={
-            "description": "If true, force the undo even if there are conflicts."
+            "description": (
+                "If true, allow changed objects and references present at the "
+                "time of the request. A forced undo can leave those references dangling."
+            )
         },
     )
     message = fields.String(
@@ -460,132 +464,15 @@ class UndoQueryArgs(Schema):
     )
 
 
-class TransactionUndoResource(ProtectedResource):
-    """Resource for undoing transactions."""
-
-    def get(self, transaction_id: int) -> ResponseReturnValue:
-        """Check if a transaction can be undone without conflicts."""
-        require_permissions(HISTORY_PERMISSIONS)
-
-        # Get the transaction to check
-        db_handle = get_db_handle()
-        undodb = db_handle.undodb
-        transaction = undodb.get_transaction(
-            transaction_id=transaction_id,
-            old_data=True,
-            new_data=True,
-        )
-        if not transaction:
-            abort_with_message(404, f"Transaction {transaction_id} not found")
-
-        # Check each change in the transaction for conflicts
-        conflicts: list[dict] = []
-        can_undo_without_force = True
-
-        for change in transaction["changes"]:
-            # Skip reference entries as they are handled automatically by the database
-            if str(change["obj_class"]) == str(REFERENCE_KEY):
-                continue
-
-            class_name = change["obj_class"]
-            handle = change["obj_handle"]
-
-            if change["trans_type"] == TXNDEL:
-                # Check if an object with this handle already exists (would be a conflict)
-                handle_func = db_handle.method("has_%s_handle", class_name)
-                if handle_func and handle_func(handle):
-                    conflicts.append(
-                        {
-                            "change_index": len(conflicts),
-                            "object_class": class_name,
-                            "handle": handle,
-                            "conflict_type": "object_exists",
-                            "description": f"Cannot undo delete: object with handle {handle} already exists",
-                        }
-                    )
-                    can_undo_without_force = False
-            else:
-                try:
-                    if change["trans_type"] == TXNADD:
-                        # For add transactions, check if current object differs from what was added (new_data)
-                        new_data = change.get("new_data")
-                        unchanged = old_unchanged(
-                            db_handle, class_name, handle, new_data
-                        )
-                    else:
-                        # For update transactions, check if current object still matches the
-                        # post-update state (new_data). If so, nothing has changed since this
-                        # transaction and it's safe to undo.
-                        new_data = change.get("new_data")
-                        unchanged = old_unchanged(
-                            db_handle, class_name, handle, new_data
-                        )
-
-                    if not unchanged:
-                        conflicts.append(
-                            {
-                                "change_index": len(conflicts),
-                                "object_class": class_name,
-                                "handle": handle,
-                                "conflict_type": "object_changed",
-                                "description": f"Object {class_name} with handle {handle} has been modified since the original transaction",
-                            }
-                        )
-                        can_undo_without_force = False
-                except Exception as e:
-                    if "No handle function found" in str(e):
-                        # Skip objects we can't check (like references)
-                        continue
-                    conflicts.append(
-                        {
-                            "change_index": len(conflicts),
-                            "object_class": class_name,
-                            "handle": handle,
-                            "conflict_type": "check_failed",
-                            "description": f"Could not verify object state: {str(e)}",
-                        }
-                    )
-                    can_undo_without_force = False
-
-        result = {
-            "transaction_id": transaction_id,
-            "can_undo_without_force": can_undo_without_force,
-            "total_changes": len(
-                [
-                    c
-                    for c in transaction["changes"]
-                    if str(c["obj_class"]) != str(REFERENCE_KEY)
-                ]
-            ),
-            "conflicts_count": len(conflicts),
-            "conflicts": conflicts,
-        }
-
-        return result, 200
-
-    @api_blueprint.arguments(UndoQueryArgs, location="query")
-    def post(self, args: Dict, transaction_id: int) -> ResponseReturnValue:
-        """Undo a transaction using background processing."""
-        require_permissions([PERM_ADD_OBJ, PERM_EDIT_OBJ, PERM_DEL_OBJ])
-
-        # Get the transaction to undo
-        db_handle = get_db_handle()
-        undodb = db_handle.undodb
-        transaction = undodb.get_transaction(
-            transaction_id=transaction_id,
-            old_data=True,
-            new_data=True,
-        )
-        if not transaction:
-            abort_with_message(404, f"Transaction {transaction_id} not found")
-
-        # Convert transaction to the format expected by reverse_transaction
-        # Skip reference entries as they are handled automatically by the database
-        payload = []
-        for change in transaction["changes"]:
-            if str(change["obj_class"]) == str(REFERENCE_KEY):
-                continue  # Skip reference entries
-            item = {
+def _undo_payload(db, transaction_id: int) -> list[dict]:
+    transaction = db.undodb.get_transaction(
+        transaction_id=transaction_id, old_data=True, new_data=True
+    )
+    if not transaction:
+        abort_with_message(404, f"Transaction {transaction_id} not found")
+    return reverse_transaction(
+        [
+            {
                 "type": {TXNADD: "add", TXNUPD: "update", TXNDEL: "delete"}[
                     change["trans_type"]
                 ],
@@ -594,10 +481,42 @@ class TransactionUndoResource(ProtectedResource):
                 "old": change.get("old_data"),
                 "new": change.get("new_data"),
             }
-            payload.append(item)
+            for change in transaction["changes"]
+            if str(change["obj_class"]) != str(REFERENCE_KEY)
+        ]
+    )
 
-        # Reverse the transaction
-        reversed_payload = reverse_transaction(payload)
+
+class TransactionUndoResource(ProtectedResource):
+    """Resource for undoing transactions."""
+
+    def get(self, transaction_id: int) -> ResponseReturnValue:
+        """Check for conflicts such as external references to deleted records."""
+        require_permissions(HISTORY_PERMISSIONS)
+        db = get_db_handle()
+        payload = _undo_payload(db, transaction_id)
+        conflicts = undo_conflicts(db, payload)
+        return {
+            "transaction_id": transaction_id,
+            "can_undo_without_force": not conflicts,
+            "total_changes": len(payload),
+            "conflicts_count": len(conflicts),
+            "conflicts": conflicts,
+        }, 200
+
+    @api_blueprint.arguments(UndoQueryArgs, location="query")
+    def post(self, args: Dict, transaction_id: int) -> ResponseReturnValue:
+        """Undo a transaction using background processing."""
+        require_permissions([PERM_ADD_OBJ, PERM_EDIT_OBJ, PERM_DEL_OBJ])
+
+        db = get_db_handle()
+        payload = _undo_payload(db, transaction_id)
+        approved_references = []
+        if args["force"]:
+            approved_references = [
+                undo_reference_key(conflict)
+                for conflict in undo_conflicts(db, payload, force=True)
+            ]
 
         tree = get_tree_from_jwt_or_fail()
         user_id = get_jwt_identity()
@@ -608,8 +527,10 @@ class TransactionUndoResource(ProtectedResource):
             process_transactions,
             tree=tree,
             user_id=user_id,
-            payload=reversed_payload,
+            payload=payload,
             force=args["force"],
+            guard_references=not args["force"],
+            approved_undo_references=approved_references,
             message=message,
             token_version=get_jwt()[CLAIM_TOKEN_VERSION],
         )

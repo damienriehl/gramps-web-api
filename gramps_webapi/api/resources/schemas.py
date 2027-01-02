@@ -977,7 +977,21 @@ class BacklinksSchema(_Base):
 # ===========================================================================
 
 
-class TagSchema(_Base):
+class _VersionedRecord(_Base):
+    """A full Gramps object with an optional version token."""
+
+    record_version = fields.String(
+        metadata={
+            "description": (
+                "Stored content hash returned to editors with versions=1. "
+                "Echo it in PUT to detect stale edits. It is never stored and "
+                "must be omitted from POST."
+            )
+        },
+    )
+
+
+class TagSchema(_VersionedRecord):
     """A Gramps tag (label) that can be attached to primary objects."""
 
     _class = fields.Str(
@@ -1001,7 +1015,7 @@ class TagSchema(_Base):
     )
 
 
-class NoteSchema(_Base):
+class NoteSchema(_VersionedRecord):
     """A Gramps note object."""
 
     _class = fields.Str(
@@ -1045,7 +1059,7 @@ class NoteSchema(_Base):
     )
 
 
-class MediaSchema(_Base):
+class MediaSchema(_VersionedRecord):
     """A Gramps media object (image, document, etc.)."""
 
     _class = fields.Str(
@@ -1116,7 +1130,7 @@ class MediaSchema(_Base):
     )
 
 
-class RepositorySchema(_Base):
+class RepositorySchema(_VersionedRecord):
     """A Gramps repository (library, archive, etc.)."""
 
     _class = fields.Str(
@@ -1176,7 +1190,7 @@ class RepositorySchema(_Base):
     )
 
 
-class SourceSchema(_Base):
+class SourceSchema(_VersionedRecord):
     """A Gramps source record."""
 
     _class = fields.Str(
@@ -1243,7 +1257,7 @@ class SourceSchema(_Base):
     )
 
 
-class CitationSchema(_Base):
+class CitationSchema(_VersionedRecord):
     """A Gramps citation (a specific use of a source)."""
 
     _class = fields.Str(
@@ -1309,7 +1323,7 @@ class CitationSchema(_Base):
     )
 
 
-class PlaceSchema(_Base):
+class PlaceSchema(_VersionedRecord):
     """A Gramps place record."""
 
     _class = fields.Str(
@@ -1395,7 +1409,7 @@ class PlaceSchema(_Base):
     )
 
 
-class EventSchema(_Base):
+class EventSchema(_VersionedRecord):
     """A Gramps event record."""
 
     _class = fields.Str(
@@ -1463,7 +1477,7 @@ class EventSchema(_Base):
     )
 
 
-class FamilySchema(_Base):
+class FamilySchema(_VersionedRecord):
     """A Gramps family record."""
 
     _class = fields.Str(
@@ -1541,7 +1555,7 @@ class FamilySchema(_Base):
     )
 
 
-class PersonSchema(_Base):
+class PersonSchema(_VersionedRecord):
     """A Gramps person record."""
 
     _class = fields.Str(

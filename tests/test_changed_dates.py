@@ -164,7 +164,11 @@ def test_an_old_undo_does_not_bring_an_old_date_back(site):
     preview = site.get("editor", undo).get_json()
     assert preview["can_undo_without_force"] is False
     assert preview["conflicts"][0]["conflict_type"] == "object_changed"
-    assert site.post("editor", undo).status_code == 400
+    answer = site.post("editor", undo)
+    assert answer.status_code == 409
+    conflict = answer.get_json()["error"]["conflicts"][0]
+    assert conflict["conflict_type"] == "object_changed"
+    assert conflict["handle"] == "e-wedding"
     assert _day(site) == 22
     # an admin who means it
     assert site.post("editor", f"{undo}?force=1").status_code == 200

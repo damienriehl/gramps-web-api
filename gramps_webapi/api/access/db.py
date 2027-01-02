@@ -164,6 +164,8 @@ class RestrictedDb(DbReadBase):
         # nothing to unwrap
         self.__db = db
         self.__policy = policy
+        self.record_version_hash: Callable[[PrimaryObject], str] | None = None
+        self.__version_sources: dict[int, tuple[PrimaryObject, RawData]] = {}
         self.__not_living = not_living
         # shortens living people's birth dates, None if the policy shows them
         self.__birth_dates = (
@@ -568,6 +570,23 @@ class RestrictedDb(DbReadBase):
             ]
         return DataDict(clean)
 
+    def __visible_object(self, class_name: str, data: RawData) -> PrimaryObject:
+        """Keep the stored snapshot only when visible fields differ."""
+        visible = self.__sanitize(class_name, data)
+        obj = data_to_object(visible)
+        if self.record_version_hash is not None and visible != data:
+            # Key by object identity since the same handle can be read again
+            # after a concurrent edit. Keep the original object alive as well.
+            self.__version_sources[id(obj)] = (obj, data)
+        return obj
+
+    def stored_record_version(self, obj: PrimaryObject) -> str | None:
+        """Hash a changed projection's stored snapshot without reading it again."""
+        snapshot = self.__version_sources.get(id(obj))
+        if snapshot is not None and self.record_version_hash is not None:
+            return self.record_version_hash(data_to_object(snapshot[1]))
+        return None
+
     def __child_ref_visible(self, family_handle: str, person_handle: str) -> bool:
         """Whether the family's reference to the child isn't private."""
         cache = self.__single_child_refs
@@ -613,16 +632,19 @@ class RestrictedDb(DbReadBase):
             self.__db._get_raw_data(CLASS_TO_KEY_MAP["Event"], event_handle)
         )
 
-    def __get_raw(self, class_name: str, handle: Optional[str]) -> Optional[DataDict]:
+    def __get_visible_raw(
+        self, class_name: str, handle: Optional[str]
+    ) -> Optional[RawData]:
         # without hidden records, the record itself says whether it exists
         if not self.__policy.sees_everything and not self.is_visible(
             class_name, handle
         ):
             return None
-        data = self.__db._get_raw_data(CLASS_TO_KEY_MAP[class_name], handle)
-        if data is None:
-            return None
-        return self.__sanitize(class_name, data)
+        return self.__db._get_raw_data(CLASS_TO_KEY_MAP[class_name], handle)
+
+    def __get_raw(self, class_name: str, handle: Optional[str]) -> Optional[DataDict]:
+        data = self.__get_visible_raw(class_name, handle)
+        return None if data is None else self.__sanitize(class_name, data)
 
     def __get_raw_many(
         self, class_name: str, handles: Iterable[str]
@@ -703,45 +725,52 @@ class RestrictedDb(DbReadBase):
             raise HandleError("Handle is None")
         if not handle:
             raise HandleError("Handle is empty")
-        data = self.__get_raw(class_name, handle)
+        data = self.__get_visible_raw(class_name, handle)
         if data is not None:
-            return data_to_object(data)
+            return self.__visible_object(class_name, data)
         if self.__db._get_raw_data(CLASS_TO_KEY_MAP[class_name], handle) is None:
             raise HandleError(f"Handle {handle} not found")
         return None
 
-    def __get_raw_from_id(self, class_name: str, gramps_id: str) -> Optional[DataDict]:
+    def __get_visible_raw_from_id(
+        self, class_name: str, gramps_id: str
+    ) -> Optional[RawData]:
         data = self.__db._get_raw_from_id_data(CLASS_TO_KEY_MAP[class_name], gramps_id)
         if data is None or not (
             self.__policy.sees_everything
             or self.is_visible(class_name, as_handle(data["handle"]))
         ):
             return None
-        return self.__sanitize(class_name, data)
+        return data
+
+    def __get_raw_from_id(self, class_name: str, gramps_id: str) -> Optional[DataDict]:
+        data = self.__get_visible_raw_from_id(class_name, gramps_id)
+        return None if data is None else self.__sanitize(class_name, data)
 
     def __get_object_from_id(
         self, class_name: str, gramps_id: str
     ) -> Optional[PrimaryObject]:
-        data = self.__get_raw_from_id(class_name, gramps_id)
-        return None if data is None else data_to_object(data)
+        data = self.__get_visible_raw_from_id(class_name, gramps_id)
+        return None if data is None else self.__visible_object(class_name, data)
 
-    def __iter_raw(self, class_name: str) -> Iterator[tuple[str, DataDict]]:
+    def __iter_visible_raw(self, class_name: str) -> Iterator[tuple[str, RawData]]:
         if self.__policy.sees_everything:
-            clean = self.__birth_dates.clean if self.__birth_dates else None
-            for handle, data in self.__db._iter_raw_data(CLASS_TO_KEY_MAP[class_name]):
-                short = clean(class_name, data) if clean else data
-                yield handle, short if short is data else DataDict(short)
+            yield from self.__db._iter_raw_data(CLASS_TO_KEY_MAP[class_name])
             return
         visible = self.__visible_handles(class_name)
         if class_name == "Person":
             self.__load_child_refs()
         for handle, data in self.__db._iter_raw_data(CLASS_TO_KEY_MAP[class_name]):
             if handle in visible:
-                yield handle, self.__sanitize(class_name, data)
+                yield handle, data
+
+    def __iter_raw(self, class_name: str) -> Iterator[tuple[str, DataDict]]:
+        for handle, data in self.__iter_visible_raw(class_name):
+            yield handle, self.__sanitize(class_name, data)
 
     def __iter_objects(self, class_name: str) -> Iterator[PrimaryObject]:
-        for _, data in self.__iter_raw(class_name):
-            yield data_to_object(data)
+        for _, data in self.__iter_visible_raw(class_name):
+            yield self.__visible_object(class_name, data)
 
     def __iter_handles(self, class_name: str) -> Iterator[str]:
         visible = self.__visible_handles(class_name)

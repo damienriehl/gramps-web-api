@@ -38,7 +38,7 @@ from flask_jwt_extended.exceptions import JWTExtendedException
 from gramps.gen.db import DbTxn
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.errors import HandleError
-from gramps.gen.lib.json_utils import object_to_dict
+from gramps.gen.lib.json_utils import data_to_object, object_to_dict
 from gramps.gen.merge.diff import diff_items
 from jwt.exceptions import PyJWTError
 from werkzeug.exceptions import HTTPException
@@ -134,6 +134,7 @@ from .resources.restore import (
 from .resources.util import (
     abort_with_message,
     dry_run_import,
+    get_object_or_none,
     run_import,
     transaction_to_json,
 )
@@ -1290,6 +1291,8 @@ def process_transactions(
     token_version: int | None = None,
     less_exact: bool = False,
     ask_less_exact: bool = False,
+    guard_references: bool = False,
+    approved_undo_references: list[tuple[str, str, str, str]] | None = None,
 ):
     """Process a set of database transactions, updating search indices as needed."""
     _require_job_authorization(
@@ -1302,6 +1305,8 @@ def process_transactions(
             payload=payload,
             force=force,
             message=message,
+            guard_references=guard_references,
+            approved_undo_references=approved_undo_references,
             less_exact=less_exact,
             ask_less_exact=ask_less_exact,
         )
@@ -1324,6 +1329,7 @@ def apply_transactions(
     guard_references: bool = False,
     less_exact: bool = False,
     ask_less_exact: bool = False,
+    approved_undo_references: list[tuple[str, str, str, str]] | None = None,
 ) -> list[dict]:
     """Apply a set of database transactions without updating search indices.
 
@@ -1332,6 +1338,9 @@ def apply_transactions(
     Sync always sends it, together with the records that it has just downloaded.
     With `ask_less_exact`, only `less_exact` will do, whatever `old` says. A service that
     writes for others knows the day, but the relative who asked for the change may not.
+
+    History undo supplies its approved external references, an empty list for
+    ordinary undo. Raw transaction replay leaves this argument unset.
     """
     num_people_deleted = sum(
         item["type"] == "delete" and item["_class"] == "Person" for item in payload
@@ -1347,10 +1356,21 @@ def apply_transactions(
         tree=tree, policy=AccessPolicy.everything(), readonly=False, user_id=user_id
     )
     committed = False
+    history_undo = approved_undo_references is not None
     try:
         with DbTxn(message, db_handle) as trans:
-            if guard_references:
+            if guard_references or history_undo:
                 _lock_reference_writes(db_handle)
+            if approved_undo_references is not None:
+                approved = {tuple(key) for key in approved_undo_references}
+                conflicts = [
+                    conflict
+                    for conflict in undo_conflicts(db_handle, payload, force=force)
+                    if conflict["conflict_type"] != "external_reference"
+                    or undo_reference_key(conflict) not in approved
+                ]
+                if conflicts:
+                    _refuse_undo(conflicts)
             default_handle = (
                 db_handle.get_default_handle()
                 if guard_references and num_people_deleted
@@ -1362,6 +1382,7 @@ def apply_transactions(
             referrers = {
                 backlink
                 for _, handle in deletions
+                if not history_undo
                 for backlink in db_handle.find_backlink_handles(handle)
             }
             written = set()
@@ -1374,6 +1395,8 @@ def apply_transactions(
                     if not force and not old_unchanged(
                         db_handle, class_name, handle, old_data
                     ):
+                        if history_undo:
+                            _refuse_undo([_undo_state_conflict(db_handle, item)])
                         if num_people_added or num_people_deleted:
                             update_usage_people(tree=tree, user_id=user_id)
                         raise ValueError("Object has changed")
@@ -1416,7 +1439,9 @@ def apply_transactions(
                         update_usage_people(tree=tree, user_id=user_id)
                     raise ValueError("Error while processing transaction")
             if guard_references:
-                _check_replay_references(db_handle, deletions, referrers, written)
+                _check_replay_references(
+                    db_handle, deletions, referrers, written, history_undo=history_undo
+                )
                 if (
                     default_handle is not None
                     and ("Person", default_handle) in deletions
@@ -1457,11 +1482,145 @@ def _lock_reference_writes(db: DbReadBase) -> None:
         db.dbapi.execute("LOCK TABLE reference IN SHARE ROW EXCLUSIVE MODE")
 
 
+def _undo_conflict(db, class_name, handle, conflict_type, description):
+    conflict = {
+        "object_class": class_name,
+        "handle": handle,
+        "conflict_type": conflict_type,
+        "description": description,
+    }
+    obj = get_object_or_none(db, class_name, handle)
+    if obj is not None:
+        conflict["gramps_id"] = getattr(obj, "gramps_id", None)
+    return conflict
+
+
+def _undo_state_conflict(db, item):
+    class_name, handle = item["_class"], item["handle"]
+    if item["type"] == "add":
+        return _undo_conflict(
+            db,
+            class_name,
+            handle,
+            "object_exists",
+            f"Cannot undo delete: object with handle {handle} already exists",
+        )
+    return _undo_conflict(
+        db,
+        class_name,
+        handle,
+        "object_changed",
+        f"Object {class_name} with handle {handle} has been modified since the original transaction",
+    )
+
+
+def _refuse_undo(conflicts: list[dict]) -> None:
+    abort_with_message(
+        409, "Undo conflicts with the current tree.", extra={"conflicts": conflicts}
+    )
+
+
+def undo_reference_key(conflict: dict) -> tuple[str, str, str, str]:
+    """Identify a reference independently of changes to labels or IDs."""
+    return (
+        conflict["object_class"],
+        conflict["handle"],
+        conflict["referrer_class"],
+        conflict["referrer_handle"],
+    )
+
+
+def _missing_undo_reference(db, target, referrer):
+    return _undo_conflict(
+        db,
+        *target,
+        "missing_reference",
+        f"{referrer[0]} {referrer[1]} refers to this missing object",
+    )
+
+
+def _missing_undo_references(db, changes):
+    """Check references the last write to each record would leave behind."""
+    conflicts = []
+    for referrer, item in changes.items():
+        if item["type"] == "delete":
+            continue
+        obj = data_to_object(item["new"])
+        for target in sorted(set(obj.get_referenced_handles_recursively())):
+            if target in changes:
+                missing = changes[target]["type"] == "delete"
+            else:
+                missing = not db.method("has_%s_handle", target[0])(target[1])
+            if missing:
+                conflicts.append(_missing_undo_reference(db, target, referrer))
+    return conflicts
+
+
+def undo_conflicts(
+    db: DbReadBase, payload: list[dict], force: bool = False
+) -> list[dict]:
+    """Check the current state and incoming references for a history replay."""
+    conflicts = []
+    # The first change to a record must match the current state. Its last
+    # change determines whether it will exist after the undo.
+    changed = {(item["_class"], item["handle"]): item for item in payload}
+    checked = set()
+    for item in payload:
+        class_name, handle = item["_class"], item["handle"]
+        target = (class_name, handle)
+        if target in checked:
+            continue
+        checked.add(target)
+        if not force:
+            try:
+                if not old_unchanged(db, class_name, handle, item["old"]):
+                    conflicts.append(_undo_state_conflict(db, item))
+            except Exception as exc:
+                if "No handle function found" not in str(exc):
+                    conflicts.append(
+                        _undo_conflict(
+                            db,
+                            class_name,
+                            handle,
+                            "check_failed",
+                            f"Could not verify object state: {exc}",
+                        )
+                    )
+        if changed[target]["type"] != "delete":
+            continue
+        for ref_class, ref_handle in sorted(set(db.find_backlink_handles(handle))):
+            if (ref_class, ref_handle) in changed:
+                continue
+            referrer = get_object_or_none(db, ref_class, ref_handle)
+            if (
+                referrer is None
+                or target not in referrer.get_referenced_handles_recursively()
+            ):
+                continue
+            conflict = _undo_conflict(
+                db,
+                class_name,
+                handle,
+                "external_reference",
+                f"{ref_class} {ref_handle} still refers to this object",
+            )
+            conflict.update(
+                referrer_class=ref_class,
+                referrer_handle=ref_handle,
+                referrer_gramps_id=getattr(referrer, "gramps_id", None),
+            )
+            conflicts.append(conflict)
+    if not force:
+        conflicts.extend(_missing_undo_references(db, changed))
+    return conflicts
+
+
 def _check_replay_references(
     db: DbReadBase,
     deletions: set[tuple[str, str]],
     referrers: set[tuple[str, str]],
     written: set[tuple[str, str]],
+    history_undo: bool = False,
 ) -> None:
     """Check the final links of written objects and outside referrers."""
     existence: dict[tuple[str, str], bool] = {}
@@ -1485,10 +1644,19 @@ def _check_replay_references(
         for ref_class, ref_handle in sorted(referrers - written):
             if any(ref in absent for ref in references(ref_class, ref_handle)):
                 abort_with_message(409, f"external_reference: {ref_class}")
+    conflicts = []
     for ref_class, ref_handle in sorted(written):
         for target_class, target_handle in references(ref_class, ref_handle):
             if not exists(target_class, target_handle):
-                abort_with_message(409, f"missing_reference: {target_class}")
+                if not history_undo:
+                    abort_with_message(409, f"missing_reference: {target_class}")
+                conflicts.append(
+                    _missing_undo_reference(
+                        db, (target_class, target_handle), (ref_class, ref_handle)
+                    )
+                )
+    if conflicts:
+        _refuse_undo(conflicts)
 
 
 def handle_delete(trans: DbTxn, class_name: str, handle: str) -> None:
